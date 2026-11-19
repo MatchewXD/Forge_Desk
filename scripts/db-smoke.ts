@@ -13,6 +13,7 @@ import {
   firstOccurrence,
   nextOccurrence,
   toLocalDateString,
+  parseLocalDate,
   normalizeRepoPath,
   QUEUE_STALE_SECONDS,
   type TaskNode
@@ -220,6 +221,119 @@ try {
     [deep.id]
   )
   assert.deepEqual(repo.listTasks({ underId: p3.id }), [])
+
+  // ---------- daily-minimum goals ("Today's N") ----------
+  {
+    const gv = repo.createTask({ title: 'Goal vision' })
+    const gp = repo.createTask({ parentId: gv.id, title: 'Goal project' })
+    const goal = repo.createTask({ parentId: gp.id, title: 'Visions, line by line' })
+    const gt1 = repo.createTask({ parentId: goal.id, title: 'Line 1' })
+    const a = repo.createTask({ parentId: gt1.id, title: 'a' })
+    const b = repo.createTask({ parentId: gt1.id, title: 'b' })
+    const gt2 = repo.createTask({ parentId: goal.id, title: 'Line 2' })
+    const c = repo.createTask({ parentId: gt2.id, title: 'c' })
+    const l3 = repo.createTask({ parentId: goal.id, title: 'Line 3' })
+    const l4 = repo.createTask({ parentId: goal.id, title: 'Line 4', deadline: today })
+    const rec = repo.createTask({ parentId: goal.id, title: 'Weekly sync', recurrence: 'weekly' })
+    repo.createTask({ parentId: goal.id, title: 'Line 6' })
+    repo.createTask({ parentId: goal.id, title: 'Line 7' })
+    const goalOf = (day: string) => {
+      const g = repo.getToday(day).goals.find((x) => x.goal.id === goal.id)
+      assert.ok(g, 'goal listed')
+      return g
+    }
+
+    // Validation: milestones and tasks only, whole number >= 1, real date
+    assert.throws(() => repo.updateTask(gp.id, { dailyMinimum: 5 }), /Only milestones and tasks/)
+    assert.throws(() => repo.updateTask(a.id, { dailyMinimum: 5 }), /Only milestones and tasks/)
+    assert.throws(() => repo.updateTask(goal.id, { dailyMinimum: 0 }), /whole number/)
+    assert.throws(() => repo.updateTask(goal.id, { dailyMinimum: 2.5 }), /whole number/)
+    assert.throws(() => repo.updateTask(goal.id, { dailyMinimum: 3, finishBy: '2026-02-30' }), /finish-by/)
+    assert.equal(repo.getTask(goal.id)!.dailyMinimum, null)
+    assert.equal(repo.getToday(today).goals.some((g) => g.goal.id === goal.id), false)
+    assert.ok(repo.getToday(today).dueToday.some((t) => t.id === l4.id)) // no goal yet: on Today as usual
+
+    const set = repo.updateTask(goal.id, { dailyMinimum: 3 })
+    assert.equal(set.dailyMinimum, 3)
+    assert.equal(set.finishBy, null)
+    const created = repo.createTask({ parentId: gp.id, title: 'Created with goal', dailyMinimum: 2, finishBy: today })
+    assert.equal(created.dailyMinimum, 2)
+    assert.equal(created.finishBy, today)
+    repo.deleteTask(created.id)
+
+    // Fresh goal: next 3 open leaves in tree order; the recurring task is skipped
+    let g = goalOf(today)
+    assert.deepEqual(g.todayItems.map((t) => t.title), ['a', 'b', 'c'])
+    assert.deepEqual(g.todayItems[0].path, ['Line 1'])
+    assert.equal(g.goal.path.join(' > '), 'Goal vision > Goal project')
+    assert.equal(g.total, 7)
+    assert.equal(g.remaining, 7)
+    assert.equal(g.doneToday, 0)
+    assert.equal(g.metToday, false)
+    assert.equal(g.streak, 0)
+    assert.equal(g.projectedFinish, addDays(today, 2)) // 3 today, 3 tomorrow, 1 the day after
+    assert.equal(g.behind, false)
+    // Items under a goal show only in the goal section, never twice; recurring ones stay
+    const tv = repo.getToday(today)
+    assert.equal([...tv.overdue, ...tv.dueToday, ...tv.upcoming].some((t) => t.id === l4.id), false)
+    assert.ok(tv.dueToday.some((t) => t.id === rec.id))
+
+    // Do more than N today: all done items stay listed, nothing open is added
+    for (const t of [a, b, c, l3]) repo.completeTask(t.id)
+    g = goalOf(today)
+    assert.deepEqual(g.todayItems.map((t) => [t.title, t.status]), [
+      ['a', 'done'], ['b', 'done'], ['c', 'done'], ['Line 3', 'done']
+    ])
+    assert.equal(g.doneToday, 4)
+    assert.equal(g.metToday, true)
+    assert.equal(g.streak, 1)
+    assert.equal(g.remaining, 3)
+    assert.equal(g.projectedFinish, addDays(today, 1))
+
+    // Tomorrow still asks for the next N (no credit carried forward); streak survives until the day ends
+    g = goalOf(addDays(today, 1))
+    assert.deepEqual(g.todayItems.map((t) => t.title), ['Line 4', 'Line 6', 'Line 7'])
+    assert.equal(g.doneToday, 0)
+    assert.equal(g.streak, 1)
+    // Missing days never pile up: still N, streak resets quietly
+    g = goalOf(addDays(today, 4))
+    assert.equal(g.todayItems.length, 3)
+    assert.equal(g.streak, 0)
+
+    // Streak across days (local dates): a, b, c done yesterday, Line 3 today
+    const yesterdayNoon = parseLocalDate(addDays(today, -1))
+    yesterdayNoon.setHours(12)
+    const setDone = db.prepare('UPDATE tasks SET completed_at = ? WHERE id = ?')
+    for (const t of [a, b, c]) setDone.run(yesterdayNoon.toISOString(), t.id)
+    g = goalOf(today)
+    assert.deepEqual(g.todayItems.map((t) => t.title), ['Line 3', 'Line 4', 'Line 6'])
+    assert.equal(g.doneToday, 1)
+    assert.equal(g.metToday, false)
+    assert.equal(g.streak, 1) // yesterday met, today not over yet
+    // 3 remaining, 2 slots today => 1 left for tomorrow
+    assert.equal(g.projectedFinish, addDays(today, 1))
+
+    // finish_by: projection passes it -> behind, with the pace needed (today counts what's done)
+    g = (repo.updateTask(goal.id, { finishBy: today }), goalOf(today))
+    assert.equal(g.finishBy, today)
+    assert.equal(g.behind, true)
+    assert.equal(g.requiredPace, 4) // 1 done + 3 remaining, all today
+    repo.updateTask(goal.id, { finishBy: addDays(today, 5) })
+    g = goalOf(today)
+    assert.equal(g.behind, false)
+    assert.equal(g.requiredPace, null)
+    repo.updateTask(goal.id, { finishBy: addDays(today, -1) })
+    g = goalOf(today)
+    assert.equal(g.behind, true)
+    assert.equal(g.requiredPace, null) // the date has passed
+
+    // Clearing the goal puts dated items back on the regular lists
+    repo.updateTask(goal.id, { dailyMinimum: null, finishBy: null })
+    assert.equal(repo.getToday(today).goals.some((x) => x.goal.id === goal.id), false)
+    assert.ok(repo.getToday(today).dueToday.some((t) => t.id === l4.id))
+    assert.equal(repo.getTask(goal.id)!.finishBy, null)
+    repo.deleteTask(gv.id)
+  }
 
   // ---------- /work-queue ----------
   {

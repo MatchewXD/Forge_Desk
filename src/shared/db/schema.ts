@@ -99,6 +99,12 @@ const MIGRATIONS: string[] = [
     updated_at       TEXT
   );
   INSERT INTO queue_state (id) VALUES (1);
+  `,
+  // 6: daily-minimum goals on milestones/tasks ("Today's N").
+  `
+  ALTER TABLE tasks ADD COLUMN daily_minimum INTEGER
+    CHECK (daily_minimum IS NULL OR daily_minimum > 0);
+  ALTER TABLE tasks ADD COLUMN finish_by TEXT;
   `
 ]
 

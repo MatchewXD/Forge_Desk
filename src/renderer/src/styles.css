@@ -927,6 +927,55 @@ input[type='date']::-webkit-calendar-picker-indicator {
   white-space: nowrap;
 }
 
+/* ---------- daily minimums ---------- */
+
+.goal-card {
+  padding: 10px 12px 8px;
+  margin-bottom: 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg);
+}
+.goal-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 2px 2px 8px;
+  cursor: pointer;
+}
+.goal-count {
+  font-size: 12px;
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.goal-card.met .goal-count {
+  color: var(--success);
+}
+.goal-streak {
+  font-size: 11.5px;
+  padding: 1px 8px;
+  border-radius: 10px;
+  color: var(--success);
+  background: rgba(63, 191, 127, 0.12);
+  white-space: nowrap;
+}
+.goal-row.done .today-title {
+  color: var(--muted);
+  text-decoration: line-through;
+}
+.goal-empty {
+  margin: 0 0 6px;
+  font-size: 12.5px;
+}
+.goal-foot {
+  font-size: 12px;
+  padding: 2px 2px 0;
+}
+.goal-pace {
+  color: var(--warning);
+}
+
 .recur-hint {
   margin: -4px 0 0;
   font-size: 12px;

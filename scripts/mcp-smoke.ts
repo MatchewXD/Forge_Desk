@@ -100,6 +100,25 @@ try {
   assert.equal((await call('update_task', { id: rec.id, recurrence: null })).recurrence, null)
   await assert.rejects(call('update_task', { id: ms1.id, recurrence: 'daily' }), /Only tasks and micro-tasks/)
 
+  // Daily-minimum goals through create_task / update_task / get_task / get_today
+  const goalMs = await call('create_task', { title: 'Visuals', parent_id: project.id, daily_minimum: 2 })
+  assert.equal(goalMs.dailyMinimum, 2)
+  for (const t of ['L1', 'L2', 'L3']) await call('create_task', { title: t, parent_id: goalMs.id })
+  const goalSet = await call('update_task', { id: goalMs.id, finish_by: today })
+  assert.equal(goalSet.finishBy, today)
+  assert.equal((await call('get_task', { id: goalMs.id })).task.dailyMinimum, 2)
+  const g = (await call('get_today')).goals.find((x: any) => x.goal.id === goalMs.id)
+  assert.deepEqual(g.todayItems.map((t: any) => t.title), ['L1', 'L2'])
+  assert.equal(g.doneToday, 0)
+  assert.equal(g.streak, 0)
+  assert.equal(g.remaining, 3)
+  assert.equal(g.behind, true) // 3 items at 2/day can't all be done today
+  assert.equal(g.requiredPace, 3)
+  await assert.rejects(call('update_task', { id: project.id, daily_minimum: 2 }), /Only milestones and tasks/)
+  const cleared = await call('update_task', { id: goalMs.id, daily_minimum: null, finish_by: null })
+  assert.equal(cleared.dailyMinimum, null)
+  assert.equal((await call('get_today')).goals.length, 0)
+
   // Assignee + review + notes (the Claude Code handoff loop)
   const handoff = await call('create_task', {
     title: 'Implement thing',
