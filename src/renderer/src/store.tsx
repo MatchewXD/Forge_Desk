@@ -10,7 +10,7 @@ import type {
   UpdateTaskInput
 } from '@shared/db/model.ts'
 import { toLocalDateString } from '@shared/db/dates.ts'
-import { longDate } from './lib'
+import { loadPref, longDate, savePref } from './lib'
 
 const api = window.forge
 
@@ -28,6 +28,9 @@ export interface ForgeData {
   tree: TaskNode[]
   assigneeFilter: AssigneeFilter
   setAssigneeFilter: (f: AssigneeFilter) => void
+  /** Project filter shared by Board and Timeline (null = all projects). Remembered per machine. */
+  projectFilter: number | null
+  setProjectFilter: (id: number | null) => void
   /** Bumps on every data refresh (incl. external changes) so per-item fetches can follow. */
   version: number
   /** /work-queue runner status (null until first load) */
@@ -75,6 +78,13 @@ export function useForgeData(): ForgeData {
     } catch {
       /* ignore */
     }
+  }
+  const [projectFilter, setProjectFilterState] = useState<number | null>(() =>
+    loadPref<number | null>('projectFilter', loadPref<number | null>('boardProject', null))
+  )
+  const setProjectFilter = (id: number | null): void => {
+    setProjectFilterState(id)
+    savePref('projectFilter', id)
   }
   const [notice, setNotice] = useState<Notice | null>(null)
   const seq = useRef(0)
@@ -173,6 +183,8 @@ export function useForgeData(): ForgeData {
     queue,
     assigneeFilter,
     setAssigneeFilter,
+    projectFilter,
+    setProjectFilter,
     version,
     listNotes: (taskId) => api.listNotes(taskId),
     addNote: async (taskId, text) => (await run(() => api.addNote(taskId, text, 'me'))) !== null,

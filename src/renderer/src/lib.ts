@@ -83,3 +83,20 @@ export function countCompleted(nodes: TaskNode[]): number {
 export function formatTimestamp(iso: string): string {
   return new Date(iso).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' })
 }
+
+// Per-machine UI conveniences only; all real data lives in SQLite.
+export function loadPref<T>(key: string, fallback: T): T {
+  try {
+    const raw = localStorage.getItem(`forge:${key}`)
+    return raw ? (JSON.parse(raw) as T) : fallback
+  } catch {
+    return fallback
+  }
+}
+export function savePref(key: string, value: unknown): void {
+  try {
+    localStorage.setItem(`forge:${key}`, JSON.stringify(value))
+  } catch {
+    /* ignore */
+  }
+}

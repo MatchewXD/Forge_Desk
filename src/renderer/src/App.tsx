@@ -5,27 +5,12 @@ import { Sidebar, type View } from './components/Sidebar'
 import { TasksView } from './views/TasksView'
 import { TodayView } from './views/TodayView'
 import { CompletedView } from './views/CompletedView'
-import { ancestorIds, countCompleted, indexTree } from './lib'
+import { BoardView } from './views/BoardView'
+import { TimelineView } from './views/TimelineView'
+import { ancestorIds, countCompleted, indexTree, loadPref, savePref } from './lib'
 import type { AddTarget } from './components/TaskTree'
 
 export type ExpandedUpdate = Set<number> | ((prev: Set<number>) => Set<number>)
-
-// Per-machine UI conveniences only; all real data lives in SQLite.
-function loadPref<T>(key: string, fallback: T): T {
-  try {
-    const raw = localStorage.getItem(`forge:${key}`)
-    return raw ? (JSON.parse(raw) as T) : fallback
-  } catch {
-    return fallback
-  }
-}
-function savePref(key: string, value: unknown): void {
-  try {
-    localStorage.setItem(`forge:${key}`, JSON.stringify(value))
-  } catch {
-    /* ignore */
-  }
-}
 
 export default function App(): React.JSX.Element {
   const forge = useForgeData()
@@ -70,6 +55,19 @@ export default function App(): React.JSX.Element {
     navigate('tasks')
   }
 
+  // "Add sub-item" from the Board's or Timeline's detail panel continues in the Tasks tree.
+  const addChildInTasks = (id: number): void => {
+    setExpanded((prev) => {
+      const s = new Set(prev)
+      for (const a of ancestorIds(index, id)) s.add(a)
+      s.add(id)
+      return s
+    })
+    setSelectedId(id)
+    setAddTarget(id)
+    navigate('tasks')
+  }
+
   const today = forge.today?.today ?? toLocalDateString()
   const completedCount = useMemo(() => countCompleted(forge.completed), [forge.completed])
 
@@ -90,6 +88,10 @@ export default function App(): React.JSX.Element {
             <TodayView onOpenTask={openTask} />
           ) : view === 'completed' ? (
             <CompletedView />
+          ) : view === 'board' ? (
+            <BoardView today={today} selectedId={selectedId} onSelect={setSelectedId} onAddChild={addChildInTasks} />
+          ) : view === 'timeline' ? (
+            <TimelineView today={today} selectedId={selectedId} onSelect={setSelectedId} onAddChild={addChildInTasks} />
           ) : (
             <TasksView
               today={today}

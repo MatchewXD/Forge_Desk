@@ -17,6 +17,8 @@ import {
   QUEUE_STALE_SECONDS,
   type TaskNode
 } from '../src/shared/db/index.ts'
+import { buildBoard, compareBoardCards, listBoardProjects } from '../src/shared/db/board.ts'
+import { buildTimeline, startOfWeek } from '../src/shared/db/timeline.ts'
 
 const dir = mkdtempSync(join(tmpdir(), 'forge-desk-'))
 const dbPath = join(dir, 'test.db')
@@ -351,6 +353,134 @@ try {
   mrepo.deleteTask(1) // cascades still work after the rebuild
   assert.equal(mrepo.listCompletions().length, 0)
   migrated.close()
+
+  // Kanban board grouping (src/shared/db/board.ts) over a real active tree
+  {
+    const bdb = openDatabase(join(dir, 'board.db'))
+    const b = new TaskRepository(bdb)
+    const v = b.createTask({ title: 'Together Forge' })
+    const pA = b.createTask({ parentId: v.id, title: 'Go Public' })
+    const pB = b.createTask({ parentId: v.id, title: 'Other' })
+    const msA = b.createTask({ parentId: pA.id, title: 'YouTube marketing', status: 'in_progress' })
+    const low = b.createTask({ parentId: msA.id, title: 'Low', priority: 'low' })
+    const urgentLate = b.createTask({ parentId: msA.id, title: 'Urgent late', priority: 'urgent', deadline: addDays(today, 5) })
+    const urgentSoon = b.createTask({ parentId: msA.id, title: 'Urgent soon', priority: 'urgent', deadline: addDays(today, 1) })
+    const urgentNone = b.createTask({ parentId: msA.id, title: 'Urgent none', priority: 'urgent' })
+    const withSubs = b.createTask({ parentId: msA.id, title: 'Has subs', status: 'review', assignee: 'claude-code' })
+    const subDone = b.createTask({ parentId: withSubs.id, title: 'Sub done' })
+    b.createTask({ parentId: withSubs.id, title: 'Sub open', status: 'blocked' })
+    b.completeTask(subDone.id)
+    const msB = b.createTask({ parentId: pB.id, title: 'B milestone' })
+    const doneTask = b.createTask({ parentId: msB.id, title: 'Finished' })
+    b.completeTask(doneTask.id)
+
+    const tree = b.getTree({ view: 'active' })
+    const board = buildBoard(tree)
+    assert.deepEqual(
+      board.todo.map((c) => c.node.title),
+      ['Urgent soon', 'Urgent late', 'Urgent none', 'B milestone', 'Low'] // priority, then deadline (none last)
+    )
+    assert.deepEqual(board.in_progress.map((c) => c.node.id), [msA.id])
+    assert.deepEqual(board.review.map((c) => c.node.id), [withSubs.id])
+    assert.deepEqual(board.blocked.map((c) => c.node.title), ['Sub open'])
+    assert.ok(!Object.values(board).flat().some((c) => c.node.status === 'done' || c.node.level === 'project'))
+    const subsCard = board.review[0]
+    assert.deepEqual(subsCard.path, ['Go Public', 'YouTube marketing']) // vision left out
+    assert.equal(subsCard.projectId, pA.id)
+    assert.equal(subsCard.hasChildren, true)
+    assert.equal(subsCard.openDescendants, 1)
+    assert.equal(board.todo.find((c) => c.node.id === low.id)!.hasChildren, false)
+    assert.equal(board.in_progress[0].hasChildren, true)
+
+    // Project and level filters
+    const onlyB = buildBoard(tree, { projectId: pB.id })
+    assert.deepEqual(onlyB.todo.map((c) => c.node.id), [msB.id])
+    assert.equal(onlyB.blocked.length + onlyB.review.length + onlyB.in_progress.length, 0)
+    const microOnly = buildBoard(tree, { levels: ['microtask'] })
+    assert.deepEqual(microOnly.blocked.map((c) => c.node.title), ['Sub open'])
+    assert.equal(microOnly.todo.length + microOnly.review.length + microOnly.in_progress.length, 0)
+    assert.deepEqual(
+      listBoardProjects(tree).map((p) => [p.title, p.visionTitle]),
+      [['Go Public', 'Together Forge'], ['Other', 'Together Forge']]
+    )
+
+    // Assignee-filtered tree: context ancestors don't become cards, progress bar still known
+    const cc = buildBoard(b.getTree({ view: 'active', assignee: 'claude-code' }))
+    assert.deepEqual(Object.values(cc).flat().map((c) => c.node.id), [withSubs.id])
+    assert.equal(cc.review[0].hasChildren, true)
+    assert.equal(compareBoardCards(b.getTree({ rootId: urgentSoon.id })[0], b.getTree({ rootId: urgentLate.id })[0]) < 0, true)
+    assert.ok(urgentNone.id > 0)
+    bdb.close()
+  }
+
+  // Timeline (src/shared/db/timeline.ts): week grouping over a real active tree, fixed "today"
+  {
+    const T = '2026-11-19' // a Thursday; its week runs Mon 16 – Sun 22
+    assert.equal(startOfWeek(T), '2026-11-16')
+    assert.equal(startOfWeek('2026-11-16'), '2026-11-16')
+    assert.equal(startOfWeek('2026-11-22'), '2026-11-16') // Sunday ends the week
+    assert.equal(startOfWeek('2027-01-01'), '2026-12-28') // across a year boundary
+
+    const tdb = openDatabase(join(dir, 'timeline.db'))
+    try {
+      const r = new TaskRepository(tdb)
+      const v = r.createTask({ title: 'Vision' })
+      const pA = r.createTask({ parentId: v.id, title: 'Alpha', deadline: '2026-12-31' })
+      const pB = r.createTask({ parentId: v.id, title: 'Beta' })
+      const msA = r.createTask({ parentId: pA.id, title: 'MS A' }) // no deadline
+      const late = r.createTask({ parentId: msA.id, title: 'Late', deadline: '2026-11-10', assignee: 'claude-code' })
+      const sun = r.createTask({ parentId: msA.id, title: 'Sunday', deadline: '2026-11-22' })
+      const todayLow = r.createTask({ parentId: msA.id, title: 'Today low', deadline: T, priority: 'low' })
+      const todayHigh = r.createTask({ parentId: msA.id, title: 'Today high', deadline: T, priority: 'high' })
+      const nextMon = r.createTask({ parentId: msA.id, title: 'Next Monday', deadline: '2026-11-23' })
+      const far = r.createTask({ parentId: msA.id, title: 'Far', deadline: '2026-12-09' })
+      const recur = r.createTask({ parentId: msA.id, title: 'Weekly', deadline: '2026-12-02', recurrence: 'weekly' })
+      const finished = r.createTask({ parentId: msA.id, title: 'Finished', deadline: '2026-11-20' })
+      r.completeTask(finished.id)
+      const sub = r.createTask({ parentId: far.id, title: 'Far sub' })
+      const msB = r.createTask({ parentId: pB.id, title: 'MS B', deadline: '2026-11-21' })
+
+      const tl = buildTimeline(r.getTree({ view: 'active' }), T)
+      assert.deepEqual(
+        tl.groups.map((g) => [g.kind, g.weekStart, g.items.map((i) => i.node.title)]),
+        [
+          ['overdue', null, ['Late']],
+          ['this_week', '2026-11-16', ['Today high', 'Today low', 'MS B', 'Sunday']], // by date, then priority
+          ['next_week', '2026-11-23', ['Next Monday']],
+          ['later', '2026-11-30', ['Weekly']], // recurring: once, at its next deadline
+          ['later', '2026-12-07', ['Far']],
+          ['later', '2026-12-28', ['Alpha']] // projects with a deadline show too
+        ]
+      )
+      assert.ok(!tl.groups.some((g) => g.items.some((i) => i.node.id === finished.id))) // done items never show
+      // No deadline: visions left out, tree order
+      assert.deepEqual(tl.noDeadline.map((i) => i.node.title), ['MS A', 'Far sub', 'Beta'])
+      const farItem = tl.groups.flatMap((g) => g.items).find((i) => i.node.id === far.id)!
+      assert.deepEqual(farItem.path, ['Alpha', 'MS A'])
+      assert.equal(farItem.projectId, pA.id)
+      assert.equal(farItem.openDescendants, 1)
+      assert.ok(sub.id > 0 && sun.id > 0 && todayLow.id > 0 && todayHigh.id > 0 && nextMon.id > 0 && recur.id > 0)
+
+      // Completing the recurring task moves it to its next occurrence only (never listed twice)
+      r.completeTask(recur.id)
+      const afterRecur = buildTimeline(r.getTree({ view: 'active' }), T)
+      const weekly = afterRecur.groups.flatMap((g) => g.items).filter((i) => i.node.id === recur.id)
+      assert.equal(weekly.length, 1)
+      assert.ok(weekly[0].node.deadline! > '2026-12-02')
+
+      // Project filter (shared with the Board): the project itself plus everything under it
+      const onlyB = buildTimeline(r.getTree({ view: 'active' }), T, { projectId: pB.id })
+      assert.deepEqual(onlyB.groups.flatMap((g) => g.items.map((i) => i.node.id)), [msB.id])
+      assert.deepEqual(onlyB.noDeadline.map((i) => i.node.id), [pB.id])
+
+      // Assignee-filtered tree: context ancestors appear neither dated nor in "No deadline"
+      const cc = buildTimeline(r.getTree({ view: 'active', assignee: 'claude-code' }), T)
+      assert.deepEqual(cc.groups.flatMap((g) => g.items.map((i) => i.node.id)), [late.id])
+      assert.equal(cc.noDeadline.length, 0)
+    } finally {
+      tdb.close()
+    }
+  }
   console.log('db-smoke: all checks passed')
 } finally {
   rmSync(dir, { recursive: true, force: true })
