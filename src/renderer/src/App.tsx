@@ -10,6 +10,7 @@ import { TimelineView } from './views/TimelineView'
 import { AssetsView } from './views/AssetsView'
 import { WebsiteView } from './views/WebsiteView'
 import { WatchView } from './views/WatchView'
+import { RecapView } from './views/RecapView'
 import { ancestorIds, countCompleted, indexTree, loadPref, savePref } from './lib'
 import type { AddTarget } from './components/TaskTree'
 
@@ -102,6 +103,8 @@ export default function App(): React.JSX.Element {
             <WebsiteView />
           ) : view === 'watch' ? (
             <WatchView />
+          ) : view === 'recap' ? (
+            <RecapView />
           ) : (
             <TasksView
               today={today}

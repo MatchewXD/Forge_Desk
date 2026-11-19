@@ -1964,3 +1964,115 @@ input[type='date']::-webkit-calendar-picker-indicator {
   margin: 8px 0 0;
   font-size: 12px;
 }
+
+/* ---------- Recap (weekly) ---------- */
+.recap-toolbar {
+  align-items: center;
+  gap: 8px;
+}
+.recap-date {
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+  padding: 5px 8px;
+  color-scheme: dark;
+}
+.recap-error {
+  color: var(--danger);
+}
+.recap-stats {
+  margin-top: 14px;
+  flex-wrap: wrap;
+}
+.recap-days {
+  display: flex;
+  gap: 10px;
+  max-width: 900px;
+  margin-top: 16px;
+}
+.recap-day {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.recap-day-bar {
+  width: 100%;
+  height: 48px;
+  display: flex;
+  align-items: flex-end;
+  background: var(--surface);
+  border-radius: 4px;
+  overflow: hidden;
+}
+.recap-day-fill {
+  width: 100%;
+  background: var(--accent);
+  opacity: 0.75;
+}
+.recap-day.today .recap-day-label {
+  color: var(--accent);
+  font-weight: 600;
+}
+.recap-day.future {
+  opacity: 0.45;
+}
+.recap-day-count {
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+}
+.recap-row {
+  cursor: default;
+}
+.recap-when {
+  flex: none;
+  width: 88px;
+  font-size: 12px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.recap-milestone {
+  margin: 10px 0 4px;
+}
+.recap-ms-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 4px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-2);
+}
+.recap-finished {
+  font-size: 11px;
+  font-weight: 500;
+  padding: 1px 7px;
+  border-radius: 10px;
+  background: rgba(63, 191, 127, 0.15);
+  color: var(--success);
+}
+.recap-dots {
+  display: flex;
+  gap: 4px;
+  flex: none;
+}
+.recap-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--surface-2);
+  border: 1px solid var(--border-strong);
+}
+.recap-dot.met { background: var(--success); border-color: var(--success); }
+.recap-dot.partial { background: var(--accent-soft); border-color: var(--accent); }
+.recap-dot.future { opacity: 0.35; }
+.recap-streak-meta {
+  flex: none;
+  font-size: 12px;
+  color: var(--muted);
+  margin-left: 10px;
+}

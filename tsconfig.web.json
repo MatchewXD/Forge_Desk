@@ -14,5 +14,5 @@
     "noUnusedLocals": true,
     "paths": { "@shared/*": ["./src/shared/*"] }
   },
-  "include": ["src/renderer/**/*", "src/preload/api.ts", "src/shared/db/model.ts", "src/shared/db/dates.ts", "src/shared/db/board.ts", "src/shared/db/timeline.ts", "src/shared/website/model.ts"]
+  "include": ["src/renderer/**/*", "src/preload/api.ts", "src/shared/db/model.ts", "src/shared/db/dates.ts", "src/shared/db/board.ts", "src/shared/db/timeline.ts", "src/shared/db/recap.ts", "src/shared/website/model.ts"]
 }

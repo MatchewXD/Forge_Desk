@@ -3,6 +3,7 @@
 export * from './model.ts'
 export * from './dates.ts'
 export { openDatabase, defaultDbPath, dataVersion } from './connection.ts'
+export * from './recap.ts'
 export { SCHEMA_VERSION } from './schema.ts'
 export {
   TaskRepository,

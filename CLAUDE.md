@@ -35,6 +35,7 @@ src/
     dates.ts        Local-date helpers (YYYY-MM-DD). Renderer-safe.
     board.ts        Kanban board model: columns, card grouping/sorting over an active tree. Renderer-safe.
     timeline.ts     Timeline model: dated items grouped by week, plus "no deadline". Renderer-safe.
+    recap.ts        Weekly recap model: completions in a week by project › milestone, streaks, Markdown. Renderer-safe.
     schema.ts       Migrations, keyed off PRAGMA user_version
     connection.ts   openDatabase(), defaultDbPath() (WAL + busy_timeout for multi-process use)
     repository.ts   TaskRepository: all reads/writes and business rules
@@ -49,14 +50,14 @@ src/
     taskboard.ts    Pure: config validation (public key only), PostgREST GET paths, buildTaskboard()
     service.ts      WebsiteTaskboardService: config + cache files, GET-only fetch, rate limit, offline
     index.ts        Public entry point (Node-only: node:fs)
-  mcp/server.ts     MCP server (stdio). Sixteen tools, thin wrappers over TaskRepository / AssetRepository /
+  mcp/server.ts     MCP server (stdio). Seventeen tools, thin wrappers over TaskRepository / AssetRepository /
                     WatchRepository / WebsiteTaskboardService
   main/             Electron main process: window, IPC handlers -> repositories, external-change watcher,
                     Watch List feed timer; assets.ts = forge-asset:// protocol, thumbnail cache, asset file
                     watcher, asset IPC
   preload/          contextBridge exposing a typed `window.forge` API
   renderer/         React UI (sidebar, Tasks tree, Today screen, Board, Timeline, Completed archive, AI Assets,
-                    Website page, Watch List, detail panel)
+                    Website page, Watch List, Recap, detail panel)
 scripts/            Node scripts run directly with Node's type stripping: tests (*-smoke.ts), queue.ts
                     (the /work-queue runner), install-commands.ts, make-icon.py
 tools/claude-code/  Source of the user-level /next-task and /work-queue commands (installed to
@@ -75,7 +76,7 @@ electron-builder.yml  Windows installer config (NSIS, per-user) — `npm run dis
 
 - **All business rules live in `TaskRepository`** (assets: `AssetRepository`; Watch List: `WatchRepository`), never in IPC handlers or UI. The app and the MCP server must behave identically, so anything both need goes in `src/shared/db`.
 - `src/shared/db` uses only erasable TypeScript (no enums, no parameter properties, no namespaces) and `.ts` extensions on relative imports, so it runs directly under `node` with type stripping as well as through Vite.
-- The renderer may import **only** `db/model.ts`, `db/dates.ts`, `db/board.ts`, `db/timeline.ts` and `website/model.ts` from shared (types/pure helpers; each must also be listed in `tsconfig.web.json`). Never import an `index.ts`, `repository.ts`, `assets.ts` or `service.ts` into renderer code.
+- The renderer may import **only** `db/model.ts`, `db/dates.ts`, `db/board.ts`, `db/timeline.ts`, `db/recap.ts` and `website/model.ts` from shared (types/pure helpers; each must also be listed in `tsconfig.web.json`). Never import an `index.ts`, `repository.ts`, `assets.ts` or `service.ts` into renderer code.
 - `src/shared/website` follows the same erasable-TypeScript / `.ts`-import rules. It is **strictly read-only** towards the site: GET requests to `/rest/v1/` only, `apikey` header only (no Bearer), and only a public anon / `sb_publishable_` key is accepted.
 - Deadlines are local calendar dates stored as `YYYY-MM-DD` text. Timestamps (`created_at`, etc.) are ISO strings.
 - Schema changes: append a new migration to `schema.ts`; never edit a shipped one.
@@ -156,6 +157,7 @@ Tools (thin wrappers over `TaskRepository` — no logic of their own; tool args 
 - `move_task` — new_parent_id and/or index (validated against level rules)
 - `complete_task` — mark done, optionally `cascade` to descendants; on a recurring task, logs the occurrence and returns it with the next deadline
 - `get_today` — overdue / due today / next N days (same query as the Today screen), plus `goals`: each daily-minimum goal's today items, done count, streak, remaining, projected finish, behind / required pace
+- `get_weekly_recap` — everything completed in the week (Mon–Sun) containing `date` (default this week): totals by level and day, projects › milestones › items, highlights (finished milestones/projects), daily-minimum streaks, plus `markdown` (same text as the app's Copy as text)
 - `get_watch_list` — Watch List: unwatched videos (newest first), recently watched, followed channels; `include_descriptions: false` for a short answer
 - `mark_watched` — `video_ids` → watched (`unwatched: true` puts them back)
 - `get_queue_status` — the `/work-queue` runner: status, current task, heartbeat age, `alive`, end time, stop reason
@@ -252,6 +254,14 @@ Sidebar **Watch List** page: new videos from followed YouTube channels, kept unt
 - A recurring task is one row at its current (next) deadline.
 - **No deadline** section at the bottom: count of open items without a deadline (visions left out, since they're open-ended), with Show/Hide to list them in tree order (remembered as `forge:timelineShowNoDeadline`).
 - Same project dropdown and assignee filter as the Board (shared component and store state). Built from the store's active tree, so it updates live. Covered in `test:db`.
+
+### Weekly recap (done)
+Sidebar **Recap** page (`src/renderer/src/views/RecapView.tsx`, model in `src/shared/db/recap.ts`, via `TaskRepository.getWeeklyRecap(date?, today?)` and IPC `tasks:weeklyRecap`; MCP `get_weekly_recap`). (The spec puts it under the sidebar's **More** menu; that menu lives on the Forge #159 branch, so when both are merged, move `recap` into More.)
+- Week = Monday–Sunday containing the chosen date (default this week). Picker: Prev / Next (not past this week), This week, and a date field that jumps to that date's week. Re-fetches on every data change (`version`).
+- **What counts:** every done item whose `completed_at` falls on a local day in the week (any level), plus each logged occurrence of a recurring task (`task_completions`, flagged `recurring`). Reopening an item drops it. Tasks/micro-tasks are listed under **project › milestone** (tree order; items oldest first; a micro-task shows its task as path). Milestones, projects and visions finished in the week are **highlights**, and their group is marked "finished".
+- Summary: total, per level, recurring count, and a Mon–Sun bar strip of completions per day.
+- **Daily minimums:** each goal (milestone/task with `daily_minimum`) open during the week or with work done in it: per-day done count (same leaf rules as Today: leaves only, recurring skipped), days met, done this week, and the streak as of the week's last day (for this week: today, where an unmet today doesn't break it yet). Days after today are left out.
+- **Copy as text** copies `recapToMarkdown()` (locale-independent dates), meant to seed a devlog. Covered in `test:db` and `test:mcp`.
 
 ### Phase 3 — AI asset library (done)
 Sidebar **AI Assets** page: browse, search and organize the AI-generated images, video and audio under the scan folders.

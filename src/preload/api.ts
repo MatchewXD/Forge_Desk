@@ -23,6 +23,7 @@ import type {
   WatchList,
   WatchVideo
 } from '../shared/db/model.ts'
+import type { WeeklyRecap } from '../shared/db/recap.ts'
 import type { WebsiteConfig, WebsiteTaskboard } from '../shared/website/model.ts'
 
 export type IpcResult<T> = { ok: true; data: T } | { ok: false; error: string }
@@ -31,6 +32,8 @@ export interface ForgeApi {
   getTree(opts?: TreeOptions): Promise<TaskNode[]>
   getToday(today?: string): Promise<TodayView>
   getAncestors(id: number): Promise<Task[]>
+  /** Weekly recap for the week containing `date` (default: this week) */
+  getWeeklyRecap(date?: string): Promise<WeeklyRecap>
   createTask(input: CreateTaskInput): Promise<Task>
   updateTask(id: number, patch: UpdateTaskInput): Promise<Task>
   moveTask(id: number, newParentId: number | null, index?: number): Promise<Task>
@@ -87,6 +90,7 @@ export const CHANNELS = {
   getTree: 'tasks:getTree',
   getToday: 'tasks:getToday',
   getAncestors: 'tasks:getAncestors',
+  getWeeklyRecap: 'tasks:weeklyRecap',
   createTask: 'tasks:create',
   updateTask: 'tasks:update',
   moveTask: 'tasks:move',
