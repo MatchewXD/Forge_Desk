@@ -16,6 +16,7 @@ A personal Windows desktop app for managing all of my projects in one place: lon
 - `npm run typecheck` — type-check main/preload/shared and renderer
 - `npm run test:db` — smoke-test the shared DB layer in plain Node against a temp database
 - `npm run test:mcp` — end-to-end test of the MCP server over stdio (spawns it, calls every tool) against a temp database
+- `npm run test:calendar` — tests the calendar module (iCal parsing, recurrence, time zones, feed cache/offline, secret handling) in plain Node; no network
 - `npm run mcp` — run the MCP server on stdio (normally launched by Claude, not by hand)
 - `npm run dist` — build the Windows installer: `dist/Forge-Desk-Setup-<version>.exe` (unpacked app in `dist/win-unpacked/`)
 - `npm run test:queue` — end-to-end test of the `/work-queue` runner script against throwaway git repos and a temp database
@@ -34,10 +35,13 @@ src/
     connection.ts   openDatabase(), defaultDbPath() (WAL + busy_timeout for multi-process use)
     repository.ts   TaskRepository: all reads/writes and business rules
     index.ts        Public entry point (Node-only: pulls in node:sqlite)
-  mcp/server.ts     MCP server (stdio). Eleven tools, each a thin wrapper over TaskRepository
+  shared/calendar/  Read-only Google Calendar / iCal feeds (Node-only; see "Calendar" below)
+    ical.ts         Pure iCal parser + occurrence expansion (RRULE, EXDATE, RECURRENCE-ID, TZID, all-day)
+    service.ts      CalendarService: feed config, download + cache, getEvents(from, to)
+  mcp/server.ts     MCP server (stdio). Twelve tools, thin wrappers over TaskRepository / CalendarService
   main/             Electron main process: window, IPC handlers -> TaskRepository, external-change watcher
   preload/          contextBridge exposing a typed `window.forge` API
-  renderer/         React UI (sidebar, Tasks tree, Today screen, Completed archive, detail panel)
+  renderer/         React UI (sidebar, Tasks tree, Today screen, Completed archive, Settings, detail panel)
 scripts/            Node scripts run directly with Node's type stripping: tests (*-smoke.ts), queue.ts
                     (the /work-queue runner), install-commands.ts, make-icon.py
 tools/claude-code/  Source of the user-level /next-task and /work-queue commands (installed to
@@ -56,7 +60,8 @@ electron-builder.yml  Windows installer config (NSIS, per-user) — `npm run dis
 
 - **All business rules live in `TaskRepository`**, never in IPC handlers or UI. The app and the MCP server must behave identically, so anything both need goes in `src/shared/db`.
 - `src/shared/db` uses only erasable TypeScript (no enums, no parameter properties, no namespaces) and `.ts` extensions on relative imports, so it runs directly under `node` with type stripping as well as through Vite.
-- The renderer may import **only** `model.ts` and `dates.ts` from shared (types/pure helpers). Never import `index.ts`/`repository.ts` into renderer code.
+- The renderer may import **only** `model.ts` and `dates.ts` from shared (types/pure helpers). Never import `index.ts`/`repository.ts` or anything in `shared/calendar` into renderer code.
+- Calendar rules live in `CalendarService` (`src/shared/calendar`), the calendar counterpart of `TaskRepository`; the main process and the MCP server only wrap it.
 - Deadlines are local calendar dates stored as `YYYY-MM-DD` text. Timestamps (`created_at`, etc.) are ISO strings.
 - Schema changes: append a new migration to `schema.ts`; never edit a shipped one.
 
@@ -121,6 +126,7 @@ Tools (thin wrappers over `TaskRepository` — no logic of their own; tool args 
 - `move_task` — new_parent_id and/or index (validated against level rules)
 - `complete_task` — mark done, optionally `cascade` to descendants; on a recurring task, logs the occurrence and returns it with the next deadline
 - `get_today` — overdue / due today / next N days (same query as the Today screen)
+- `get_calendar_events` — Matt's calendar occurrences between `from` and `to` (default today + 6 days), see "Calendar" below
 - `get_queue_status` — the `/work-queue` runner: status, current task, heartbeat age, `alive`, end time, stop reason
 - `set_queue_paused` — pause/resume the runner (takes effect between tasks; can't start a stopped one)
 
@@ -147,7 +153,7 @@ Registration:
 ### Phase 1.7 — Claude Code handoff (done)
 Queue work for Claude Code from the app, have it built on a branch, review the result.
 1. In Forge Desk, create an item, set **Assignee: Claude Code**, write the spec in the description (and notes).
-2. In Claude Code, in the project's repo (see Phase 1.8), run **`/next-task`** (or `/next-task <id>`). It needs the `forge-desk` MCP server enabled and a clean working tree. It picks the highest-priority `todo` item assigned to `claude-code` (then earliest deadline, then lowest id), sets it `in_progress`, implements it on `claude/task-<id>-<slug>` from `main`, runs the repo's verification commands from its CLAUDE.md (here: typecheck / test:db / test:mcp / test:queue / build), commits (no push or merge), adds a report note (what was built, branch and commit, how to test, what needs the user), and sets the status to `review`. If the spec is unclear or the checks keep failing, it adds a note and sets the status to `blocked` instead. If nothing is queued, it says so and stops.
+2. In Claude Code, in the project's repo (see Phase 1.8), run **`/next-task`** (or `/next-task <id>`). It needs the `forge-desk` MCP server enabled and a clean working tree. It picks the highest-priority `todo` item assigned to `claude-code` (then earliest deadline, then lowest id), sets it `in_progress`, implements it on `claude/task-<id>-<slug>` from `main`, runs the repo's verification commands from its CLAUDE.md (here: typecheck / test:db / test:mcp / test:calendar / test:queue / build), commits (no push or merge), adds a report note (what was built, branch and commit, how to test, what needs the user), and sets the status to `review`. If the spec is unclear or the checks keep failing, it adds a note and sets the status to `blocked` instead. If nothing is queued, it says so and stops.
 3. Review the branch, then mark the item done (or add a note and set it back to `todo`).
 
 Data/UI: `assignee` field and filter (Tasks page), `review` status, append-only notes in the detail panel; MCP `add_note` / `list_notes` and `assignee` on create/update/list.
@@ -178,6 +184,17 @@ Matt talks only to Claude in chat; Claude queues tasks (assignee `claude-code`, 
 - **Permissions:** a headless/unattended session can't answer prompts, so the session needs these approved: the `forge-desk` MCP tools, `node <Forge_Desk>/scripts/queue.ts …`, the Agent tool, `git` commands in the repos, each repo's test/build commands, and file edits (`--permission-mode acceptEdits`). A task subagent that is denied a tool reports it; the session then stops with `permission denied: …` rather than failing every task.
 - **Desktop shortcuts** (`tools/shortcuts/`, install with `npm run install:shortcuts`): *Forge Workday* and *Forge Weekend* run `launch.ps1 -Mode Workday|Weekend` through `powershell.exe -WindowStyle Hidden`. Both open the Claude desktop app and Forge Desk via their Start-menu AppIDs (`Get-StartApps` by name, `shell:AppsFolder\<id>`), skipping one that's running (the Claude desktop app is told apart from the Claude Code CLI, also `claude.exe`, by its `WindowsApps`/`AnthropicClaude` path). Workday then opens a Windows Terminal tab (`wt -w 0 new-tab -d <WorkDir>`) running `claude --remote-control "Work queue" --permission-mode acceptEdits "/work-queue <Hours>"`, unless `queue.ts status` reports a live runner. Params: `-Hours` (default 8, 1–12), `-WorkDir` (default `E:\Coding`), `-PermissionMode`, `-SessionName`, `-DryRun` (print, launch nothing). Errors go to a message box. Icons: `python scripts/make-shortcut-icons.py build/icon.png tools/shortcuts`.
 - Stops at the time limit, after 3 tasks in a row end blocked, or when Matt says stop. Status is in `queue_state`: shown as the sidebar **queue badge** in the app (waiting / working on #id / paused / stopped / not responding), and readable/controllable from chat with `get_queue_status` / `set_queue_paused`.
+
+### Calendar — Google Calendar via the secret iCal address (done, view-only)
+Personal events (appointments etc.) from one or more Google Calendars, read-only.
+- **Settings › Calendars** (sidebar *Settings*): paste a calendar's *Secret address in iCal format* (Google Calendar › gear › Settings › the calendar under "Settings for my calendars" › *Integrate calendar*). `https://` and `webcal://` are accepted (`http://` only for localhost, for tests). Rename / remove / *Refresh now*.
+- **The address is a secret.** It is stored only in `calendars.json` next to the database (`%APPDATA%\ForgeDesk`; override the folder with `FORGE_DESK_CALENDAR_DIR`), never in the repo or the DB. It never leaves `CalendarService`: the renderer, IPC results, MCP results and stored error messages only get `urlHint` (`calendar.google.com/…/basic.ics`); download errors are built by us and scrubbed of the address. The input is a password field.
+- **Cache / offline:** each feed's last good download is kept in `calendar-cache/<id>.json` (raw .ics + `fetchedAt`, `attemptedAt`, `error`). A failed download keeps the old copy and records the error (shown in Settings and in the MCP result). Events are always computed from the cache, so the app and the MCP server (separate processes) see the same data.
+- **Refresh:** the main process downloads all feeds on start and every `CALENDAR_REFRESH_MS` (20 min), then sends `calendar:changed` to the renderer. The MCP tool re-downloads first if the cache is older than 20 min.
+- **Expansion** (`ical.ts`, pure, only `Intl`): RRULE (DAILY/WEEKLY/MONTHLY/YEARLY with INTERVAL, COUNT, UNTIL, BYDAY incl. ordinals like `-1FR`, BYMONTHDAY, BYMONTH, BYSETPOS, WKST), EXDATE, RDATE, RECURRENCE-ID overrides (moved or `STATUS:CANCELLED`), cancelled events, all-day and multi-day events, TZID (IANA, Windows names, mozilla-style prefixes), UTC and floating times (X-WR-TIMEZONE). Recurrence is expanded in the event's own wall-clock time and converted per occurrence, so DST is right. Output (`CalendarEvent` in `model.ts`) is in `CALENDAR_TIME_ZONE` = `America/Los_Angeles`: `startDate`/`endDate` (inclusive days), `startTime`/`endTime` (HH:MM, null for all-day), ISO `start`/`end`. Not supported: BYWEEKNO/BYYEARDAY/BYHOUR-style rules, RDATE periods.
+- **Today screen:** a *Calendar* section (today and tomorrow, with times) above the task sections, styled as dashed blue rows with no checkbox so events don't look like tasks. With no calendar configured it shows a "Connect Google Calendar" link to Settings.
+- **Timeline:** there is no Timeline view yet (Phase 2). When it's built, show events from `window.forge.getCalendarEvents(from, to)` next to deadlines, styled like the Today event rows.
+- **MCP `get_calendar_events`** `{ from?, to? }` (≤ 366 days): `{ timeZone, from, to, calendars: [{ name, lastFetchedAt, lastError }], events }`, descriptions trimmed to 500 chars, no feed addresses.
 
 ### Phase 2 — Kanban + timeline views (planned)
 - Kanban board grouped by status, filterable by vision/project, drag to change status

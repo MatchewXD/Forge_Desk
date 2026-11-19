@@ -1,10 +1,11 @@
-import type { TaskWithPath } from '@shared/db/model.ts'
+import type { CalendarEvent, TaskWithPath } from '@shared/db/model.ts'
+import { addDays } from '@shared/db/dates.ts'
 import { useForge } from '../store'
-import { longDate } from '../lib'
+import { eventTimeLabel, eventsOn, longDate } from '../lib'
 import { AssigneeTag, CheckButton, DeadlineChip, LevelTag, PriorityDot, RecurrenceTag } from '../components/Badges'
 
-export function TodayView(props: { onOpenTask: (id: number) => void }): React.JSX.Element {
-  const { today: view, tree } = useForge()
+export function TodayView(props: { onOpenTask: (id: number) => void; onOpenSettings: () => void }): React.JSX.Element {
+  const { today: view, tree, events, calendars } = useForge()
   if (!view) return <div className="view" />
 
   const total = view.overdue.length + view.dueToday.length + view.upcoming.length
@@ -33,6 +34,12 @@ export function TodayView(props: { onOpenTask: (id: number) => void }): React.JS
         </header>
 
         <div className="today-scroll">
+          <CalendarSection
+            today={view.today}
+            events={events}
+            configured={calendars.length > 0}
+            onOpenSettings={props.onOpenSettings}
+          />
           {total === 0 ? (
             <div className="empty">
               <h2>{tree.length === 0 ? 'Nothing here yet' : 'All clear'}</h2>
@@ -73,6 +80,67 @@ export function TodayView(props: { onOpenTask: (id: number) => void }): React.JS
           )}
         </div>
       </div>
+    </div>
+  )
+}
+
+/** Read-only events from Google Calendar for today and tomorrow, styled apart from tasks. */
+function CalendarSection(props: {
+  today: string
+  events: CalendarEvent[]
+  configured: boolean
+  onOpenSettings: () => void
+}): React.JSX.Element {
+  if (!props.configured) {
+    return (
+      <p className="muted calendar-hint">
+        <button type="button" className="link-btn inline" onClick={props.onOpenSettings}>
+          Connect Google Calendar
+        </button>{' '}
+        to see your appointments here.
+      </p>
+    )
+  }
+  const tomorrow = addDays(props.today, 1)
+  const days: [string, string][] = [
+    [props.today, 'Today'],
+    [tomorrow, 'Tomorrow']
+  ]
+  const count = eventsOn(props.events, props.today).length
+  return (
+    <section className="today-section calendar-section">
+      <h2 className="section-title">
+        Calendar <span className="count">{count}</span>
+      </h2>
+      {days.map(([day, label]) => {
+        const list = eventsOn(props.events, day)
+        return (
+          <div key={day} className="date-group">
+            <h3 className="date-heading">
+              {label} · {longDate(day)}
+            </h3>
+            {list.length === 0 ? (
+              <p className="muted event-empty">No events.</p>
+            ) : (
+              list.map((e) => <EventRow key={e.id} event={e} day={day} />)
+            )}
+          </div>
+        )
+      })}
+    </section>
+  )
+}
+
+function EventRow(props: { event: CalendarEvent; day: string }): React.JSX.Element {
+  const e = props.event
+  return (
+    <div className={`event-row${e.allDay ? ' all-day' : ''}`} title={e.description ?? undefined}>
+      <span className="event-time">{eventTimeLabel(e, props.day)}</span>
+      <div className="today-main">
+        <div className="today-title">{e.title}</div>
+        {e.location && <div className="today-path">{e.location}</div>}
+      </div>
+      <span className="event-cal">{e.calendarName}</span>
     </div>
   )
 }

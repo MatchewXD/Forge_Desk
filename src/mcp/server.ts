@@ -18,9 +18,12 @@ import {
   RECURRENCES,
   STATUSES,
   TaskRepository,
+  addDays,
   defaultDbPath,
-  openDatabase
+  openDatabase,
+  toLocalDateString
 } from '../shared/db/index.ts'
+import { CALENDAR_MAX_RANGE_DAYS, CALENDAR_REFRESH_MS, CalendarService } from '../shared/calendar/index.ts'
 
 // Who this server speaks for: authors notes when add_note gets no explicit author.
 // Set FORGE_DESK_AGENT=claude-code in Claude Code's config; Claude Desktop uses the default.
@@ -30,6 +33,7 @@ const AGENT = (ASSIGNEES as readonly string[]).includes(agentEnv ?? '') ? (agent
 const dbPath = defaultDbPath()
 const db = openDatabase(dbPath)
 const repo = new TaskRepository(db)
+const calendars = new CalendarService()
 
 const server = new McpServer({ name: 'forge-desk', version: '0.1.0' })
 
@@ -300,6 +304,45 @@ server.registerTool(
     annotations: { readOnlyHint: true }
   },
   (a) => run(() => repo.getToday(a.today, a.days))
+)
+
+server.registerTool(
+  'get_calendar_events',
+  {
+    title: "Get Matt's calendar events",
+    description:
+      "Matt's personal calendar (appointments, important events) from the Google Calendar feeds configured " +
+      'in Forge Desk Settings. Read-only. Returns every occurrence overlapping from..to (inclusive dates; ' +
+      'default: today and the next 6 days), with recurring events expanded. Dates and HH:MM times are in ' +
+      'America/Los_Angeles; all-day events have allDay=true and no times. If the cached copy is older than ' +
+      `${CALENDAR_REFRESH_MS / 60_000} minutes it is re-downloaded first; when offline the last good copy is ` +
+      'used and `calendars[].lastError` says why.',
+    inputSchema: {
+      from: date.optional().describe('First day (YYYY-MM-DD), default today'),
+      to: date.optional().describe(`Last day, inclusive (default from + 6 days; at most ${CALENDAR_MAX_RANGE_DAYS} days after from)`)
+    },
+    annotations: { readOnlyHint: true }
+  },
+  async (a) => {
+    if (calendars.isStale()) await calendars.refresh()
+    return run(() => {
+      const from = a.from ?? toLocalDateString()
+      const to = a.to ?? addDays(from, 6)
+      const sources = calendars.listSources()
+      return {
+        timeZone: calendars.timeZone,
+        from,
+        to,
+        // urlHint is left out on purpose: the feed address is a secret.
+        calendars: sources.map((s) => ({ name: s.name, lastFetchedAt: s.lastFetchedAt, lastError: s.lastError })),
+        events: calendars.getEvents(from, to).map(({ id: _id, calendarId: _cid, ...e }) => ({
+          ...e,
+          description: e.description && e.description.length > 500 ? `${e.description.slice(0, 500)}…` : e.description
+        })),
+        ...(sources.length === 0 ? { note: 'No calendars are configured (Forge Desk > Settings > Calendars).' } : {})
+      }
+    })
+  }
 )
 
 const shutdown = (): void => {

@@ -2,6 +2,8 @@
 // Type-only module: shared by preload (implementation) and renderer (consumer).
 import type {
   Assignee,
+  CalendarEvent,
+  CalendarSource,
   Note,
   QueueStatus,
   CreateTaskInput,
@@ -28,6 +30,17 @@ export interface ForgeApi {
   deleteTask(id: number): Promise<void>
   dbPath(): Promise<string>
   getQueueStatus(): Promise<QueueStatus>
+  /** Calendar occurrences overlapping [from, to] (inclusive dates), from the cached feeds */
+  getCalendarEvents(from: string, to?: string): Promise<CalendarEvent[]>
+  listCalendars(): Promise<CalendarSource[]>
+  /** Add a feed by its secret iCal address and download it. The address is never sent back. */
+  addCalendar(name: string, url: string): Promise<CalendarSource[]>
+  renameCalendar(id: string, name: string): Promise<CalendarSource[]>
+  removeCalendar(id: string): Promise<CalendarSource[]>
+  /** Re-download every feed now */
+  refreshCalendars(): Promise<CalendarSource[]>
+  /** Fires after calendar feeds were re-downloaded or changed */
+  onCalendarChange(cb: () => void): () => void
   /** Fires when the database is changed by another process (e.g. the MCP server). */
   onExternalChange(cb: () => void): () => void
 }
@@ -46,5 +59,12 @@ export const CHANNELS = {
   deleteTask: 'tasks:delete',
   dbPath: 'app:dbPath',
   getQueueStatus: 'queue:status',
+  getCalendarEvents: 'calendar:events',
+  listCalendars: 'calendar:list',
+  addCalendar: 'calendar:add',
+  renameCalendar: 'calendar:rename',
+  removeCalendar: 'calendar:remove',
+  refreshCalendars: 'calendar:refresh',
+  calendarChanged: 'calendar:changed',
   dbChanged: 'db:changed'
 } as const

@@ -5,6 +5,7 @@ import { Sidebar, type View } from './components/Sidebar'
 import { TasksView } from './views/TasksView'
 import { TodayView } from './views/TodayView'
 import { CompletedView } from './views/CompletedView'
+import { SettingsView } from './views/SettingsView'
 import { ancestorIds, countCompleted, indexTree } from './lib'
 import type { AddTarget } from './components/TaskTree'
 
@@ -87,9 +88,11 @@ export default function App(): React.JSX.Element {
         />
         <main className="content">
           {!forge.loaded ? null : view === 'today' ? (
-            <TodayView onOpenTask={openTask} />
+            <TodayView onOpenTask={openTask} onOpenSettings={() => navigate('settings')} />
           ) : view === 'completed' ? (
             <CompletedView />
+          ) : view === 'settings' ? (
+            <SettingsView />
           ) : (
             <TasksView
               today={today}
