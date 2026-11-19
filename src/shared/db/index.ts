@@ -14,6 +14,8 @@ export {
 export { AssetRepository, defaultAssetRoots, normalizeTag } from './assets.ts'
 export { scanAssetRoots, readImageSize, pathKey } from './asset-scan.ts'
 export { WatchRepository } from './watch-repository.ts'
+export { IdeaRepository, parseImageDataUrl } from './ideas.ts'
+export { parseMarkdown, parseInline, markdownToPlain, type MdBlock, type MdInline } from './markdown.ts'
 export {
   WatchError,
   parseChannelInput,

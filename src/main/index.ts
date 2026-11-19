@@ -3,8 +3,15 @@ import { dirname, join } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
 import {
   AssetRepository,
+  IdeaRepository,
   TaskRepository,
   WatchRepository,
+  type CreateIdeaInput,
+  type IdeaQuery,
+  type IdeaSortUndo,
+  type IdeaStatus,
+  type IdeaToTaskInput,
+  type UpdateIdeaInput,
   WATCH_CHECK_INTERVAL_MINUTES,
   type WatchCheckResult,
   type CreateTaskInput,
@@ -25,6 +32,7 @@ import appIcon from '../../build/icon.ico?asset'
 let db: DatabaseSync
 let repo: TaskRepository
 let watch: WatchRepository
+let ideas: IdeaRepository
 let mainWindow: BrowserWindow | null = null
 let website: WebsiteTaskboardService
 
@@ -97,6 +105,23 @@ function registerIpc(dbPath: string): void {
     watch.addChannelFromInput(input, { hideShorts })
   )
   handle(CHANNELS.checkWatchFeeds, () => checkWatchFeeds())
+  // Idea Vault
+  handle(CHANNELS.ideasSearch, (q?: IdeaQuery) => ideas.search(q))
+  handle(CHANNELS.ideasGet, (id: number) => ideas.getIdea(id))
+  handle(CHANNELS.ideasInbox, () => ideas.inboxQueue())
+  handle(CHANNELS.ideasCounts, () => ideas.counts())
+  handle(CHANNELS.ideasTags, () => ideas.listTags())
+  handle(CHANNELS.ideasCreate, (input: CreateIdeaInput) => ideas.createIdea({ ...input, addedBy: 'me' }))
+  handle(CHANNELS.ideasUpdate, (id: number, patch: UpdateIdeaInput) => ideas.updateIdea(id, patch))
+  handle(CHANNELS.ideasFile, (id: number, choice: { projectId: number | null; tags: string[]; status?: IdeaStatus }) =>
+    ideas.fileIdea(id, choice).undo
+  )
+  handle(CHANNELS.ideasUndoSort, (undo: IdeaSortUndo) => ideas.undoSort(undo))
+  handle(CHANNELS.ideasDelete, (id: number) => ideas.deleteIdea(id))
+  handle(CHANNELS.ideasImages, (ideaId: number) => ideas.listImages(ideaId))
+  handle(CHANNELS.ideasAddImage, (ideaId: number, name: string, dataUrl: string) => ideas.addImage(ideaId, name, dataUrl))
+  handle(CHANNELS.ideasRemoveImage, (imageId: number) => ideas.removeImage(imageId))
+  handle(CHANNELS.ideasToTask, (ideaId: number, input: IdeaToTaskInput) => ideas.turnIntoTask(repo, ideaId, input, 'me'))
 }
 
 /**
@@ -158,6 +183,7 @@ app.whenReady().then(() => {
   repo = new TaskRepository(db)
   website = new WebsiteTaskboardService()
   watch = new WatchRepository(db)
+  ideas = new IdeaRepository(db)
   registerIpc(dbPath)
   setupAssets({
     assets: new AssetRepository(db),

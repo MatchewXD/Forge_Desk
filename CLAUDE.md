@@ -17,6 +17,7 @@ A personal Windows desktop app for managing all of my projects in one place: lon
 - `npm run test:db` — smoke-test the shared DB layer in plain Node against a temp database
 - `npm run test:assets` — AI asset library test (scanner, the "Explicit" hard block, prompt import, search, metadata, read-only check) in plain Node against a temp database and a temp folder tree
 - `npm run test:watch` — Watch List: feed/URL parsing and `WatchRepository` rules against a temp database and a fake fetch (no network)
+- `npm run test:ideas` — Idea Vault: `IdeaRepository` (create/search/filters, Inbox sorting + undo, images, turn into task) and the Markdown parser, against a temp database
 - `npm run test:mcp` — end-to-end test of the MCP server over stdio (spawns it, calls every tool) against a temp database
 - `npm run test:website` — tests the read-only website taskboard module (config validation, summary, GET-only requests, cache/offline) with a fake fetch; never contacts the real site
 - `npm run mcp` — run the MCP server on stdio (normally launched by Claude, not by hand)
@@ -43,20 +44,22 @@ src/
     asset-import.ts Prompt auto-import from sidecars/logs (shots_log.jsonl, *_job.json, <stem>.txt)
     watch-feed.ts   Watch List: parse channel URL/@handle, resolve channel id, fetch + parse YouTube RSS
     watch-repository.ts  WatchRepository: Watch List reads/writes and rules (+ async feed checks)
+    ideas.ts        IdeaRepository: Idea Vault reads/writes, Inbox sorting, images, turn into task
+    markdown.ts     Safe Markdown -> block/inline tree (no HTML) for idea bodies. Renderer-safe.
     index.ts        Public entry point (Node-only: pulls in node:sqlite)
   shared/website/   Read-only togetherforge.net taskboard (Supabase) — NO Electron or React imports
     model.ts        Types + refresh constants. Renderer-safe.
     taskboard.ts    Pure: config validation (public key only), PostgREST GET paths, buildTaskboard()
     service.ts      WebsiteTaskboardService: config + cache files, GET-only fetch, rate limit, offline
     index.ts        Public entry point (Node-only: node:fs)
-  mcp/server.ts     MCP server (stdio). Sixteen tools, thin wrappers over TaskRepository / AssetRepository /
-                    WatchRepository / WebsiteTaskboardService
+  mcp/server.ts     MCP server (stdio). Nineteen tools, thin wrappers over TaskRepository / AssetRepository /
+                    WatchRepository / IdeaRepository / WebsiteTaskboardService
   main/             Electron main process: window, IPC handlers -> repositories, external-change watcher,
                     Watch List feed timer; assets.ts = forge-asset:// protocol, thumbnail cache, asset file
                     watcher, asset IPC
   preload/          contextBridge exposing a typed `window.forge` API
   renderer/         React UI (sidebar, Tasks tree, Today screen, Board, Timeline, Completed archive, AI Assets,
-                    Website page, Watch List, detail panel)
+                    Website page, Watch List, Idea Vault, detail panel)
 scripts/            Node scripts run directly with Node's type stripping: tests (*-smoke.ts), queue.ts
                     (the /work-queue runner), install-commands.ts, make-icon.py
 tools/claude-code/  Source of the user-level /next-task and /work-queue commands (installed to
@@ -73,9 +76,9 @@ electron-builder.yml  Windows installer config (NSIS, per-user) — `npm run dis
 
 ## Conventions
 
-- **All business rules live in `TaskRepository`** (assets: `AssetRepository`; Watch List: `WatchRepository`), never in IPC handlers or UI. The app and the MCP server must behave identically, so anything both need goes in `src/shared/db`.
+- **All business rules live in `TaskRepository`** (assets: `AssetRepository`; Watch List: `WatchRepository`; Idea Vault: `IdeaRepository`), never in IPC handlers or UI. The app and the MCP server must behave identically, so anything both need goes in `src/shared/db`.
 - `src/shared/db` uses only erasable TypeScript (no enums, no parameter properties, no namespaces) and `.ts` extensions on relative imports, so it runs directly under `node` with type stripping as well as through Vite.
-- The renderer may import **only** `db/model.ts`, `db/dates.ts`, `db/board.ts`, `db/timeline.ts` and `website/model.ts` from shared (types/pure helpers; each must also be listed in `tsconfig.web.json`). Never import an `index.ts`, `repository.ts`, `assets.ts` or `service.ts` into renderer code.
+- The renderer may import **only** `db/model.ts`, `db/dates.ts`, `db/board.ts`, `db/timeline.ts`, `db/markdown.ts` and `website/model.ts` from shared (types/pure helpers; each must also be listed in `tsconfig.web.json`). Never import an `index.ts`, `repository.ts`, `assets.ts` or `service.ts` into renderer code.
 - `src/shared/website` follows the same erasable-TypeScript / `.ts`-import rules. It is **strictly read-only** towards the site: GET requests to `/rest/v1/` only, `apikey` header only (no Bearer), and only a public anon / `sb_publishable_` key is accepted.
 - Deadlines are local calendar dates stored as `YYYY-MM-DD` text. Timestamps (`created_at`, etc.) are ISO strings.
 - Schema changes: append a new migration to `schema.ts`; never edit a shipped one.
@@ -98,9 +101,9 @@ Every item has: `title`, `description`, `status` (`todo` / `in_progress` / `bloc
 
 `task_notes` (task_id → tasks, cascade delete; `created_at`, `author` (same values as assignee), `text`) is an **append-only** log per item: `addNote` / `listNotes` only, and triggers reject UPDATE and DELETE except the cascade when the item itself is deleted.
 
-**Migrations:** `migrate()` turns foreign keys off while migrations run (so a migration can rebuild a table — SQLite can't alter a CHECK), runs `foreign_key_check` before each commit, and re-reads `user_version` under the write lock because the app and the MCP server may start at the same time. Migration 3 rebuilds `tasks` this way; migration 4 adds `repo_path`; migration 5 adds `queue_state`; migration 6 adds `daily_minimum` and `finish_by`; migration 7 adds the asset library tables (`app_settings`, `asset_roots`, `assets`, `asset_tags`); migration 8 adds `watch_channels` / `watch_videos` (and seeds the Based Camp channel).
+**Migrations:** `migrate()` turns foreign keys off while migrations run (so a migration can rebuild a table — SQLite can't alter a CHECK), runs `foreign_key_check` before each commit, and re-reads `user_version` under the write lock because the app and the MCP server may start at the same time. Migration 3 rebuilds `tasks` this way; migration 4 adds `repo_path`; migration 5 adds `queue_state`; migration 6 adds `daily_minimum` and `finish_by`; migration 7 adds the asset library tables (`app_settings`, `asset_roots`, `assets`, `asset_tags`); migration 8 adds `watch_channels` / `watch_videos` (and seeds the Based Camp channel); migration 9 adds the Idea Vault tables (`ideas`, `idea_tags`, `idea_images`).
 
-Migrations 6–8 were each written as "migration 6" on separate review branches and renumbered when they were combined (integration branch, Forge #148). A DB opened with one of those branches has `user_version` 6 but only that branch's schema, so these three carry a `present(db)` check (their tables/columns exist) and `nextMigration()` runs one whenever its schema is missing, **even below `user_version`**, and skips one (just moving `user_version` past it) when its schema is already there. Migrations 1–5 trust `user_version`. `test:db` upgrades a DB with each "migration 6" variant applied. A new migration that is written while other branches are open should get a `present` check too.
+Migrations 6–8 were each written as "migration 6" on separate review branches and renumbered when they were combined (integration branch, Forge #148). A DB opened with one of those branches has `user_version` 6 but only that branch's schema, so these three carry a `present(db)` check (their tables/columns exist) and `nextMigration()` runs one whenever its schema is missing, **even below `user_version`**, and skips one (just moving `user_version` past it) when its schema is already there. Migrations 1–5 trust `user_version`. `test:db` upgrades a DB with each "migration 6" variant applied. A new migration that is written while other branches are open should get a `present` check too (migration 9, Idea Vault, has one: it was written while the Money / time-tracking branches were open).
 
 `queue_state` is a single row (id 1) for the `/work-queue` runner: `status` (`running` = on a task, `idle` = waiting, `paused`, `stopped`), `paused` (pause requested; takes effect between tasks), `current_task_id`, `started_at`, `ends_at`, `heartbeat_at`, `stopped_reason`, `blocked_streak`. `getQueueStatus()` derives `alive`: not stopped and a heartbeat within `QUEUE_STALE_SECONDS` (150s) while waiting/paused, or `QUEUE_STALE_RUNNING_SECONDS` (4h) while on a task (a subagent is working and can't heartbeat).
 
@@ -128,6 +131,8 @@ Migrations 6–8 were each written as "migration 6" on separate review branches 
 - Items under a goal (any depth, except recurring ones) are left out of overdue / due today / upcoming, so nothing shows twice.
 
 `watch_channels` (`channel_id` = YouTube `UC…` id, unique; `title`, `url`, `hide_shorts` (default 1), `added_at`, `last_checked_at` (last *successful* check), `last_error`) and `watch_videos` (`video_id` = YouTube id, primary key; `channel_id` → watch_channels.channel_id, cascade delete; `title`, `description`, `url`, `thumbnail_url`, `published_at` (ISO, normalized with `toISOString`), `is_short` (feed link is `/shorts/`), `status` `seen` / `unwatched` / `watched`, `first_seen_at`, `watched_at`). See Phase 1.11.
+
+`ideas` (`title` (non-empty), `body` (Markdown), `status` `raw` / `exploring` / `approved` / `parked`, `project_id` → tasks (a project; `ON DELETE SET NULL`), `inbox` (1 = unsorted, default), `task_id` → tasks (the task made with Turn into task; `ON DELETE SET NULL`), `added_by` (same values as assignee), `created_at`, `updated_at`), `idea_tags` (lower-cased, cascade) and `idea_images` (`name`, `mime`, `data` BLOB, cascade). See Idea Vault below.
 
 **Database location:** `%APPDATA%\ForgeDesk\forge-desk.db` by default; override with the `FORGE_DESK_DB` environment variable (use this for tests and for pointing the MCP server at the same file).
 
@@ -158,6 +163,9 @@ Tools (thin wrappers over `TaskRepository` — no logic of their own; tool args 
 - `get_today` — overdue / due today / next N days (same query as the Today screen), plus `goals`: each daily-minimum goal's today items, done count, streak, remaining, projected finish, behind / required pace
 - `get_watch_list` — Watch List: unwatched videos (newest first), recently watched, followed channels; `include_descriptions: false` for a short answer
 - `mark_watched` — `video_ids` → watched (`unwatched: true` puts them back)
+- `add_idea` — save an idea (title, Markdown body, tags, project_id, status, inbox (default true)); `added_by` = the server's agent
+- `list_ideas` — search/filter ideas (text / tag / project_id (null = none) / status / inbox / limit (default 50) / offset), newest first, with `total`
+- `update_idea` — patch title / body / tags (or add_tags / remove_tags) / project_id / status / inbox
 - `get_queue_status` — the `/work-queue` runner: status, current task, heartbeat age, `alive`, end time, stop reason
 - `get_website_taskboard` — read-only togetherforge.net taskboard: summary, per-project/category progress, recent activity, open tasks (`refresh`, `recent_limit`, `open_task_limit`); see Phase 1.10
 - `set_queue_paused` — pause/resume the runner (takes effect between tasks; can't start a stopped one)
@@ -187,7 +195,7 @@ Registration:
 ### Phase 1.7 — Claude Code handoff (done)
 Queue work for Claude Code from the app, have it built on a branch, review the result.
 1. In Forge Desk, create an item, set **Assignee: Claude Code**, write the spec in the description (and notes).
-2. In Claude Code, in the project's repo (see Phase 1.8), run **`/next-task`** (or `/next-task <id>`). It needs the `forge-desk` MCP server enabled and a clean working tree. It picks the highest-priority `todo` item assigned to `claude-code` (then earliest deadline, then lowest id), sets it `in_progress`, implements it on `claude/task-<id>-<slug>` from `main`, runs the repo's verification commands from its CLAUDE.md (here: typecheck / test:db / test:assets / test:watch / test:mcp / test:queue / test:website / build), commits (no push or merge), adds a report note (what was built, branch and commit, how to test, what needs the user), and sets the status to `review`. If the spec is unclear or the checks keep failing, it adds a note and sets the status to `blocked` instead. If nothing is queued, it says so and stops.
+2. In Claude Code, in the project's repo (see Phase 1.8), run **`/next-task`** (or `/next-task <id>`). It needs the `forge-desk` MCP server enabled and a clean working tree. It picks the highest-priority `todo` item assigned to `claude-code` (then earliest deadline, then lowest id), sets it `in_progress`, implements it on `claude/task-<id>-<slug>` from `main`, runs the repo's verification commands from its CLAUDE.md (here: typecheck / test:db / test:assets / test:watch / test:ideas / test:mcp / test:queue / test:website / build), commits (no push or merge), adds a report note (what was built, branch and commit, how to test, what needs the user), and sets the status to `review`. If the spec is unclear or the checks keep failing, it adds a note and sets the status to `blocked` instead. If nothing is queued, it says so and stops.
 3. Review the branch, then mark the item done (or add a note and set it back to `todo`).
 
 Data/UI: `assignee` field and filter (Tasks page), `review` status, append-only notes in the detail panel; MCP `add_note` / `list_notes` and `assignee` on create/update/list.
@@ -236,6 +244,15 @@ Sidebar **Watch List** page: new videos from followed YouTube channels, kept unt
 - **UI (`views/WatchView.tsx`):** cards with thumbnail, title, date, description clamped to 3 lines (Show more), **Mark watched** (toast with Undo); collapsible Recently watched with Undo; **Channels** panel to add (URL/handle + Hide Shorts) / remove channels and toggle Hide Shorts. Links open in the default browser through the window-open handler. Sidebar badge = unwatched count. CSP allows `img-src https://*.ytimg.com` for thumbnails.
 - **MCP:** `get_watch_list`, `mark_watched`. The MCP server doesn't fetch feeds; it reads what the app last stored.
 - Patreon is not supported yet. Its per-user private RSS link (Patreon › Membership › "Get RSS link", podcast-style RSS 2.0) could be added later as a second source type with an RSS 2.0 parser; the link is a secret, so it would need to be stored privately.
+
+### Idea Vault (done)
+Sidebar **Idea Vault** page (`views/IdeasView.tsx`): ideas that aren't tasks yet. Rules in `IdeaRepository` (`src/shared/db/ideas.ts`).
+- **Idea:** title, Markdown body (rendered by `components/Markdown.tsx` from the safe parser in `db/markdown.ts`: headings, lists, quotes, code, bold/italic, http(s) links only, never raw HTML), tags (normalized like asset tags), linked project, status (Raw / Exploring / Approved / Parked), created date, who added it, images.
+- **Inbox:** new ideas land in the Inbox (`inbox = 1`) unless created with `inbox: false` (the All ideas tab's "New idea" does that; quick capture and MCP `add_idea` don't). The Inbox tab shows one idea at a time, oldest first, like the Money page's sort mode: pick a project (chips; 1–9 keys, 0 = none), tags (chips + suggestions) and status, **File it, next** (Enter) → `fileIdea()` sets them and clears `inbox`; **Skip** (S / →) moves it to the end of this session's queue; **Undo last** (U / Ctrl+Z) → `undoSort()` restores project/status/tags/inbox. Sidebar badge = Inbox count.
+- **All ideas:** search (title, body, tags; every word must match) and filters (tag, project or "No project", status, Inbox/sorted), newest first; filters remembered (`forge:ideasFilters`). Click a card for the detail panel: edit title, status, project, tags, body (Edit/Preview), images, Back to Inbox / Mark sorted, Delete.
+- **Images:** PNG/JPEG/GIF/WebP, ≤ 10 MB each, ≤ 20 per idea (`IDEA_IMAGE_*` in model.ts), stored as BLOBs in the DB and shown as `data:` URLs (CSP already allows `img-src data:`). Add with the file picker or paste into the detail panel. MCP sees only `imageCount`.
+- **Turn into task:** pick a milestone (the idea's project's milestones first; "show every project" toggle) and a priority → `turnIntoTask()` creates the task (title, body as description), adds a note on the task ("Created from Idea Vault idea #N …"), sets the idea's `task_id`, status Approved and takes it out of the Inbox, all in one transaction. One live task per idea; if the task is deleted the link clears and it can be turned into a task again. "Open task" jumps to it in the Tasks tree.
+- **MCP:** `add_idea`, `list_ideas`, `update_idea` so Claude in chat can save ideas as they come up (they wait in the Inbox).
 
 ### Phase 2 — Kanban + timeline views
 **Board (done)** — sidebar **Board** page (`src/renderer/src/views/BoardView.tsx`, model in `src/shared/db/board.ts`):

@@ -476,7 +476,7 @@ try {
   // migration 6, then renumbered 6 / 7 / 8. A real DB may have been opened with any one of those
   // branches (user_version 6, only that branch's schema); every shape must upgrade to the full schema.
   {
-    assert.equal(SCHEMA_VERSION, 8)
+    assert.equal(SCHEMA_VERSION, 9)
     const tableExists = (d: DatabaseSync, name: string): boolean =>
       d.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name) !== undefined
     const columnExists = (d: DatabaseSync, table: string, col: string): boolean =>
@@ -486,7 +486,10 @@ try {
       { name: 'v6 daily minimums (#142)', version: 6, apply: [6] },
       { name: 'v6 AI asset library (#63)', version: 6, apply: [7] },
       { name: 'v6 Watch List (#144)', version: 6, apply: [8] },
-      { name: 'v7 daily minimums + assets', version: 7, apply: [6, 7] }
+      { name: 'v7 daily minimums + assets', version: 7, apply: [6, 7] },
+      // Idea Vault (#164) was written as migration 9 while other branches were open
+      { name: 'v8 + Idea Vault', version: 9, apply: [6, 7, 8, 9] },
+      { name: 'v6 Watch List + Idea Vault', version: 9, apply: [8, 9] }
     ]
     for (const v of variants) {
       const p = join(dir, `variant-${v.version}-${v.apply.join('')}.db`)
@@ -504,9 +507,9 @@ try {
         const d = openDatabase(p)
         try {
           const ver = (d.prepare('PRAGMA user_version').get() as { user_version: number }).user_version
-          assert.equal(ver, 8, v.name)
+          assert.equal(ver, 9, v.name)
           assert.ok(columnExists(d, 'tasks', 'daily_minimum') && columnExists(d, 'tasks', 'finish_by'), v.name)
-          for (const t of ['app_settings', 'asset_roots', 'assets', 'asset_tags', 'watch_channels', 'watch_videos']) {
+          for (const t of ['app_settings', 'asset_roots', 'assets', 'asset_tags', 'watch_channels', 'watch_videos', 'ideas', 'idea_tags', 'idea_images']) {
             assert.ok(tableExists(d, t), `${v.name}: ${t}`)
           }
           const task = d.prepare('SELECT title, daily_minimum FROM tasks WHERE id = 1').get() as {

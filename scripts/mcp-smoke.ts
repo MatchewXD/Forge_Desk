@@ -42,6 +42,7 @@ try {
   await client.connect(transport)
   const tools = (await client.listTools()).tools.map((t) => t.name).sort()
   assert.deepEqual(tools, [
+    'add_idea',
     'add_note',
     'complete_task',
     'create_task',
@@ -50,6 +51,7 @@ try {
     'get_today',
     'get_watch_list',
     'get_website_taskboard',
+    'list_ideas',
     'list_notes',
     'list_tasks',
     'mark_watched',
@@ -57,6 +59,7 @@ try {
     'search_assets',
     'set_queue_paused',
     'update_asset',
+    'update_idea',
     'update_task'
   ])
 
@@ -241,6 +244,24 @@ try {
   assert.deepEqual(wl.recentlyWatched.map((v: any) => v.videoId), ['vid1'])
   assert.equal((await call('mark_watched', { video_ids: ['vid1'], unwatched: true }))[0].status, 'unwatched')
   await assert.rejects(call('mark_watched', { video_ids: ['nope'] }), /not on the watch list/)
+
+  // Idea Vault: add_idea lands in the Inbox, authored by this server's agent
+  const idea = await call('add_idea', { title: 'Grappling hook', body: 'Swing **between** roofs', tags: ['Mechanic'] })
+  assert.deepEqual([idea.inbox, idea.status, idea.addedBy, idea.tags], [true, 'raw', 'claude-code', ['mechanic']])
+  const filedIdea = await call('add_idea', { title: 'Vault page', project_id: project.id, status: 'exploring', inbox: false })
+  assert.equal(filedIdea.projectTitle, 'Project')
+  let ideaList = await call('list_ideas')
+  assert.equal(ideaList.total, 2)
+  assert.deepEqual(ideaList.ideas.map((i: any) => i.title), ['Vault page', 'Grappling hook'])
+  assert.deepEqual((await call('list_ideas', { inbox: true })).ideas.map((i: any) => i.id), [idea.id])
+  assert.deepEqual((await call('list_ideas', { text: 'roofs' })).ideas.map((i: any) => i.id), [idea.id])
+  assert.deepEqual((await call('list_ideas', { project_id: project.id, status: ['exploring'] })).ideas.map((i: any) => i.id), [filedIdea.id])
+  const upd = await call('update_idea', { id: idea.id, add_tags: ['Movement'], project_id: project.id, status: 'approved', inbox: false })
+  assert.deepEqual([upd.tags, upd.projectId, upd.status, upd.inbox], [['mechanic', 'movement'], project.id, 'approved', false])
+  ideaList = await call('list_ideas', { tag: 'movement' })
+  assert.deepEqual(ideaList.ideas.map((i: any) => i.id), [idea.id])
+  await assert.rejects(call('update_idea', { id: idea.id, project_id: ms1.id }), /not a project/)
+  await assert.rejects(call('update_idea', { id: 9999, title: 'x' }), /not found/)
 
   // Repository rules surface as tool errors
   await assert.rejects(call('create_task', { title: 'Bad', parent_id: vision.id, level: 'task' }), /must be a project/)

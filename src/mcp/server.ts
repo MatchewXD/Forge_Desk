@@ -15,6 +15,8 @@ import {
   ASSET_KINDS,
   ASSIGNEES,
   AssetRepository,
+  IDEA_STATUSES,
+  IdeaRepository,
   LEVELS,
   MAX_DAILY_MINIMUM,
   PRIORITIES,
@@ -38,6 +40,7 @@ const repo = new TaskRepository(db)
 const assets = new AssetRepository(db)
 const website = new WebsiteTaskboardService()
 const watch = new WatchRepository(db)
+const ideas = new IdeaRepository(db)
 
 const server = new McpServer({ name: 'forge-desk', version: '0.1.0' })
 
@@ -499,6 +502,115 @@ server.registerTool(
   },
   (a) =>
     run(() => (a.unwatched ? a.video_ids.map((v) => watch.markUnwatched(v)) : watch.markWatched(a.video_ids)))
+)
+
+// ---- Idea Vault ----
+const ideaStatus = z
+  .enum(IDEA_STATUSES)
+  .describe('raw (just captured), exploring (being thought through), approved (going ahead), parked (not now)')
+const IDEA_ABOUT =
+  'The Idea Vault in Forge Desk holds ideas that are not tasks yet (game ideas, community suggestions, video ' +
+  'ideas, Forge Desk features, ...). Each idea has a title, a Markdown body, tags (lower-cased), an optional ' +
+  'linked project (a project-level item from list_tasks), a status and an Inbox flag: new ideas wait in the ' +
+  "Inbox until the user sorts them in the app. 'Turn into task' (in the app) links an idea to a task (taskId)."
+
+server.registerTool(
+  'add_idea',
+  {
+    title: 'Save an idea',
+    description:
+      IDEA_ABOUT +
+      ' Use this to save an idea whenever the user mentions one in passing. It lands in the Inbox for him to ' +
+      'sort (project / tags) unless inbox=false. Put details in body as Markdown.',
+    inputSchema: {
+      title: z.string().min(1),
+      body: z.string().optional().describe('Markdown'),
+      tags: z.array(z.string()).optional(),
+      project_id: id.nullable().optional().describe('A project-level item to link it to'),
+      status: ideaStatus.optional().describe('Default raw'),
+      inbox: z.boolean().optional().describe('Default true (wait in the Inbox to be sorted)')
+    }
+  },
+  (a) =>
+    run(() =>
+      ideas.createIdea({
+        title: a.title,
+        body: a.body,
+        tags: a.tags,
+        projectId: a.project_id,
+        status: a.status,
+        inbox: a.inbox,
+        addedBy: AGENT
+      })
+    )
+)
+
+server.registerTool(
+  'list_ideas',
+  {
+    title: 'List ideas',
+    description:
+      IDEA_ABOUT +
+      ' Search and filter ideas, newest first. text matches title, body and tags. Returns total and the ideas ' +
+      '(imageCount says how many images are attached; the images themselves are only shown in the app).',
+    inputSchema: {
+      text: z.string().optional(),
+      tag: z.string().optional(),
+      project_id: id.nullable().optional().describe('Only ideas linked to this project (null = no project)'),
+      status: z.union([ideaStatus, z.array(ideaStatus)]).optional(),
+      inbox: z.boolean().optional().describe('true = only unsorted Inbox ideas, false = only sorted ones'),
+      limit: z.number().int().min(1).max(500).optional().describe('Default 50'),
+      offset: z.number().int().min(0).optional()
+    },
+    annotations: { readOnlyHint: true }
+  },
+  (a) =>
+    run(() =>
+      ideas.search({
+        text: a.text,
+        tag: a.tag,
+        projectId: a.project_id,
+        status: a.status,
+        inbox: a.inbox,
+        limit: a.limit ?? 50,
+        offset: a.offset
+      })
+    )
+)
+
+server.registerTool(
+  'update_idea',
+  {
+    title: 'Update an idea',
+    description:
+      IDEA_ABOUT +
+      ' Only the fields you pass change. tags replaces all tags; add_tags / remove_tags edit them. ' +
+      'project_id must be a project-level item (null unlinks). inbox=false files it out of the Inbox.',
+    inputSchema: {
+      id,
+      title: z.string().min(1).optional(),
+      body: z.string().optional().describe('Markdown (replaces the whole body)'),
+      tags: z.array(z.string()).optional(),
+      add_tags: z.array(z.string()).optional(),
+      remove_tags: z.array(z.string()).optional(),
+      project_id: id.nullable().optional(),
+      status: ideaStatus.optional(),
+      inbox: z.boolean().optional()
+    }
+  },
+  (a) =>
+    run(() =>
+      ideas.updateIdea(a.id, {
+        title: a.title,
+        body: a.body,
+        tags: a.tags,
+        addTags: a.add_tags,
+        removeTags: a.remove_tags,
+        projectId: a.project_id,
+        status: a.status,
+        inbox: a.inbox
+      })
+    )
 )
 
 const shutdown = (): void => {
