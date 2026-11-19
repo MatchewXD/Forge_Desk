@@ -21,6 +21,7 @@ import {
   RECURRENCES,
   STATUSES,
   TaskRepository,
+  WatchRepository,
   defaultDbPath,
   openDatabase
 } from '../shared/db/index.ts'
@@ -36,6 +37,7 @@ const db = openDatabase(dbPath)
 const repo = new TaskRepository(db)
 const assets = new AssetRepository(db)
 const website = new WebsiteTaskboardService()
+const watch = new WatchRepository(db)
 
 const server = new McpServer({ name: 'forge-desk', version: '0.1.0' })
 
@@ -413,6 +415,7 @@ server.registerTool(
     )
 )
 
+server.registerTool(
   'get_website_taskboard',
   {
     title: 'Get website taskboard',
@@ -448,6 +451,54 @@ server.registerTool(
         openTasks: data.openTasks.slice(0, openLimit)
       }
     })
+)
+
+server.registerTool(
+  'get_watch_list',
+  {
+    title: 'Get watch list',
+    description:
+      "The user's Watch List: new videos from the YouTube channels he follows, that he hasn't marked watched " +
+      '(newest first; title, channel, publish date, URL, description). Videos only appear if published after ' +
+      'the channel was added, and stay until marked watched. Also returns the last few watched videos ' +
+      '(recentlyWatched) and the followed channels with their last check time / error. The Forge Desk app ' +
+      'checks the feeds while it is open, so the list can be a little behind if the app is closed.',
+    inputSchema: {
+      include_descriptions: z
+        .boolean()
+        .optional()
+        .describe('Include full video descriptions (default true; false keeps the answer short)')
+    },
+    annotations: { readOnlyHint: true }
+  },
+  (a) =>
+    run(() => {
+      const list = watch.getWatchList()
+      if (a.include_descriptions !== false) return list
+      const strip = (v: (typeof list.unwatched)[number]): Omit<typeof v, 'description'> => {
+        const { description: _d, ...rest } = v
+        return rest
+      }
+      return { ...list, unwatched: list.unwatched.map(strip), recentlyWatched: list.recentlyWatched.map(strip) }
+    })
+)
+
+server.registerTool(
+  'mark_watched',
+  {
+    title: 'Mark videos watched',
+    description:
+      'Mark one or more Watch List videos as watched (by YouTube video id, the videoId from get_watch_list). ' +
+      'They leave the list and show under "Recently watched" in the app, where the user can undo it. ' +
+      'unwatched=true puts them back on the list instead.',
+    inputSchema: {
+      video_ids: z.array(z.string().min(1)).min(1),
+      unwatched: z.boolean().optional().describe('Undo: put the videos back on the list')
+    },
+    annotations: { idempotentHint: true }
+  },
+  (a) =>
+    run(() => (a.unwatched ? a.video_ids.map((v) => watch.markUnwatched(v)) : watch.markWatched(a.video_ids)))
 )
 
 const shutdown = (): void => {

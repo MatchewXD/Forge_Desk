@@ -1,8 +1,24 @@
 import type { DatabaseSync } from 'node:sqlite'
 
+/**
+ * A migration: its SQL, plus (for migrations that were first written on parallel review branches)
+ * a check for whether its schema is already there. See migrate().
+ */
+interface Migration {
+  sql: string
+  /** True if this migration's tables/columns already exist in the database. */
+  present?: (db: DatabaseSync) => boolean
+}
+
+const hasTable = (db: DatabaseSync, name: string): boolean =>
+  db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name) !== undefined
+
+const hasColumn = (db: DatabaseSync, table: string, column: string): boolean =>
+  db.prepare('SELECT 1 FROM pragma_table_info(?) WHERE name = ?').get(table, column) !== undefined
+
 // Append-only list of migrations. PRAGMA user_version records how many have run.
 // Never edit a migration once it has shipped — add a new one.
-const MIGRATIONS: string[] = [
+const MIGRATIONS: (string | Migration)[] = [
   `
   CREATE TABLE tasks (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -100,15 +116,25 @@ const MIGRATIONS: string[] = [
   );
   INSERT INTO queue_state (id) VALUES (1);
   `,
+  // Migrations 6, 7 and 8 were each written as "migration 6" on separate review branches (daily
+  // minimums #142, AI asset library #63, Watch List #144) and renumbered when they were combined.
+  // A database opened with one of those branches has user_version 6 and only that branch's schema,
+  // so each of them is detected by its tables/columns (present) rather than by the version number.
+  //
   // 6: daily-minimum goals on milestones/tasks ("Today's N").
-  `
+  {
+    present: (db) => hasColumn(db, 'tasks', 'daily_minimum') && hasColumn(db, 'tasks', 'finish_by'),
+    sql: `
   ALTER TABLE tasks ADD COLUMN daily_minimum INTEGER
     CHECK (daily_minimum IS NULL OR daily_minimum > 0);
   ALTER TABLE tasks ADD COLUMN finish_by TEXT;
-  `,
+  `
+  },
   // 7: AI asset library — scan roots, indexed media files, their tags, and small app settings.
   // Metadata lives here only; the asset files themselves are never written.
-  `
+  {
+    present: (db) => ['app_settings', 'asset_roots', 'assets', 'asset_tags'].every((n) => hasTable(db, n)),
+    sql: `
   CREATE TABLE app_settings (
     key    TEXT PRIMARY KEY,
     value  TEXT NOT NULL
@@ -154,33 +180,99 @@ const MIGRATIONS: string[] = [
   ) WITHOUT ROWID;
   CREATE INDEX idx_asset_tags_tag ON asset_tags(tag);
   `
+  },
+  // 8: Watch List — followed YouTube channels and the videos seen in their feeds.
+  // Seeds Based Camp (Malcolm & Simone Collins). added_at = now, so its existing videos count as
+  // already seen on the first check and only newer ones show up.
+  {
+    present: (db) => hasTable(db, 'watch_channels') && hasTable(db, 'watch_videos'),
+    sql: `
+  CREATE TABLE watch_channels (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    channel_id       TEXT NOT NULL UNIQUE,
+    title            TEXT NOT NULL,
+    url              TEXT NOT NULL,
+    hide_shorts      INTEGER NOT NULL DEFAULT 1,
+    added_at         TEXT NOT NULL,
+    last_checked_at  TEXT,
+    last_error       TEXT
+  );
+  CREATE TABLE watch_videos (
+    video_id       TEXT PRIMARY KEY,
+    channel_id     TEXT NOT NULL REFERENCES watch_channels(channel_id) ON DELETE CASCADE,
+    title          TEXT NOT NULL,
+    description    TEXT NOT NULL DEFAULT '',
+    url            TEXT NOT NULL,
+    thumbnail_url  TEXT,
+    published_at   TEXT NOT NULL,
+    is_short       INTEGER NOT NULL DEFAULT 0,
+    status         TEXT NOT NULL CHECK (status IN ('seen','unwatched','watched')),
+    first_seen_at  TEXT NOT NULL,
+    watched_at     TEXT
+  );
+  CREATE INDEX idx_watch_videos_status ON watch_videos(status, published_at);
+  CREATE INDEX idx_watch_videos_channel ON watch_videos(channel_id);
+  INSERT INTO watch_channels (channel_id, title, url, hide_shorts, added_at)
+    VALUES ('UCKl1rNF6tE8waTadKDiYKmg', 'Based Camp with Simone & Malcolm Collins',
+            'https://www.youtube.com/@SimoneandMalcolm', 1, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
+  `
+  }
 ]
+
+const sqlOf = (m: string | Migration): string => (typeof m === 'string' ? m : m.sql)
+const isPresent = (db: DatabaseSync, m: string | Migration): boolean | undefined =>
+  typeof m === 'string' || !m.present ? undefined : m.present(db)
+
+/**
+ * The next migration to run, given the stored user_version, or null if none.
+ * - A migration with a present() check runs whenever its schema is missing, even below user_version
+ *   (a DB at version 6 from the asset-library branch still needs daily minimums and the Watch List).
+ * - At or above user_version it is skipped (user_version moves past it) when its schema is already
+ *   there.
+ * - Migrations without a check (1-5, all shipped in order on main) trust user_version.
+ */
+function nextMigration(db: DatabaseSync, version: number): { index: number; skip: boolean } | null {
+  for (let i = 0; i < MIGRATIONS.length; i++) {
+    const present = isPresent(db, MIGRATIONS[i])
+    if (i < version) {
+      if (present === false) return { index: i, skip: false }
+    } else {
+      return { index: i, skip: present === true }
+    }
+  }
+  return null
+}
 
 /**
  * Runs pending migrations, each in its own transaction. Foreign keys are switched off while
  * they run (the PRAGMA is a no-op inside a transaction, so it's set outside) so a migration can
- * rebuild a table, and each one must pass foreign_key_check before it commits.
+ * rebuild a table, and each one must pass foreign_key_check before it commits. Which migrations are
+ * pending is decided by nextMigration(): user_version, plus a schema check for migrations 6-8.
  */
 export function migrate(db: DatabaseSync): void {
   const userVersion = (): number =>
     (db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version
-  if (userVersion() >= MIGRATIONS.length) return
+  if (nextMigration(db, userVersion()) === null) return
   db.exec('PRAGMA foreign_keys = OFF')
   try {
     for (;;) {
       db.exec('BEGIN IMMEDIATE')
       try {
         // Re-read under the write lock: the app and the MCP server may start together.
-        let version = userVersion()
-        if (version >= MIGRATIONS.length) {
+        const version = userVersion()
+        const next = nextMigration(db, version)
+        if (next === null) {
           db.exec('COMMIT')
           break
         }
-        db.exec(MIGRATIONS[version])
-        const broken = db.prepare('PRAGMA foreign_key_check').all()
-        if (broken.length) throw new Error(`Migration ${version + 1} broke foreign keys: ${JSON.stringify(broken)}`)
-        version++
-        db.exec(`PRAGMA user_version = ${version}`)
+        if (!next.skip) {
+          db.exec(sqlOf(MIGRATIONS[next.index]))
+          const broken = db.prepare('PRAGMA foreign_key_check').all()
+          if (broken.length) {
+            throw new Error(`Migration ${next.index + 1} broke foreign keys: ${JSON.stringify(broken)}`)
+          }
+        }
+        db.exec(`PRAGMA user_version = ${Math.max(version, next.index + 1)}`)
         db.exec('COMMIT')
       } catch (err) {
         db.exec('ROLLBACK')

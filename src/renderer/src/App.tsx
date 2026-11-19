@@ -9,6 +9,7 @@ import { BoardView } from './views/BoardView'
 import { TimelineView } from './views/TimelineView'
 import { AssetsView } from './views/AssetsView'
 import { WebsiteView } from './views/WebsiteView'
+import { WatchView } from './views/WatchView'
 import { ancestorIds, countCompleted, indexTree, loadPref, savePref } from './lib'
 import type { AddTarget } from './components/TaskTree'
 
@@ -82,7 +83,8 @@ export default function App(): React.JSX.Element {
           counts={{
             overdue: forge.today?.overdue.length ?? 0,
             today: forge.today?.dueToday.length ?? 0,
-            completed: completedCount
+            completed: completedCount,
+            watch: forge.watch?.unwatched.length ?? 0
           }}
         />
         <main className="content">
@@ -98,6 +100,8 @@ export default function App(): React.JSX.Element {
             <AssetsView />
           ) : view === 'website' ? (
             <WebsiteView />
+          ) : view === 'watch' ? (
+            <WatchView />
           ) : (
             <TasksView
               today={today}

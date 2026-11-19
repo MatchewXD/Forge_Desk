@@ -17,7 +17,11 @@ import type {
   TaskNode,
   TodayView,
   TreeOptions,
-  UpdateTaskInput
+  UpdateTaskInput,
+  WatchChannel,
+  WatchCheckResult,
+  WatchList,
+  WatchVideo
 } from '../shared/db/model.ts'
 import type { WebsiteConfig, WebsiteTaskboard } from '../shared/website/model.ts'
 
@@ -43,6 +47,15 @@ export interface ForgeApi {
   saveWebsiteConfig(config: WebsiteConfig): Promise<WebsiteConfig>
   /** Read-only website taskboard; cached, contacts the site at most every 5 min (1 min with refresh) */
   getWebsiteTaskboard(refresh?: boolean): Promise<WebsiteTaskboard>
+  getWatchList(): Promise<WatchList>
+  markWatched(videoId: string): Promise<WatchVideo>
+  markUnwatched(videoId: string): Promise<WatchVideo>
+  /** Resolve a channel URL / @handle over the network and follow it (current videos count as seen). */
+  addWatchChannel(input: string, hideShorts: boolean): Promise<WatchChannel>
+  removeWatchChannel(channelId: string): Promise<void>
+  setWatchHideShorts(channelId: string, hide: boolean): Promise<WatchChannel>
+  /** Check every channel's feed now (also runs on start and on a timer in the main process). */
+  checkWatchFeeds(): Promise<WatchCheckResult>
   /** Fires when the database is changed by another process (e.g. the MCP server). */
   onExternalChange(cb: () => void): () => void
   assets: AssetsApi
@@ -87,6 +100,13 @@ export const CHANNELS = {
   getWebsiteConfig: 'website:getConfig',
   saveWebsiteConfig: 'website:saveConfig',
   getWebsiteTaskboard: 'website:getTaskboard',
+  getWatchList: 'watch:list',
+  markWatched: 'watch:markWatched',
+  markUnwatched: 'watch:markUnwatched',
+  addWatchChannel: 'watch:addChannel',
+  removeWatchChannel: 'watch:removeChannel',
+  setWatchHideShorts: 'watch:setHideShorts',
+  checkWatchFeeds: 'watch:check',
   dbChanged: 'db:changed',
   assetsSearch: 'assets:search',
   assetsGet: 'assets:get',

@@ -24,6 +24,13 @@ const api: ForgeApi = {
   getWebsiteConfig: () => call(CHANNELS.getWebsiteConfig),
   saveWebsiteConfig: (config) => call(CHANNELS.saveWebsiteConfig, config),
   getWebsiteTaskboard: (refresh) => call(CHANNELS.getWebsiteTaskboard, refresh),
+  getWatchList: () => call(CHANNELS.getWatchList),
+  markWatched: (videoId) => call(CHANNELS.markWatched, videoId),
+  markUnwatched: (videoId) => call(CHANNELS.markUnwatched, videoId),
+  addWatchChannel: (input, hideShorts) => call(CHANNELS.addWatchChannel, input, hideShorts),
+  removeWatchChannel: (channelId) => call(CHANNELS.removeWatchChannel, channelId),
+  setWatchHideShorts: (channelId, hide) => call(CHANNELS.setWatchHideShorts, channelId, hide),
+  checkWatchFeeds: () => call(CHANNELS.checkWatchFeeds),
   onExternalChange: (cb) => {
     const listener = (): void => cb()
     ipcRenderer.on(CHANNELS.dbChanged, listener)

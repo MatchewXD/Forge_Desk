@@ -13,3 +13,16 @@ export {
 } from './repository.ts'
 export { AssetRepository, defaultAssetRoots, normalizeTag } from './assets.ts'
 export { scanAssetRoots, readImageSize, pathKey } from './asset-scan.ts'
+export { WatchRepository } from './watch-repository.ts'
+export {
+  WatchError,
+  parseChannelInput,
+  parseChannelFeed,
+  channelIdFromPage,
+  fetchChannelFeed,
+  resolveChannel,
+  feedUrl,
+  type FetchLike,
+  type FeedVideo,
+  type ChannelFeed
+} from './watch-feed.ts'

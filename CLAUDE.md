@@ -16,6 +16,7 @@ A personal Windows desktop app for managing all of my projects in one place: lon
 - `npm run typecheck` — type-check main/preload/shared and renderer
 - `npm run test:db` — smoke-test the shared DB layer in plain Node against a temp database
 - `npm run test:assets` — AI asset library test (scanner, the "Explicit" hard block, prompt import, search, metadata, read-only check) in plain Node against a temp database and a temp folder tree
+- `npm run test:watch` — Watch List: feed/URL parsing and `WatchRepository` rules against a temp database and a fake fetch (no network)
 - `npm run test:mcp` — end-to-end test of the MCP server over stdio (spawns it, calls every tool) against a temp database
 - `npm run test:website` — tests the read-only website taskboard module (config validation, summary, GET-only requests, cache/offline) with a fake fetch; never contacts the real site
 - `npm run mcp` — run the MCP server on stdio (normally launched by Claude, not by hand)
@@ -40,19 +41,22 @@ src/
     assets.ts       AssetRepository: AI asset library roots, index, search, metadata (Phase 3)
     asset-scan.ts   Read-only folder walker + image header reader; enforces the "Explicit" block
     asset-import.ts Prompt auto-import from sidecars/logs (shots_log.jsonl, *_job.json, <stem>.txt)
+    watch-feed.ts   Watch List: parse channel URL/@handle, resolve channel id, fetch + parse YouTube RSS
+    watch-repository.ts  WatchRepository: Watch List reads/writes and rules (+ async feed checks)
     index.ts        Public entry point (Node-only: pulls in node:sqlite)
   shared/website/   Read-only togetherforge.net taskboard (Supabase) — NO Electron or React imports
     model.ts        Types + refresh constants. Renderer-safe.
     taskboard.ts    Pure: config validation (public key only), PostgREST GET paths, buildTaskboard()
     service.ts      WebsiteTaskboardService: config + cache files, GET-only fetch, rate limit, offline
     index.ts        Public entry point (Node-only: node:fs)
-  mcp/server.ts     MCP server (stdio). Fourteen tools, thin wrappers over TaskRepository / AssetRepository /
-                    WebsiteTaskboardService
-  main/             Electron main process: window, IPC handlers -> TaskRepository, external-change watcher;
-                    assets.ts = forge-asset:// protocol, thumbnail cache, asset file watcher, asset IPC
+  mcp/server.ts     MCP server (stdio). Sixteen tools, thin wrappers over TaskRepository / AssetRepository /
+                    WatchRepository / WebsiteTaskboardService
+  main/             Electron main process: window, IPC handlers -> repositories, external-change watcher,
+                    Watch List feed timer; assets.ts = forge-asset:// protocol, thumbnail cache, asset file
+                    watcher, asset IPC
   preload/          contextBridge exposing a typed `window.forge` API
   renderer/         React UI (sidebar, Tasks tree, Today screen, Board, Timeline, Completed archive, AI Assets,
-                    Website page, detail panel)
+                    Website page, Watch List, detail panel)
 scripts/            Node scripts run directly with Node's type stripping: tests (*-smoke.ts), queue.ts
                     (the /work-queue runner), install-commands.ts, make-icon.py
 tools/claude-code/  Source of the user-level /next-task and /work-queue commands (installed to
@@ -69,7 +73,7 @@ electron-builder.yml  Windows installer config (NSIS, per-user) — `npm run dis
 
 ## Conventions
 
-- **All business rules live in `TaskRepository`** (assets: `AssetRepository`), never in IPC handlers or UI. The app and the MCP server must behave identically, so anything both need goes in `src/shared/db`.
+- **All business rules live in `TaskRepository`** (assets: `AssetRepository`; Watch List: `WatchRepository`), never in IPC handlers or UI. The app and the MCP server must behave identically, so anything both need goes in `src/shared/db`.
 - `src/shared/db` uses only erasable TypeScript (no enums, no parameter properties, no namespaces) and `.ts` extensions on relative imports, so it runs directly under `node` with type stripping as well as through Vite.
 - The renderer may import **only** `db/model.ts`, `db/dates.ts`, `db/board.ts`, `db/timeline.ts` and `website/model.ts` from shared (types/pure helpers; each must also be listed in `tsconfig.web.json`). Never import an `index.ts`, `repository.ts`, `assets.ts` or `service.ts` into renderer code.
 - `src/shared/website` follows the same erasable-TypeScript / `.ts`-import rules. It is **strictly read-only** towards the site: GET requests to `/rest/v1/` only, `apikey` header only (no Bearer), and only a public anon / `sb_publishable_` key is accepted.
@@ -94,7 +98,9 @@ Every item has: `title`, `description`, `status` (`todo` / `in_progress` / `bloc
 
 `task_notes` (task_id → tasks, cascade delete; `created_at`, `author` (same values as assignee), `text`) is an **append-only** log per item: `addNote` / `listNotes` only, and triggers reject UPDATE and DELETE except the cascade when the item itself is deleted.
 
-**Migrations:** MIGRATIONS_PLACEHOLDER
+**Migrations:** `migrate()` turns foreign keys off while migrations run (so a migration can rebuild a table — SQLite can't alter a CHECK), runs `foreign_key_check` before each commit, and re-reads `user_version` under the write lock because the app and the MCP server may start at the same time. Migration 3 rebuilds `tasks` this way; migration 4 adds `repo_path`; migration 5 adds `queue_state`; migration 6 adds `daily_minimum` and `finish_by`; migration 7 adds the asset library tables (`app_settings`, `asset_roots`, `assets`, `asset_tags`); migration 8 adds `watch_channels` / `watch_videos` (and seeds the Based Camp channel).
+
+Migrations 6–8 were each written as "migration 6" on separate review branches and renumbered when they were combined (integration branch, Forge #148). A DB opened with one of those branches has `user_version` 6 but only that branch's schema, so these three carry a `present(db)` check (their tables/columns exist) and `nextMigration()` runs one whenever its schema is missing, **even below `user_version`**, and skips one (just moving `user_version` past it) when its schema is already there. Migrations 1–5 trust `user_version`. `test:db` upgrades a DB with each "migration 6" variant applied. A new migration that is written while other branches are open should get a `present` check too.
 
 `queue_state` is a single row (id 1) for the `/work-queue` runner: `status` (`running` = on a task, `idle` = waiting, `paused`, `stopped`), `paused` (pause requested; takes effect between tasks), `current_task_id`, `started_at`, `ends_at`, `heartbeat_at`, `stopped_reason`, `blocked_streak`. `getQueueStatus()` derives `alive`: not stopped and a heartbeat within `QUEUE_STALE_SECONDS` (150s) while waiting/paused, or `QUEUE_STALE_RUNNING_SECONDS` (4h) while on a task (a subagent is working and can't heartbeat).
 
@@ -120,6 +126,8 @@ Every item has: `title`, `description`, `status` (`todo` / `in_progress` / `bloc
 - `streak` = consecutive days with ≥ N leaves completed, ending today if met, else yesterday (today isn't over, so it doesn't break yet). `remaining`/`total` count open/all leaves.
 - `projectedFinish`: today's unfilled slots (N − done today) count first, then N per day — i.e. today + ceil(remaining / N), less a day when today's minimum isn't met yet. If `finish_by` is set and the projection is later, `behind` is true and `requiredPace` = ceil((remaining + done today) / days left including today), or null once the date has passed.
 - Items under a goal (any depth, except recurring ones) are left out of overdue / due today / upcoming, so nothing shows twice.
+
+`watch_channels` (`channel_id` = YouTube `UC…` id, unique; `title`, `url`, `hide_shorts` (default 1), `added_at`, `last_checked_at` (last *successful* check), `last_error`) and `watch_videos` (`video_id` = YouTube id, primary key; `channel_id` → watch_channels.channel_id, cascade delete; `title`, `description`, `url`, `thumbnail_url`, `published_at` (ISO, normalized with `toISOString`), `is_short` (feed link is `/shorts/`), `status` `seen` / `unwatched` / `watched`, `first_seen_at`, `watched_at`). See Phase 1.11.
 
 **Database location:** `%APPDATA%\ForgeDesk\forge-desk.db` by default; override with the `FORGE_DESK_DB` environment variable (use this for tests and for pointing the MCP server at the same file).
 
@@ -148,6 +156,8 @@ Tools (thin wrappers over `TaskRepository` — no logic of their own; tool args 
 - `move_task` — new_parent_id and/or index (validated against level rules)
 - `complete_task` — mark done, optionally `cascade` to descendants; on a recurring task, logs the occurrence and returns it with the next deadline
 - `get_today` — overdue / due today / next N days (same query as the Today screen), plus `goals`: each daily-minimum goal's today items, done count, streak, remaining, projected finish, behind / required pace
+- `get_watch_list` — Watch List: unwatched videos (newest first), recently watched, followed channels; `include_descriptions: false` for a short answer
+- `mark_watched` — `video_ids` → watched (`unwatched: true` puts them back)
 - `get_queue_status` — the `/work-queue` runner: status, current task, heartbeat age, `alive`, end time, stop reason
 - `get_website_taskboard` — read-only togetherforge.net taskboard: summary, per-project/category progress, recent activity, open tasks (`refresh`, `recent_limit`, `open_task_limit`); see Phase 1.10
 - `set_queue_paused` — pause/resume the runner (takes effect between tasks; can't start a stopped one)
@@ -177,7 +187,7 @@ Registration:
 ### Phase 1.7 — Claude Code handoff (done)
 Queue work for Claude Code from the app, have it built on a branch, review the result.
 1. In Forge Desk, create an item, set **Assignee: Claude Code**, write the spec in the description (and notes).
-2. In Claude Code, in the project's repo (see Phase 1.8), run **`/next-task`** (or `/next-task <id>`). It needs the `forge-desk` MCP server enabled and a clean working tree. It picks the highest-priority `todo` item assigned to `claude-code` (then earliest deadline, then lowest id), sets it `in_progress`, implements it on `claude/task-<id>-<slug>` from `main`, runs the repo's verification commands from its CLAUDE.md (here: typecheck / test:db / test:assets / test:mcp / test:queue / test:website / build), commits (no push or merge), adds a report note (what was built, branch and commit, how to test, what needs the user), and sets the status to `review`. If the spec is unclear or the checks keep failing, it adds a note and sets the status to `blocked` instead. If nothing is queued, it says so and stops.
+2. In Claude Code, in the project's repo (see Phase 1.8), run **`/next-task`** (or `/next-task <id>`). It needs the `forge-desk` MCP server enabled and a clean working tree. It picks the highest-priority `todo` item assigned to `claude-code` (then earliest deadline, then lowest id), sets it `in_progress`, implements it on `claude/task-<id>-<slug>` from `main`, runs the repo's verification commands from its CLAUDE.md (here: typecheck / test:db / test:assets / test:watch / test:mcp / test:queue / test:website / build), commits (no push or merge), adds a report note (what was built, branch and commit, how to test, what needs the user), and sets the status to `review`. If the spec is unclear or the checks keep failing, it adds a note and sets the status to `blocked` instead. If nothing is queued, it says so and stops.
 3. Review the branch, then mark the item done (or add a note and set it back to `todo`).
 
 Data/UI: `assignee` field and filter (Tasks page), `review` status, append-only notes in the detail panel; MCP `add_note` / `list_notes` and `assignee` on create/update/list.
@@ -217,6 +227,16 @@ A view-only **Website** sidebar page (and MCP `get_website_taskboard`) showing t
 - **Site statuses:** tasks `ToDo` (open) / `InProgress` (claimed) / `InReview` (submitted) / `Completed`. Counts and progress use **work items only**: a task with sub-tasks on the public board (Epic/Mid) is a container and isn't counted. Recent activity is limited to tasks currently on the public board (the site's `activity_log` is world-readable, including Staging rows).
 - **Gentle on the site:** `WebsiteTaskboardService` keeps `website-cache.json` (shared by the app and the MCP server). It contacts the site only if the last attempt (success or failure) is ≥ 5 min old; "Refresh now" / `refresh: true` lowers that to 1 min. On failure it returns the last good data with `offline: true` and the error; the page shows an "Offline" banner and "Last updated". The page re-asks every 5 min while open.
 
+### Phase 1.11 — Watch List (done)
+Sidebar **Watch List** page: new videos from followed YouTube channels, kept until marked watched.
+- **Source:** the public channel feed `https://www.youtube.com/feeds/videos.xml?channel_id=UC…` (no API key, no sign-in), fetched with global `fetch` in the main process (`watch-feed.ts`; a fake fetch is passed in tests). A channel is added by URL, `@handle`, `/c/` or `/user/` URL, or `UC…` id; handles are resolved by reading the channel page's canonical link / `externalId` (sent with a `CONSENT` cookie so EU consent pages don't get in the way).
+- **Starts empty:** a video is `unwatched` only if `published_at > channel.added_at`; older ones are stored as `seen` and never listed. Migration 8 seeds **Based Camp with Simone & Malcolm Collins** (`UCKl1rNF6tE8waTadKDiYKmg`, `@SimoneandMalcolm`, Shorts hidden) with `added_at` = migration time.
+- **Rules (`WatchRepository`):** unwatched videos stay until marked watched, even after they drop out of the feed (it only holds the latest 15). Known videos keep their status; their title/description/thumbnail refresh. Shorts of a `hide_shorts` channel are stored but never listed or counted. "Recently watched" = last `WATCH_RECENT_LIMIT` (20) watched, with Undo (`markUnwatched`). Removing a channel deletes its videos.
+- **Checking:** the renderer asks for a check when it loads (app start) and on the browser `online` event; the main process re-checks every `WATCH_CHECK_INTERVAL_MINUTES` (45) and on **Check now**. One check at a time (`checkWatchFeeds()` in `src/main/index.ts`). A failing channel (offline, 404) records `last_error` and keeps its list; the page shows a warning until a check succeeds. The main process sends `db:changed` after each check (its own writes don't bump `data_version`).
+- **UI (`views/WatchView.tsx`):** cards with thumbnail, title, date, description clamped to 3 lines (Show more), **Mark watched** (toast with Undo); collapsible Recently watched with Undo; **Channels** panel to add (URL/handle + Hide Shorts) / remove channels and toggle Hide Shorts. Links open in the default browser through the window-open handler. Sidebar badge = unwatched count. CSP allows `img-src https://*.ytimg.com` for thumbnails.
+- **MCP:** `get_watch_list`, `mark_watched`. The MCP server doesn't fetch feeds; it reads what the app last stored.
+- Patreon is not supported yet. Its per-user private RSS link (Patreon › Membership › "Get RSS link", podcast-style RSS 2.0) could be added later as a second source type with an RSS 2.0 parser; the link is a secret, so it would need to be stored privately.
+
 ### Phase 2 — Kanban + timeline views
 **Board (done)** — sidebar **Board** page (`src/renderer/src/views/BoardView.tsx`, model in `src/shared/db/board.ts`):
 - Columns To Do / In Progress / Review / Blocked, plus a **Done** drop zone at the end. Done items never show (they're in Completed). Dropping a card on Done calls the normal `complete` (Undo notice; recurring tasks log the occurrence and roll forward; an item with open sub-items asks before cascading, like the tree's checkbox).
@@ -241,4 +261,4 @@ Sidebar **AI Assets** page: browse, search and organize the AI-generated images,
 - **Index** (`assets`): one row per file (`path_key` = lower-cased forward-slash path for identity), size/mtime, `modified_date` (local date, for filtering), width/height (from the image header at scan time; video/audio dims and duration are filled in by the player via `setMediaInfo`), `prompt` + `prompt_source` (`manual`/`import`) + `imported_from`, `tool`, `project_id` (→ tasks, `ON DELETE SET NULL`, must be a project), `notes`, `missing`. Tags in `asset_tags` (lower-cased). Files that disappear (or whose root is removed) are kept with `missing = 1` so their metadata comes back if the file does; a file under nested roots belongs to the deepest root.
 - **Scanning** is async `readdir`/`stat` plus one transaction; only new/changed images get a header read. ~1,700 files: ~0.4 s first scan, ~40 ms rescan. Hidden folders, `node_modules` and `__pycache__` are skipped. The app scans at start and whenever the Assets page opens, and `fs.watch` (recursive, per root) triggers a debounced rescan; the renderer reloads on `assets:changed` and on external DB changes (MCP edits).
 - **Prompt auto-import** (`asset-import.ts`): the RFAB scripts in Art_Projects log every generation to `Together_Forge/tools/shots_log.jsonl` (`file` relative to Together_Forge, `prompt`, `model`); job files like `drafts/F01/F01_kling_v1_job.json` hold one; `<stem>.txt` next to `<stem>.png` counts too. `scripts/generate_image.py` saves no prompt. Imports fill `prompt` (tool `RFAB.ai (<model>)`) and never overwrite a prompt edited in Forge Desk (`prompt_source = 'manual'`). Sidecars are cached by size+mtime.
-- **Files and thumbnails** go through the privileged `forge-asset://` scheme (`src/main/assets.ts`): `forge-asset://file/<id>` (with HTTP Range, for seeking) and `forge-asset://thumb/<id>`. Thumbnails are cached in `%APPDATA%\ForgeDesk	humbs` (next to the DB file), keyed by path+size+mtime: ffmpeg (`FFMPEG_PATH` or on PATH) for images and video frames, else Electron's `nativeImage` for images, else the original image; video without ffmpeg (and audio) shows a placeholder. The renderer CSP allows `img-src`/`media-src forge-asset:`.
+- **Files and thumbnails** go through the privileged `forge-asset://` scheme (`src/main/assets.ts`): `forge-asset://file/<id>` (with HTTP Range, for seeking) and `forge-asset://thumb/<id>`. Thumbnails are cached in `%APPDATA%\ForgeDesk\thumbs` (next to the DB file), keyed by path+size+mtime: ffmpeg (`FFMPEG_PATH` or on PATH) for images and video frames, else Electron's `nativeImage` for images, else the original image; video without ffmpeg (and audio) shows a placeholder. The renderer CSP allows `img-src`/`media-src forge-asset:`.

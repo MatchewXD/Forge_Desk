@@ -4,6 +4,9 @@ import type { DatabaseSync } from 'node:sqlite'
 import {
   AssetRepository,
   TaskRepository,
+  WatchRepository,
+  WATCH_CHECK_INTERVAL_MINUTES,
+  type WatchCheckResult,
   type CreateTaskInput,
   type Assignee,
   type TreeOptions,
@@ -21,6 +24,7 @@ import appIcon from '../../build/icon.ico?asset'
 
 let db: DatabaseSync
 let repo: TaskRepository
+let watch: WatchRepository
 let mainWindow: BrowserWindow | null = null
 let website: WebsiteTaskboardService
 
@@ -35,6 +39,29 @@ function handle<A extends unknown[], T>(channel: string, fn: (...args: A) => T |
       return { ok: false, error: err instanceof Error ? err.message : String(err) }
     }
   })
+}
+
+// ---- Watch List feed checks: every WATCH_CHECK_INTERVAL_MINUTES, and on demand (app start, Check now) ----
+let checking: Promise<WatchCheckResult> | null = null
+
+/** One check at a time; a request while one runs gets that run's result. */
+function checkWatchFeeds(): Promise<WatchCheckResult> {
+  checking ??= watch
+    .checkFeeds()
+    .finally(() => {
+      checking = null
+      // This connection's own writes don't bump data_version, so tell the renderer directly.
+      mainWindow?.webContents.send(CHANNELS.dbChanged)
+    })
+  return checking
+}
+
+function scheduleWatchChecks(): void {
+  const runCheck = (): void => {
+    checkWatchFeeds().catch((err) => console.error('[watch] check failed:', err))
+  }
+  // The first check comes from the renderer once it has loaded (so it can't miss the result).
+  setInterval(runCheck, WATCH_CHECK_INTERVAL_MINUTES * 60_000)
 }
 
 function registerIpc(dbPath: string): void {
@@ -61,6 +88,15 @@ function registerIpc(dbPath: string): void {
   handle(CHANNELS.getWebsiteConfig, () => website.getConfig())
   handle(CHANNELS.saveWebsiteConfig, (input: WebsiteConfig) => website.saveConfig(input))
   handle(CHANNELS.getWebsiteTaskboard, (refresh?: boolean) => website.getTaskboard({ refresh }))
+  handle(CHANNELS.getWatchList, () => watch.getWatchList())
+  handle(CHANNELS.markWatched, (videoId: string) => watch.markWatched([videoId])[0])
+  handle(CHANNELS.markUnwatched, (videoId: string) => watch.markUnwatched(videoId))
+  handle(CHANNELS.removeWatchChannel, (channelId: string) => watch.removeChannel(channelId))
+  handle(CHANNELS.setWatchHideShorts, (channelId: string, hide: boolean) => watch.setHideShorts(channelId, hide))
+  handle(CHANNELS.addWatchChannel, (input: string, hideShorts: boolean) =>
+    watch.addChannelFromInput(input, { hideShorts })
+  )
+  handle(CHANNELS.checkWatchFeeds, () => checkWatchFeeds())
 }
 
 /**
@@ -121,6 +157,7 @@ app.whenReady().then(() => {
   db = openDatabase(dbPath)
   repo = new TaskRepository(db)
   website = new WebsiteTaskboardService()
+  watch = new WatchRepository(db)
   registerIpc(dbPath)
   setupAssets({
     assets: new AssetRepository(db),
@@ -131,6 +168,7 @@ app.whenReady().then(() => {
   })
   watchExternalChanges()
   createWindow()
+  scheduleWatchChecks()
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow()

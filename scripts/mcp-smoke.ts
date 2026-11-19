@@ -8,6 +8,7 @@ import { join, resolve } from 'node:path'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { toLocalDateString } from '../src/shared/db/dates.ts'
+import { WatchRepository, openDatabase } from '../src/shared/db/index.ts'
 
 const dir = mkdtempSync(join(tmpdir(), 'forge-desk-mcp-'))
 // A throwaway asset folder (never the real Art_Projects defaults), with a blocked subfolder.
@@ -47,9 +48,11 @@ try {
     'get_queue_status',
     'get_task',
     'get_today',
+    'get_watch_list',
     'get_website_taskboard',
     'list_notes',
     'list_tasks',
+    'mark_watched',
     'move_task',
     'search_assets',
     'set_queue_paused',
@@ -209,6 +212,35 @@ try {
   const site = await call('get_website_taskboard')
   assert.equal(site.state, 'unconfigured')
   assert.equal(site.summary, undefined)
+  // Watch List: the app ingests feeds; here a second connection plays the app's part.
+  let wl = await call('get_watch_list')
+  assert.deepEqual(wl.channels.map((c: any) => c.title), ['Based Camp with Simone & Malcolm Collins'])
+  assert.equal(wl.unwatched.length, 0)
+  const appDb = openDatabase(join(dir, 'test.db'))
+  const channelId = wl.channels[0].channelId
+  new WatchRepository(appDb).ingest(channelId, [
+    {
+      videoId: 'vid1',
+      title: 'New episode',
+      description: 'Long description',
+      url: 'https://www.youtube.com/watch?v=vid1',
+      thumbnailUrl: null,
+      publishedAt: new Date(Date.now() + 60_000).toISOString(),
+      isShort: false
+    }
+  ])
+  appDb.close()
+  wl = await call('get_watch_list')
+  assert.deepEqual(wl.unwatched.map((v: any) => [v.videoId, v.title, v.description]), [['vid1', 'New episode', 'Long description']])
+  wl = await call('get_watch_list', { include_descriptions: false })
+  assert.equal(wl.unwatched[0].description, undefined)
+  const marked = await call('mark_watched', { video_ids: ['vid1'] })
+  assert.equal(marked[0].status, 'watched')
+  wl = await call('get_watch_list')
+  assert.equal(wl.unwatched.length, 0)
+  assert.deepEqual(wl.recentlyWatched.map((v: any) => v.videoId), ['vid1'])
+  assert.equal((await call('mark_watched', { video_ids: ['vid1'], unwatched: true }))[0].status, 'unwatched')
+  await assert.rejects(call('mark_watched', { video_ids: ['nope'] }), /not on the watch list/)
 
   // Repository rules surface as tool errors
   await assert.rejects(call('create_task', { title: 'Bad', parent_id: vision.id, level: 'task' }), /must be a project/)
