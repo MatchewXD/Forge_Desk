@@ -1964,3 +1964,260 @@ input[type='date']::-webkit-calendar-picker-indicator {
   margin: 8px 0 0;
   font-size: 12px;
 }
+
+/* ---------- Review & Merge ---------- */
+.mono {
+  font-family: 'Cascadia Mono', Consolas, monospace;
+  font-size: 12px;
+}
+.review-body {
+  flex: 1;
+  overflow: auto;
+  padding: 18px 32px 40px;
+  user-select: text;
+}
+.review-empty {
+  margin-top: 24px;
+}
+.review-group {
+  margin-bottom: 28px;
+}
+.review-group-title {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  margin: 0 0 10px;
+  font-size: 15px;
+  font-weight: 600;
+}
+.review-repo {
+  color: var(--muted);
+  font-weight: 400;
+}
+.review-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 14px 16px;
+  margin-bottom: 12px;
+}
+.review-card-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 12px;
+}
+.review-title {
+  font-size: 14.5px;
+  font-weight: 600;
+  text-align: left;
+}
+.review-when,
+.review-path {
+  font-size: 12px;
+}
+.review-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 16px;
+  margin: 8px 0;
+  color: var(--text-2);
+  font-size: 12.5px;
+}
+.review-card code,
+.review-modal code {
+  font-family: 'Cascadia Mono', Consolas, monospace;
+  font-size: 12px;
+  background: var(--surface-2);
+  border-radius: 4px;
+  padding: 1px 4px;
+}
+.review-flag {
+  border-radius: 6px;
+  padding: 7px 10px;
+  margin: 8px 0;
+  font-size: 12.5px;
+  border: 1px solid var(--border);
+}
+.review-flag.bad {
+  background: var(--danger-soft);
+  border-color: rgba(239, 93, 93, 0.35);
+}
+.review-flag.warn {
+  background: rgba(231, 179, 67, 0.12);
+  border-color: rgba(231, 179, 67, 0.35);
+}
+.review-flag.ok {
+  background: rgba(63, 191, 127, 0.12);
+  border-color: rgba(63, 191, 127, 0.35);
+}
+.review-attention {
+  border-left: 3px solid var(--warning);
+  background: rgba(231, 179, 67, 0.08);
+  border-radius: 0 6px 6px 0;
+  padding: 8px 12px;
+  margin: 10px 0;
+}
+.review-attention-title {
+  font-weight: 600;
+  color: var(--warning);
+  margin-bottom: 4px;
+  font-size: 12.5px;
+}
+.review-attention ul {
+  margin: 0;
+  padding-left: 18px;
+}
+.inline-md p {
+  margin: 0;
+}
+.review-report {
+  margin: 8px 0;
+}
+.review-report > summary {
+  cursor: pointer;
+  color: var(--text-2);
+  font-size: 12.5px;
+}
+.markdown {
+  font-size: 13px;
+  line-height: 1.5;
+}
+.markdown h3,
+.markdown h4,
+.markdown h5,
+.markdown h6 {
+  margin: 12px 0 4px;
+  font-size: 13.5px;
+}
+.markdown p {
+  margin: 6px 0;
+}
+.markdown ul,
+.markdown ol {
+  margin: 4px 0;
+  padding-left: 20px;
+}
+.md-code,
+.plan-steps,
+.run-output,
+.diff-text {
+  font-family: 'Cascadia Mono', Consolas, monospace;
+  font-size: 12px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 8px 10px;
+  overflow: auto;
+  white-space: pre;
+}
+.review-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 10px;
+}
+.review-sendback textarea {
+  width: 100%;
+  margin-top: 10px;
+}
+.review-diff {
+  margin-top: 12px;
+}
+.review-files {
+  list-style: none;
+  margin: 0 0 8px;
+  padding: 0;
+}
+.review-files li {
+  padding: 1px 0;
+}
+.file-status {
+  display: inline-block;
+  width: 16px;
+  font-weight: 600;
+  font-family: 'Cascadia Mono', Consolas, monospace;
+}
+.file-status.s-A {
+  color: var(--success);
+}
+.file-status.s-D {
+  color: var(--danger);
+}
+.file-status.s-M,
+.file-status.s-R {
+  color: var(--warning);
+}
+.diff-text {
+  max-height: 60vh;
+  padding: 0;
+}
+.diff-text > div {
+  padding: 0 10px;
+}
+.diff-text .d-file {
+  color: var(--text);
+  font-weight: 600;
+  background: var(--surface-2);
+  margin-top: 6px;
+}
+.diff-text .d-hunk {
+  color: var(--info);
+}
+.diff-text .d-add {
+  background: rgba(63, 191, 127, 0.13);
+}
+.diff-text .d-del {
+  background: rgba(239, 93, 93, 0.13);
+}
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.55);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 50;
+}
+.modal {
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  padding: 18px 20px;
+  width: min(820px, calc(100vw - 48px));
+  max-height: calc(100vh - 48px);
+  overflow: auto;
+  user-select: text;
+}
+.modal h2 {
+  margin: 0 0 10px;
+  font-size: 16px;
+}
+.plan-steps {
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+.run-log {
+  list-style: none;
+  padding: 0;
+  margin: 8px 0;
+}
+.run-log li {
+  margin: 4px 0;
+}
+.run-log summary {
+  cursor: pointer;
+}
+.run-log .ok .run-mark {
+  color: var(--success);
+}
+.run-log .bad .run-mark {
+  color: var(--danger);
+}
+.run-log .skipped {
+  opacity: 0.6;
+}
+.run-output {
+  max-height: 260px;
+  margin: 4px 0 0;
+}

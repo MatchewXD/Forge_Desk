@@ -16,6 +16,7 @@ import {
   openDatabase
 } from '../shared/db/index.ts'
 import { WebsiteTaskboardService, type WebsiteConfig } from '../shared/website/index.ts'
+import { ReviewService } from '../shared/review/index.ts'
 import { CHANNELS, type IpcResult } from '../preload/api'
 import { registerAssetScheme, setupAssets } from './assets'
 // Multi-size .ico (16-256px) used for the window and taskbar; `?asset` copies it next to the
@@ -27,6 +28,7 @@ let repo: TaskRepository
 let watch: WatchRepository
 let mainWindow: BrowserWindow | null = null
 let website: WebsiteTaskboardService
+let review: ReviewService
 
 // The forge-asset:// scheme (asset files + thumbnails) must be registered before 'ready'.
 registerAssetScheme()
@@ -97,6 +99,23 @@ function registerIpc(dbPath: string): void {
     watch.addChannelFromInput(input, { hideShorts })
   )
   handle(CHANNELS.checkWatchFeeds, () => checkWatchFeeds())
+  // Review & Merge. Writes from this connection don't bump data_version, so tell the renderer.
+  const changed = <T>(out: T): T => {
+    mainWindow?.webContents.send(CHANNELS.dbChanged)
+    return out
+  }
+  handle(CHANNELS.reviewList, () => review.listItems())
+  handle(CHANNELS.reviewStatus, (id: number) => review.status(id))
+  handle(CHANNELS.reviewDiff, (id: number) => review.diff(id))
+  handle(CHANNELS.reviewPlan, (id: number) => review.planMerge(id))
+  handle(CHANNELS.reviewMerge, async (id: number, tip: string) => changed(await review.merge(id, tip)))
+  handle(CHANNELS.reviewUndoMerge, (id: number, commit: string) => changed(review.undoMerge(id, commit)))
+  handle(CHANNELS.reviewRunFollowUp, async (id: number, command: string) => changed(await review.runFollowUp(id, command)))
+  handle(CHANNELS.reviewRequestConflictFix, (id: number, conflicts: string[]) =>
+    changed(review.requestConflictFix(id, conflicts))
+  )
+  handle(CHANNELS.reviewSendBack, (id: number, note: string) => changed(review.sendBack(id, note)))
+  handle(CHANNELS.reviewMarkDone, (id: number) => changed(review.markDone(id)))
 }
 
 /**
@@ -158,6 +177,7 @@ app.whenReady().then(() => {
   repo = new TaskRepository(db)
   website = new WebsiteTaskboardService()
   watch = new WatchRepository(db)
+  review = new ReviewService(repo)
   registerIpc(dbPath)
   setupAssets({
     assets: new AssetRepository(db),

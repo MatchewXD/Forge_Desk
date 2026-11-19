@@ -10,6 +10,7 @@ import { TimelineView } from './views/TimelineView'
 import { AssetsView } from './views/AssetsView'
 import { WebsiteView } from './views/WebsiteView'
 import { WatchView } from './views/WatchView'
+import { ReviewView } from './views/ReviewView'
 import { ancestorIds, countCompleted, indexTree, loadPref, savePref } from './lib'
 import type { AddTarget } from './components/TaskTree'
 
@@ -84,7 +85,8 @@ export default function App(): React.JSX.Element {
             overdue: forge.today?.overdue.length ?? 0,
             today: forge.today?.dueToday.length ?? 0,
             completed: completedCount,
-            watch: forge.watch?.unwatched.length ?? 0
+            watch: forge.watch?.unwatched.length ?? 0,
+            review: forge.review.length
           }}
         />
         <main className="content">
@@ -102,6 +104,8 @@ export default function App(): React.JSX.Element {
             <WebsiteView />
           ) : view === 'watch' ? (
             <WatchView />
+          ) : view === 'review' ? (
+            <ReviewView onOpenTask={openTask} />
           ) : (
             <TasksView
               today={today}

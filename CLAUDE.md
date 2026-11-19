@@ -22,9 +22,12 @@ A personal Windows desktop app for managing all of my projects in one place: lon
 - `npm run mcp` — run the MCP server on stdio (normally launched by Claude, not by hand)
 - `npm run dist` — build the Windows installer: `dist/Forge-Desk-Setup-<version>.exe` (unpacked app in `dist/win-unpacked/`)
 - `npm run test:queue` — end-to-end test of the `/work-queue` runner script against throwaway git repos and a temp database
+- `npm run test:review` — Review & Merge module: report/CLAUDE.md parsing, branch status, merge plan, refusals, clean merge, conflict, failing checks + undo, send back, never pushing — against throwaway git repos (with a bare origin) and a temp database
 - `npm run install:commands` — install/refresh the user-level Claude Code commands (`/next-task`, `/work-queue`) from `tools/claude-code/` into `~/.claude/commands/` (`install:next-task` is an alias)
 - `npm run install:shortcuts [-- -Hours N]` — create/refresh the **Forge Workday** / **Forge Weekend** desktop shortcuts (see Phase 1.9). Windows PowerShell 5.1, no build step
 - `npm run queue -- <start|wait|done|stop|status>` — the `/work-queue` runner (`scripts/queue.ts`); `npm run queue:wait` = `queue wait`. Normally called by the `/work-queue` session, not by hand
+
+**Verification commands:** `npm run typecheck`, `npm run test:db`, `npm run test:assets`, `npm run test:watch`, `npm run test:mcp`, `npm run test:queue`, `npm run test:website`, `npm run test:review`, `npm run build` (the Review page runs exactly this line's commands after a merge; keep it on one line)
 
 ## Layout
 
@@ -49,6 +52,12 @@ src/
     taskboard.ts    Pure: config validation (public key only), PostgREST GET paths, buildTaskboard()
     service.ts      WebsiteTaskboardService: config + cache files, GET-only fetch, rate limit, offline
     index.ts        Public entry point (Node-only: node:fs)
+  shared/review/    Review & Merge page (Forge #160) — NO Electron or React imports
+    model.ts        Types. Renderer-safe.
+    report.ts       Pure: parse the /next-task hand-back report note; CLAUDE.md verification commands
+    git.ts          `git -C <repo> …` helpers (argument lists, no shell) + runCommand() for checks
+    service.ts      ReviewService: list items in Review, branch status, merge plan, merge, undo, follow-ups
+    index.ts        Public entry point (Node-only)
   mcp/server.ts     MCP server (stdio). Sixteen tools, thin wrappers over TaskRepository / AssetRepository /
                     WatchRepository / WebsiteTaskboardService
   main/             Electron main process: window, IPC handlers -> repositories, external-change watcher,
@@ -56,7 +65,7 @@ src/
                     watcher, asset IPC
   preload/          contextBridge exposing a typed `window.forge` API
   renderer/         React UI (sidebar, Tasks tree, Today screen, Board, Timeline, Completed archive, AI Assets,
-                    Website page, Watch List, detail panel)
+                    Website page, Watch List, Review page, detail panel)
 scripts/            Node scripts run directly with Node's type stripping: tests (*-smoke.ts), queue.ts
                     (the /work-queue runner), install-commands.ts, make-icon.py
 tools/claude-code/  Source of the user-level /next-task and /work-queue commands (installed to
@@ -75,7 +84,7 @@ electron-builder.yml  Windows installer config (NSIS, per-user) — `npm run dis
 
 - **All business rules live in `TaskRepository`** (assets: `AssetRepository`; Watch List: `WatchRepository`), never in IPC handlers or UI. The app and the MCP server must behave identically, so anything both need goes in `src/shared/db`.
 - `src/shared/db` uses only erasable TypeScript (no enums, no parameter properties, no namespaces) and `.ts` extensions on relative imports, so it runs directly under `node` with type stripping as well as through Vite.
-- The renderer may import **only** `db/model.ts`, `db/dates.ts`, `db/board.ts`, `db/timeline.ts` and `website/model.ts` from shared (types/pure helpers; each must also be listed in `tsconfig.web.json`). Never import an `index.ts`, `repository.ts`, `assets.ts` or `service.ts` into renderer code.
+- The renderer may import **only** `db/model.ts`, `db/dates.ts`, `db/board.ts`, `db/timeline.ts`, `website/model.ts` and `review/model.ts` from shared (types/pure helpers; each must also be listed in `tsconfig.web.json`). Never import an `index.ts`, `repository.ts`, `assets.ts` or `service.ts` into renderer code.
 - `src/shared/website` follows the same erasable-TypeScript / `.ts`-import rules. It is **strictly read-only** towards the site: GET requests to `/rest/v1/` only, `apikey` header only (no Bearer), and only a public anon / `sb_publishable_` key is accepted.
 - Deadlines are local calendar dates stored as `YYYY-MM-DD` text. Timestamps (`created_at`, etc.) are ISO strings.
 - Schema changes: append a new migration to `schema.ts`; never edit a shipped one.
@@ -187,8 +196,8 @@ Registration:
 ### Phase 1.7 — Claude Code handoff (done)
 Queue work for Claude Code from the app, have it built on a branch, review the result.
 1. In Forge Desk, create an item, set **Assignee: Claude Code**, write the spec in the description (and notes).
-2. In Claude Code, in the project's repo (see Phase 1.8), run **`/next-task`** (or `/next-task <id>`). It needs the `forge-desk` MCP server enabled and a clean working tree. It picks the highest-priority `todo` item assigned to `claude-code` (then earliest deadline, then lowest id), sets it `in_progress`, implements it on `claude/task-<id>-<slug>` from `main`, runs the repo's verification commands from its CLAUDE.md (here: typecheck / test:db / test:assets / test:watch / test:mcp / test:queue / test:website / build), commits (no push or merge), adds a report note (what was built, branch and commit, how to test, what needs the user), and sets the status to `review`. If the spec is unclear or the checks keep failing, it adds a note and sets the status to `blocked` instead. If nothing is queued, it says so and stops.
-3. Review the branch, then mark the item done (or add a note and set it back to `todo`).
+2. In Claude Code, in the project's repo (see Phase 1.8), run **`/next-task`** (or `/next-task <id>`). It needs the `forge-desk` MCP server enabled and a clean working tree. It picks the highest-priority `todo` item assigned to `claude-code` (then earliest deadline, then lowest id), sets it `in_progress`, implements it on `claude/task-<id>-<slug>` from `main`, runs the repo's verification commands from its CLAUDE.md (here: the **Verification commands** line under Commands), commits (no push or merge), adds a report note (what was built, branch and commit, how to test, what needs the user), and sets the status to `review`. If the spec is unclear or the checks keep failing, it adds a note and sets the status to `blocked` instead. If nothing is queued, it says so and stops.
+3. Review the branch on the **Review** page (Phase 1.12): merge it, send it back with a note, or mark it done.
 
 Data/UI: `assignee` field and filter (Tasks page), `review` status, append-only notes in the detail panel; MCP `add_note` / `list_notes` and `assignee` on create/update/list.
 
@@ -236,6 +245,19 @@ Sidebar **Watch List** page: new videos from followed YouTube channels, kept unt
 - **UI (`views/WatchView.tsx`):** cards with thumbnail, title, date, description clamped to 3 lines (Show more), **Mark watched** (toast with Undo); collapsible Recently watched with Undo; **Channels** panel to add (URL/handle + Hide Shorts) / remove channels and toggle Hide Shorts. Links open in the default browser through the window-open handler. Sidebar badge = unwatched count. CSP allows `img-src https://*.ytimg.com` for thumbnails.
 - **MCP:** `get_watch_list`, `mark_watched`. The MCP server doesn't fetch feeds; it reads what the app last stored.
 - Patreon is not supported yet. Its per-user private RSS link (Patreon › Membership › "Get RSS link", podcast-style RSS 2.0) could be added later as a second source type with an RSS 2.0 parser; the link is a secret, so it would need to be stored privately.
+
+### Phase 1.12 — Review & Merge page (done)
+Sidebar **Review** page (`views/ReviewView.tsx`, rules in `src/shared/review/service.ts`) so items in Review can be reviewed and merged without typing git commands. Sidebar badge = items in Review.
+- **List:** every item with status `review`, grouped by repo (project), newest first (latest report note or last update). Within a repo, an item is moved after the review items whose branches it was built on. Each card: title (opens it in Tasks), path, branch, report commit (and the tip if it moved), ahead/behind and file count, the **Needs your attention** points highlighted, and the latest hand-back report (a note with `**Branch:**` or `## Done:`) as collapsible rendered Markdown (`components/Markdown.tsx`, no innerHTML). Branch = the report's, else the "Started … on branch `…`" note; repo = the project's Repo path, else the report's.
+- **Status** (`ReviewService.status`): base branch like /next-task (origin/HEAD, else main, else master), already merged?, ahead/behind, changed files (`base...branch`), uncommitted changes, queue busy, verification commands, and **unmerged dependencies**: local branches whose tip is in this branch but not in the base (`git branch --merged <branch> --no-merged <base>`), keeping only the closest ones. Shown as a warning ("Built on unmerged branch … (#id). Merge that first.").
+- **View changes:** file list + full diff (`git diff -M base...branch`), read-only, cut at 400k characters.
+- **Merge** (only on a click, after a dialog listing the exact commands from `planMerge`): refused if the repo has uncommitted changes (incl. untracked), the work queue is alive and **running a task in that repo**, a merge is in progress, the branch is already merged / has nothing new, or its tip moved since the dialog opened. Then `git switch <base>` (if needed), `git merge --no-ff --no-edit -m "Merge <branch> (Forge #id: title)" <branch>`, then the repo's verification commands from its CLAUDE.md (a line containing "Verification commands" with backticked commands; otherwise test/typecheck/lint/build bullets of its Commands section), one by one, stopping at the first failure; output is shown.
+  - **Conflict:** `git merge --abort`, switch back to the branch that was checked out, note on the item; the dialog offers **Ask Claude Code to resolve**, which creates a claude-code item next to it (same parent and level, high priority) telling it to merge the base into the *existing* branch, resolve, verify and commit there (no merging into base, no push).
+  - **Checks fail:** the merge stays (local only), the item stays in Review with a note and the failing output; **Undo merge** does `git reset --keep HEAD^1`, only while the base is checked out, HEAD is still that merge commit and the tree is clean.
+  - **Success:** note "Merged `<branch>` into `<base>` as `<hash>`", item marked done, checkout left on the base branch. Follow-up commands from the report's "Needs your attention" (backticked `npm …`/`node …`/`npx …` etc., never git) are offered as buttons; each runs only after a confirm, and only commands parsed from that report can be run.
+- **Send back:** your note + status `todo`. **Mark done without merging:** note + complete.
+- **Never pushes.** There is no push button; pushing stays manual. `test:review` checks a bare origin is untouched.
+- One merge/follow-up at a time per repo (in-process lock). Git runs with argument lists (`spawnSync('git', ['-C', repo, …])`), `GIT_TERMINAL_PROMPT=0`; checks and follow-ups run through the shell in the repo folder (20-min timeout, output capped).
 
 ### Phase 2 — Kanban + timeline views
 **Board (done)** — sidebar **Board** page (`src/renderer/src/views/BoardView.tsx`, model in `src/shared/db/board.ts`):
