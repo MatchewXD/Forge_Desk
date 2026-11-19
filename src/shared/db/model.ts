@@ -167,7 +167,7 @@ export const QUEUE_STATUSES = ['running', 'idle', 'paused', 'stopped'] as const
 export type QueueStatusValue = (typeof QUEUE_STATUSES)[number]
 
 /** Longest /work-queue session, in hours. */
-export const QUEUE_MAX_HOURS = 12
+export const QUEUE_MAX_HOURS = 16
 
 export interface QueueStatus {
   status: QueueStatusValue

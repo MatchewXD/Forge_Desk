@@ -18,7 +18,7 @@
 #>
 param(
   [Parameter(Mandatory = $true)][ValidateSet('Workday', 'Weekend')][string]$Mode,
-  [ValidateRange(1, 12)][double]$Hours = 8,
+  [ValidateRange(1, 16)][double]$Hours = 16,
   [string]$WorkDir = 'E:\Coding',
   [ValidateSet('acceptEdits', 'auto', 'bypassPermissions', 'manual', 'dontAsk', 'plan')]
   [string]$PermissionMode = 'acceptEdits',

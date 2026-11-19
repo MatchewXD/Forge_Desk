@@ -1,12 +1,12 @@
 <#
 .SYNOPSIS
   Creates (or refreshes) the "Forge Workday" and "Forge Weekend" desktop shortcuts.
-  Run with: npm run install:shortcuts            (Workday runs /work-queue 8)
+  Run with: npm run install:shortcuts            (Workday runs /work-queue 16)
        or:  npm run install:shortcuts -- -Hours 6
   Both shortcuts run tools\shortcuts\launch.ps1 from this checkout with a minimized window.
 #>
 param(
-  [ValidateRange(1, 12)][double]$Hours = 8,
+  [ValidateRange(1, 16)][double]$Hours = 16,
   [string]$WorkDir = 'E:\Coding',
   [string]$Desktop = [Environment]::GetFolderPath('Desktop')
 )

@@ -256,7 +256,7 @@ try {
     const at = (s: number): Date => new Date(t0.getTime() + s * 1000)
     assert.equal(repo.getQueueStatus(t0).status, 'stopped')
     assert.equal(repo.getQueueStatus(t0).alive, false)
-    assert.throws(() => repo.queueStart(13, { now: t0 }), /at most 12/)
+    assert.throws(() => repo.queueStart(17, { now: t0 }), /at most 16/)
     assert.throws(() => repo.queueStart(0, { now: t0 }), /more than 0/)
     let q = repo.queueStart(4, { now: t0 })
     assert.equal(q.status, 'idle')
@@ -307,6 +307,9 @@ try {
     assert.equal(repo.queueHeartbeat(at(710)).status, 'stopped') // heartbeats don't revive it
     assert.equal(repo.queueStart(0.5, { now: at(720) }).blockedStreak, 0) // fresh start resets
     repo.queueStop('test done', at(730))
+    // A full 16-hour workday session is allowed (QUEUE_MAX_HOURS)
+    assert.equal(repo.queueStart(16, { now: at(731) }).endsAt, new Date(at(731).getTime() + 16 * 3600_000).toISOString())
+    repo.queueStop('test done', at(732))
     // Deleting the current task doesn't break the status
     repo.queueBegin(b4.id, at(740))
     repo.deleteTask(b4.id)
