@@ -45,6 +45,7 @@ try {
     'add_note',
     'complete_task',
     'create_task',
+    'get_countdowns',
     'get_queue_status',
     'get_task',
     'get_today',
@@ -55,6 +56,7 @@ try {
     'mark_watched',
     'move_task',
     'search_assets',
+    'set_countdown',
     'set_queue_paused',
     'update_asset',
     'update_task'
@@ -241,6 +243,23 @@ try {
   assert.deepEqual(wl.recentlyWatched.map((v: any) => v.videoId), ['vid1'])
   assert.equal((await call('mark_watched', { video_ids: ['vid1'], unwatched: true }))[0].status, 'unwatched')
   await assert.rejects(call('mark_watched', { video_ids: ['nope'] }), /not on the watch list/)
+
+  // Countdowns
+  assert.deepEqual(await call('get_countdowns'), [])
+  let cdown = await call('set_countdown', { root_id: project.id })
+  assert.deepEqual([cdown.title, cdown.rootId, cdown.targetDate, cdown.daysLeft], ['Project', project.id, null, null])
+  assert.ok(Array.isArray(cdown.parts) && typeof cdown.percent === 'number')
+  const launch = new Date()
+  launch.setDate(launch.getDate() + 10)
+  cdown = await call('set_countdown', { id: cdown.id, target_date: toLocalDateString(launch), title: 'Go Public' })
+  assert.deepEqual([cdown.title, cdown.daysLeft], ['Go Public', 10])
+  cdown = await call('set_countdown', { id: cdown.id, target_date: null })
+  assert.equal(cdown.daysLeft, null)
+  assert.deepEqual((await call('get_countdowns')).map((c: any) => c.title), ['Go Public'])
+  await assert.rejects(call('set_countdown', { title: 'x' }), /root_id/)
+  await assert.rejects(call('set_countdown', { root_id: 9999 }), /not found/)
+  await call('set_countdown', { id: cdown.id, delete: true })
+  assert.deepEqual(await call('get_countdowns'), [])
 
   // Repository rules surface as tool errors
   await assert.rejects(call('create_task', { title: 'Bad', parent_id: vision.id, level: 'task' }), /must be a project/)

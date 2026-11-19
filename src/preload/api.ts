@@ -24,6 +24,12 @@ import type {
   WatchVideo
 } from '../shared/db/model.ts'
 import type { WebsiteConfig, WebsiteTaskboard } from '../shared/website/model.ts'
+import type {
+  Countdown,
+  CountdownStatus,
+  CreateCountdownInput,
+  UpdateCountdownInput
+} from '../shared/db/countdown.ts'
 
 export type IpcResult<T> = { ok: true; data: T } | { ok: false; error: string }
 
@@ -56,6 +62,11 @@ export interface ForgeApi {
   setWatchHideShorts(channelId: string, hide: boolean): Promise<WatchChannel>
   /** Check every channel's feed now (also runs on start and on a timer in the main process). */
   checkWatchFeeds(): Promise<WatchCheckResult>
+  /** Every countdown with readiness, per-part breakdown, next items and days left */
+  getCountdowns(today?: string): Promise<CountdownStatus[]>
+  createCountdown(input: CreateCountdownInput): Promise<Countdown>
+  updateCountdown(id: number, patch: UpdateCountdownInput): Promise<Countdown>
+  deleteCountdown(id: number): Promise<void>
   /** Fires when the database is changed by another process (e.g. the MCP server). */
   onExternalChange(cb: () => void): () => void
   assets: AssetsApi
@@ -107,6 +118,10 @@ export const CHANNELS = {
   removeWatchChannel: 'watch:removeChannel',
   setWatchHideShorts: 'watch:setHideShorts',
   checkWatchFeeds: 'watch:check',
+  getCountdowns: 'countdowns:list',
+  createCountdown: 'countdowns:create',
+  updateCountdown: 'countdowns:update',
+  deleteCountdown: 'countdowns:delete',
   dbChanged: 'db:changed',
   assetsSearch: 'assets:search',
   assetsGet: 'assets:get',

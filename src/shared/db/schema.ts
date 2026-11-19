@@ -216,6 +216,27 @@ const MIGRATIONS: (string | Migration)[] = [
     VALUES ('UCKl1rNF6tE8waTadKDiYKmg', 'Based Camp with Simone & Malcolm Collins',
             'https://www.youtube.com/@SimoneandMalcolm', 1, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
   `
+  },
+  // 9: Countdowns — launch trackers over one item of the tree, with an optional target date.
+  // Seeds one for the "Go Public" project if there is one. Written while other branches are open,
+  // so it carries a present() check too.
+  {
+    present: (db) => hasTable(db, 'countdowns'),
+    sql: `
+  CREATE TABLE countdowns (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    title        TEXT NOT NULL,
+    root_id      INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    target_date  TEXT,
+    sort_order   INTEGER NOT NULL DEFAULT 0,
+    created_at   TEXT NOT NULL,
+    updated_at   TEXT NOT NULL
+  );
+  CREATE INDEX idx_countdowns_root ON countdowns(root_id);
+  INSERT INTO countdowns (title, root_id, target_date, sort_order, created_at, updated_at)
+    SELECT 'Go Public', id, NULL, 0, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+    FROM tasks WHERE level = 'project' AND lower(title) = 'go public' ORDER BY id LIMIT 1;
+  `
   }
 ]
 
@@ -247,7 +268,7 @@ function nextMigration(db: DatabaseSync, version: number): { index: number; skip
  * Runs pending migrations, each in its own transaction. Foreign keys are switched off while
  * they run (the PRAGMA is a no-op inside a transaction, so it's set outside) so a migration can
  * rebuild a table, and each one must pass foreign_key_check before it commits. Which migrations are
- * pending is decided by nextMigration(): user_version, plus a schema check for migrations 6-8.
+ * pending is decided by nextMigration(): user_version, plus a schema check for migrations 6-9.
  */
 export function migrate(db: DatabaseSync): void {
   const userVersion = (): number =>

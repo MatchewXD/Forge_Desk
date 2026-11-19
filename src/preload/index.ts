@@ -31,6 +31,10 @@ const api: ForgeApi = {
   removeWatchChannel: (channelId) => call(CHANNELS.removeWatchChannel, channelId),
   setWatchHideShorts: (channelId, hide) => call(CHANNELS.setWatchHideShorts, channelId, hide),
   checkWatchFeeds: () => call(CHANNELS.checkWatchFeeds),
+  getCountdowns: (today) => call(CHANNELS.getCountdowns, today),
+  createCountdown: (input) => call(CHANNELS.createCountdown, input),
+  updateCountdown: (id, patch) => call(CHANNELS.updateCountdown, id, patch),
+  deleteCountdown: (id) => call(CHANNELS.deleteCountdown, id),
   onExternalChange: (cb) => {
     const listener = (): void => cb()
     ipcRenderer.on(CHANNELS.dbChanged, listener)

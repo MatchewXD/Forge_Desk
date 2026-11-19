@@ -15,6 +15,7 @@ import {
   ASSET_KINDS,
   ASSIGNEES,
   AssetRepository,
+  CountdownRepository,
   LEVELS,
   MAX_DAILY_MINIMUM,
   PRIORITIES,
@@ -38,6 +39,7 @@ const repo = new TaskRepository(db)
 const assets = new AssetRepository(db)
 const website = new WebsiteTaskboardService()
 const watch = new WatchRepository(db)
+const countdowns = new CountdownRepository(db, repo)
 
 const server = new McpServer({ name: 'forge-desk', version: '0.1.0' })
 
@@ -499,6 +501,58 @@ server.registerTool(
   },
   (a) =>
     run(() => (a.unwatched ? a.video_ids.map((v) => watch.markUnwatched(v)) : watch.markWatched(a.video_ids)))
+)
+
+server.registerTool(
+  'get_countdowns',
+  {
+    title: 'Get countdowns',
+    description:
+      'Launch countdowns (e.g. "Go Public"): each tracks one item of the task tree. Returns its readiness ' +
+      '(percent = rolled-up progress, same as the Tasks tree), a breakdown per direct child (for a project: ' +
+      'its milestones, with progress and done), the next few open items, the optional target date and ' +
+      'daysLeft (null = no date set yet).',
+    inputSchema: {},
+    annotations: { readOnlyHint: true }
+  },
+  () => run(() => countdowns.getStatuses())
+)
+
+server.registerTool(
+  'set_countdown',
+  {
+    title: 'Create or update a countdown',
+    description:
+      'With id: update that countdown (title, target_date, root_id; target_date null clears it -> "No date yet"). ' +
+      'Without id: create a countdown tracking root_id (a vision, project, milestone or task; title defaults ' +
+      'to its title). delete=true with id removes the countdown (the tracked item is not touched). ' +
+      'Returns the countdown with its current status.',
+    inputSchema: {
+      id: id.optional().describe('Countdown id (from get_countdowns) to update; omit to create'),
+      root_id: id.optional().describe('The item to track (required when creating)'),
+      title: z.string().min(1).optional(),
+      target_date: date.nullable().optional().describe('Target launch date YYYY-MM-DD, or null to clear'),
+      delete: z.boolean().optional().describe('With id: remove this countdown')
+    },
+    annotations: { idempotentHint: true }
+  },
+  (a) =>
+    run(() => {
+      if (a.delete) {
+        if (a.id === undefined) throw new Error('delete needs the countdown id')
+        countdowns.delete(a.id)
+        return { ok: true, deleted: a.id }
+      }
+      const c =
+        a.id !== undefined
+          ? countdowns.update(a.id, { title: a.title, rootId: a.root_id, targetDate: a.target_date })
+          : a.root_id !== undefined
+            ? countdowns.create({ rootId: a.root_id, title: a.title, targetDate: a.target_date })
+            : (() => {
+                throw new Error('Pass id to update a countdown, or root_id to create one')
+              })()
+      return countdowns.getStatus(c.id)
+    })
 )
 
 const shutdown = (): void => {

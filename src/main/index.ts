@@ -3,6 +3,7 @@ import { dirname, join } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
 import {
   AssetRepository,
+  CountdownRepository,
   TaskRepository,
   WatchRepository,
   WATCH_CHECK_INTERVAL_MINUTES,
@@ -11,6 +12,8 @@ import {
   type Assignee,
   type TreeOptions,
   type UpdateTaskInput,
+  type CreateCountdownInput,
+  type UpdateCountdownInput,
   dataVersion,
   defaultDbPath,
   openDatabase
@@ -25,6 +28,7 @@ import appIcon from '../../build/icon.ico?asset'
 let db: DatabaseSync
 let repo: TaskRepository
 let watch: WatchRepository
+let countdowns: CountdownRepository
 let mainWindow: BrowserWindow | null = null
 let website: WebsiteTaskboardService
 
@@ -97,6 +101,10 @@ function registerIpc(dbPath: string): void {
     watch.addChannelFromInput(input, { hideShorts })
   )
   handle(CHANNELS.checkWatchFeeds, () => checkWatchFeeds())
+  handle(CHANNELS.getCountdowns, (today?: string) => countdowns.getStatuses(today))
+  handle(CHANNELS.createCountdown, (input: CreateCountdownInput) => countdowns.create(input))
+  handle(CHANNELS.updateCountdown, (id: number, patch: UpdateCountdownInput) => countdowns.update(id, patch))
+  handle(CHANNELS.deleteCountdown, (id: number) => countdowns.delete(id))
 }
 
 /**
@@ -158,6 +166,7 @@ app.whenReady().then(() => {
   repo = new TaskRepository(db)
   website = new WebsiteTaskboardService()
   watch = new WatchRepository(db)
+  countdowns = new CountdownRepository(db, repo)
   registerIpc(dbPath)
   setupAssets({
     assets: new AssetRepository(db),

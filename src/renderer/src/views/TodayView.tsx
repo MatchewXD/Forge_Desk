@@ -1,10 +1,11 @@
 import type { GoalItem, GoalStatus, TaskWithPath } from '@shared/db/model.ts'
 import { useForge } from '../store'
 import { longDate } from '../lib'
+import { CountdownCard } from '../components/CountdownCard'
 import { AssigneeTag, CheckButton, DeadlineChip, LevelTag, PriorityDot, RecurrenceTag } from '../components/Badges'
 
-export function TodayView(props: { onOpenTask: (id: number) => void }): React.JSX.Element {
-  const { today: view, tree } = useForge()
+export function TodayView(props: { onOpenTask: (id: number) => void; onOpenCountdown: () => void }): React.JSX.Element {
+  const { today: view, tree, countdowns } = useForge()
   if (!view) return <div className="view" />
 
   const total = view.overdue.length + view.dueToday.length + view.upcoming.length + view.goals.length
@@ -33,6 +34,16 @@ export function TodayView(props: { onOpenTask: (id: number) => void }): React.JS
         </header>
 
         <div className="today-scroll">
+          {countdowns.map((c) => (
+            <CountdownCard
+              key={c.id}
+              status={c}
+              today={view.today}
+              onOpenTask={props.onOpenTask}
+              onOpenPage={props.onOpenCountdown}
+              nextLimit={3}
+            />
+          ))}
           {total === 0 ? (
             <div className="empty">
               <h2>{tree.length === 0 ? 'Nothing here yet' : 'All clear'}</h2>

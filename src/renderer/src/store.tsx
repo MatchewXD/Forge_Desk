@@ -12,6 +12,7 @@ import type {
   WatchVideo
 } from '@shared/db/model.ts'
 import { toLocalDateString } from '@shared/db/dates.ts'
+import type { CountdownStatus, CreateCountdownInput, UpdateCountdownInput } from '@shared/db/countdown.ts'
 import { loadPref, longDate, savePref } from './lib'
 
 const api = window.forge
@@ -66,6 +67,12 @@ export interface ForgeData {
   removeWatchChannel: (channelId: string) => Promise<void>
   setWatchHideShorts: (channelId: string, hide: boolean) => Promise<void>
   checkWatchFeeds: (opts?: { quiet?: boolean }) => Promise<void>
+  /** Countdowns (e.g. Go Public) with readiness and days left; [] until first load */
+  countdowns: CountdownStatus[]
+  /** Resolve false if rejected (the error is shown as a notice). */
+  createCountdown: (input: CreateCountdownInput) => Promise<boolean>
+  updateCountdown: (id: number, patch: UpdateCountdownInput) => Promise<boolean>
+  deleteCountdown: (id: number) => Promise<void>
 }
 
 let noticeSeq = 0
@@ -79,6 +86,7 @@ export function useForgeData(): ForgeData {
   const [queue, setQueue] = useState<QueueStatus | null>(null)
   const [watch, setWatch] = useState<WatchList | null>(null)
   const [watchChecking, setWatchChecking] = useState(false)
+  const [countdowns, setCountdowns] = useState<CountdownStatus[]>([])
   const [assigneeFilter, setAssigneeFilterState] = useState<AssigneeFilter>(() => {
     try {
       return (localStorage.getItem('forge:assigneeFilter') as AssigneeFilter | null) ?? 'all'
@@ -116,12 +124,14 @@ export function useForgeData(): ForgeData {
   const refresh = useCallback(async () => {
     const mine = ++seq.current
     try {
-      const [t, c, d, q, w] = await Promise.all([
+      const day = toLocalDateString()
+      const [t, c, d, q, w, cd] = await Promise.all([
         api.getTree({ view: 'active', assignee: assigneeFilter === 'all' ? undefined : assigneeFilter }),
         api.getTree({ view: 'completed' }),
-        api.getToday(toLocalDateString()),
+        api.getToday(day),
         api.getQueueStatus(),
-        api.getWatchList()
+        api.getWatchList(),
+        api.getCountdowns(day)
       ])
       if (mine !== seq.current) return // a newer refresh superseded this one
       setTree(t)
@@ -129,6 +139,7 @@ export function useForgeData(): ForgeData {
       setToday(d)
       setQueue(q)
       setWatch(w)
+      setCountdowns(cd)
       setLoaded(true)
       setVersion((v) => v + 1)
     } catch (e) {
@@ -249,6 +260,10 @@ export function useForgeData(): ForgeData {
     removeWatchChannel: async (channelId) => void (await run(() => api.removeWatchChannel(channelId))),
     setWatchHideShorts: async (channelId, hide) => void (await run(() => api.setWatchHideShorts(channelId, hide))),
     checkWatchFeeds,
+    countdowns,
+    createCountdown: async (input) => (await run(() => api.createCountdown(input))) !== null,
+    updateCountdown: async (id, patch) => (await run(() => api.updateCountdown(id, patch))) !== null,
+    deleteCountdown: async (id) => void (await run(() => api.deleteCountdown(id))),
     assigneeFilter,
     setAssigneeFilter,
     projectFilter,

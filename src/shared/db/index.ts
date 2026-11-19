@@ -14,6 +14,8 @@ export {
 export { AssetRepository, defaultAssetRoots, normalizeTag } from './assets.ts'
 export { scanAssetRoots, readImageSize, pathKey } from './asset-scan.ts'
 export { WatchRepository } from './watch-repository.ts'
+export * from './countdown.ts'
+export { CountdownRepository } from './countdown-repository.ts'
 export {
   WatchError,
   parseChannelInput,
