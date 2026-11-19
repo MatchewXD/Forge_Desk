@@ -17,6 +17,7 @@ import {
   QUEUE_STALE_SECONDS,
   type TaskNode
 } from '../src/shared/db/index.ts'
+import { buildBoard, compareBoardCards, listBoardProjects } from '../src/shared/db/board.ts'
 
 const dir = mkdtempSync(join(tmpdir(), 'forge-desk-'))
 const dbPath = join(dir, 'test.db')
@@ -348,6 +349,65 @@ try {
   mrepo.deleteTask(1) // cascades still work after the rebuild
   assert.equal(mrepo.listCompletions().length, 0)
   migrated.close()
+
+  // Kanban board grouping (src/shared/db/board.ts) over a real active tree
+  {
+    const bdb = openDatabase(join(dir, 'board.db'))
+    const b = new TaskRepository(bdb)
+    const v = b.createTask({ title: 'Together Forge' })
+    const pA = b.createTask({ parentId: v.id, title: 'Go Public' })
+    const pB = b.createTask({ parentId: v.id, title: 'Other' })
+    const msA = b.createTask({ parentId: pA.id, title: 'YouTube marketing', status: 'in_progress' })
+    const low = b.createTask({ parentId: msA.id, title: 'Low', priority: 'low' })
+    const urgentLate = b.createTask({ parentId: msA.id, title: 'Urgent late', priority: 'urgent', deadline: addDays(today, 5) })
+    const urgentSoon = b.createTask({ parentId: msA.id, title: 'Urgent soon', priority: 'urgent', deadline: addDays(today, 1) })
+    const urgentNone = b.createTask({ parentId: msA.id, title: 'Urgent none', priority: 'urgent' })
+    const withSubs = b.createTask({ parentId: msA.id, title: 'Has subs', status: 'review', assignee: 'claude-code' })
+    const subDone = b.createTask({ parentId: withSubs.id, title: 'Sub done' })
+    b.createTask({ parentId: withSubs.id, title: 'Sub open', status: 'blocked' })
+    b.completeTask(subDone.id)
+    const msB = b.createTask({ parentId: pB.id, title: 'B milestone' })
+    const doneTask = b.createTask({ parentId: msB.id, title: 'Finished' })
+    b.completeTask(doneTask.id)
+
+    const tree = b.getTree({ view: 'active' })
+    const board = buildBoard(tree)
+    assert.deepEqual(
+      board.todo.map((c) => c.node.title),
+      ['Urgent soon', 'Urgent late', 'Urgent none', 'B milestone', 'Low'] // priority, then deadline (none last)
+    )
+    assert.deepEqual(board.in_progress.map((c) => c.node.id), [msA.id])
+    assert.deepEqual(board.review.map((c) => c.node.id), [withSubs.id])
+    assert.deepEqual(board.blocked.map((c) => c.node.title), ['Sub open'])
+    assert.ok(!Object.values(board).flat().some((c) => c.node.status === 'done' || c.node.level === 'project'))
+    const subsCard = board.review[0]
+    assert.deepEqual(subsCard.path, ['Go Public', 'YouTube marketing']) // vision left out
+    assert.equal(subsCard.projectId, pA.id)
+    assert.equal(subsCard.hasChildren, true)
+    assert.equal(subsCard.openDescendants, 1)
+    assert.equal(board.todo.find((c) => c.node.id === low.id)!.hasChildren, false)
+    assert.equal(board.in_progress[0].hasChildren, true)
+
+    // Project and level filters
+    const onlyB = buildBoard(tree, { projectId: pB.id })
+    assert.deepEqual(onlyB.todo.map((c) => c.node.id), [msB.id])
+    assert.equal(onlyB.blocked.length + onlyB.review.length + onlyB.in_progress.length, 0)
+    const microOnly = buildBoard(tree, { levels: ['microtask'] })
+    assert.deepEqual(microOnly.blocked.map((c) => c.node.title), ['Sub open'])
+    assert.equal(microOnly.todo.length + microOnly.review.length + microOnly.in_progress.length, 0)
+    assert.deepEqual(
+      listBoardProjects(tree).map((p) => [p.title, p.visionTitle]),
+      [['Go Public', 'Together Forge'], ['Other', 'Together Forge']]
+    )
+
+    // Assignee-filtered tree: context ancestors don't become cards, progress bar still known
+    const cc = buildBoard(b.getTree({ view: 'active', assignee: 'claude-code' }))
+    assert.deepEqual(Object.values(cc).flat().map((c) => c.node.id), [withSubs.id])
+    assert.equal(cc.review[0].hasChildren, true)
+    assert.equal(compareBoardCards(b.getTree({ rootId: urgentSoon.id })[0], b.getTree({ rootId: urgentLate.id })[0]) < 0, true)
+    assert.ok(urgentNone.id > 0)
+    bdb.close()
+  }
   console.log('db-smoke: all checks passed')
 } finally {
   rmSync(dir, { recursive: true, force: true })

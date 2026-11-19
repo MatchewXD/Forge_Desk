@@ -30,6 +30,7 @@ src/
   shared/db/        Shared database module — NO Electron or React imports allowed
     model.ts        Types + constants (levels, statuses, priorities). Renderer-safe.
     dates.ts        Local-date helpers (YYYY-MM-DD). Renderer-safe.
+    board.ts        Kanban board model: columns, card grouping/sorting over an active tree. Renderer-safe.
     schema.ts       Migrations, keyed off PRAGMA user_version
     connection.ts   openDatabase(), defaultDbPath() (WAL + busy_timeout for multi-process use)
     repository.ts   TaskRepository: all reads/writes and business rules
@@ -37,7 +38,7 @@ src/
   mcp/server.ts     MCP server (stdio). Eleven tools, each a thin wrapper over TaskRepository
   main/             Electron main process: window, IPC handlers -> TaskRepository, external-change watcher
   preload/          contextBridge exposing a typed `window.forge` API
-  renderer/         React UI (sidebar, Tasks tree, Today screen, Completed archive, detail panel)
+  renderer/         React UI (sidebar, Tasks tree, Today screen, Board, Completed archive, detail panel)
 scripts/            Node scripts run directly with Node's type stripping: tests (*-smoke.ts), queue.ts
                     (the /work-queue runner), install-commands.ts, make-icon.py
 tools/claude-code/  Source of the user-level /next-task and /work-queue commands (installed to
@@ -56,7 +57,7 @@ electron-builder.yml  Windows installer config (NSIS, per-user) — `npm run dis
 
 - **All business rules live in `TaskRepository`**, never in IPC handlers or UI. The app and the MCP server must behave identically, so anything both need goes in `src/shared/db`.
 - `src/shared/db` uses only erasable TypeScript (no enums, no parameter properties, no namespaces) and `.ts` extensions on relative imports, so it runs directly under `node` with type stripping as well as through Vite.
-- The renderer may import **only** `model.ts` and `dates.ts` from shared (types/pure helpers). Never import `index.ts`/`repository.ts` into renderer code.
+- The renderer may import **only** `model.ts`, `dates.ts` and `board.ts` from shared (types/pure helpers; each must also be listed in `tsconfig.web.json`). Never import `index.ts`/`repository.ts` into renderer code.
 - Deadlines are local calendar dates stored as `YYYY-MM-DD` text. Timestamps (`created_at`, etc.) are ISO strings.
 - Schema changes: append a new migration to `schema.ts`; never edit a shipped one.
 
@@ -179,9 +180,16 @@ Matt talks only to Claude in chat; Claude queues tasks (assignee `claude-code`, 
 - **Desktop shortcuts** (`tools/shortcuts/`, install with `npm run install:shortcuts`): *Forge Workday* and *Forge Weekend* run `launch.ps1 -Mode Workday|Weekend` through `powershell.exe -WindowStyle Hidden`. Both open the Claude desktop app and Forge Desk via their Start-menu AppIDs (`Get-StartApps` by name, `shell:AppsFolder\<id>`), skipping one that's running (the Claude desktop app is told apart from the Claude Code CLI, also `claude.exe`, by its `WindowsApps`/`AnthropicClaude` path). Workday then opens a Windows Terminal tab (`wt -w 0 new-tab -d <WorkDir>`) running `claude --remote-control "Work queue" --permission-mode acceptEdits "/work-queue <Hours>"`, unless `queue.ts status` reports a live runner. Params: `-Hours` (default 8, 1–12), `-WorkDir` (default `E:\Coding`), `-PermissionMode`, `-SessionName`, `-DryRun` (print, launch nothing). Errors go to a message box. Icons: `python scripts/make-shortcut-icons.py build/icon.png tools/shortcuts`.
 - Stops at the time limit, after 3 tasks in a row end blocked, or when Matt says stop. Status is in `queue_state`: shown as the sidebar **queue badge** in the app (waiting / working on #id / paused / stopped / not responding), and readable/controllable from chat with `get_queue_status` / `set_queue_paused`.
 
-### Phase 2 — Kanban + timeline views (planned)
-- Kanban board grouped by status, filterable by vision/project, drag to change status
-- Timeline (Gantt-style) view of deadlines across milestones and tasks
+### Phase 2 — Kanban + timeline views
+**Board (done)** — sidebar **Board** page (`src/renderer/src/views/BoardView.tsx`, model in `src/shared/db/board.ts`):
+- Columns To Do / In Progress / Review / Blocked, plus a **Done** drop zone at the end. Done items never show (they're in Completed). Dropping a card on Done calls the normal `complete` (Undo notice; recurring tasks log the occurrence and roll forward; an item with open sub-items asks before cascading, like the tree's checkbox).
+- Cards are milestones, tasks and micro-tasks (`BOARD_LEVELS`) that aren't `isContext`: level badge, path below the vision (Project › Milestone), priority dot, deadline chip (red when overdue), assignee, repeat tag, and a progress bar when the item has sub-items (`hasSubItems()`, which works on pruned trees via leafCount/leafDone).
+- Sort within a column: priority (urgent first), then deadline (none last), then sort order/id (`compareBoardCards`).
+- Drag between columns = `updateTask({ status })`; click opens the shared detail panel ("Add sub-item" there jumps to the Tasks tree).
+- Filters: project dropdown (`listBoardProjects`), level toggles, and the shared assignee filter (same as Tasks). Project and levels are remembered in localStorage (`forge:boardProject`, `forge:boardLevels`); the assignee filter already was.
+- Built from the store's active tree, so it updates live like the other pages. Grouping/sorting is covered in `test:db`.
+
+**Timeline (planned)** — Gantt-style view of deadlines across milestones and tasks
 
 ### Phase 3 — AI asset library (planned)
 - Library of AI-related assets (prompts, generated images, model outputs, reference files) linked to projects/tasks, with tagging and search
