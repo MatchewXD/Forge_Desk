@@ -31,6 +31,7 @@ src/
     model.ts        Types + constants (levels, statuses, priorities). Renderer-safe.
     dates.ts        Local-date helpers (YYYY-MM-DD). Renderer-safe.
     board.ts        Kanban board model: columns, card grouping/sorting over an active tree. Renderer-safe.
+    timeline.ts     Timeline model: dated items grouped by week, plus "no deadline". Renderer-safe.
     schema.ts       Migrations, keyed off PRAGMA user_version
     connection.ts   openDatabase(), defaultDbPath() (WAL + busy_timeout for multi-process use)
     repository.ts   TaskRepository: all reads/writes and business rules
@@ -38,7 +39,7 @@ src/
   mcp/server.ts     MCP server (stdio). Eleven tools, each a thin wrapper over TaskRepository
   main/             Electron main process: window, IPC handlers -> TaskRepository, external-change watcher
   preload/          contextBridge exposing a typed `window.forge` API
-  renderer/         React UI (sidebar, Tasks tree, Today screen, Board, Completed archive, detail panel)
+  renderer/         React UI (sidebar, Tasks tree, Today screen, Board, Timeline, Completed archive, detail panel)
 scripts/            Node scripts run directly with Node's type stripping: tests (*-smoke.ts), queue.ts
                     (the /work-queue runner), install-commands.ts, make-icon.py
 tools/claude-code/  Source of the user-level /next-task and /work-queue commands (installed to
@@ -57,7 +58,7 @@ electron-builder.yml  Windows installer config (NSIS, per-user) — `npm run dis
 
 - **All business rules live in `TaskRepository`**, never in IPC handlers or UI. The app and the MCP server must behave identically, so anything both need goes in `src/shared/db`.
 - `src/shared/db` uses only erasable TypeScript (no enums, no parameter properties, no namespaces) and `.ts` extensions on relative imports, so it runs directly under `node` with type stripping as well as through Vite.
-- The renderer may import **only** `model.ts`, `dates.ts` and `board.ts` from shared (types/pure helpers; each must also be listed in `tsconfig.web.json`). Never import `index.ts`/`repository.ts` into renderer code.
+- The renderer may import **only** `model.ts`, `dates.ts`, `board.ts` and `timeline.ts` from shared (types/pure helpers; each must also be listed in `tsconfig.web.json`). Never import `index.ts`/`repository.ts` into renderer code.
 - Deadlines are local calendar dates stored as `YYYY-MM-DD` text. Timestamps (`created_at`, etc.) are ISO strings.
 - Schema changes: append a new migration to `schema.ts`; never edit a shipped one.
 
@@ -186,10 +187,15 @@ Matt talks only to Claude in chat; Claude queues tasks (assignee `claude-code`, 
 - Cards are milestones, tasks and micro-tasks (`BOARD_LEVELS`) that aren't `isContext`: level badge, path below the vision (Project › Milestone), priority dot, deadline chip (red when overdue), assignee, repeat tag, and a progress bar when the item has sub-items (`hasSubItems()`, which works on pruned trees via leafCount/leafDone).
 - Sort within a column: priority (urgent first), then deadline (none last), then sort order/id (`compareBoardCards`).
 - Drag between columns = `updateTask({ status })`; click opens the shared detail panel ("Add sub-item" there jumps to the Tasks tree).
-- Filters: project dropdown (`listBoardProjects`), level toggles, and the shared assignee filter (same as Tasks). Project and levels are remembered in localStorage (`forge:boardProject`, `forge:boardLevels`); the assignee filter already was.
+- Filters: project dropdown and assignee filter (shared with Timeline: `components/ViewFilters.tsx`, state in the store as `projectFilter` / `assigneeFilter`), plus level toggles. Remembered in localStorage (`forge:projectFilter` (older `forge:boardProject` is read as a fallback), `forge:assigneeFilter`, `forge:boardLevels`).
 - Built from the store's active tree, so it updates live like the other pages. Grouping/sorting is covered in `test:db`.
 
-**Timeline (planned)** — Gantt-style view of deadlines across milestones and tasks
+**Timeline (done)** — sidebar **Timeline** page, a simple list rather than a chart (`src/renderer/src/views/TimelineView.tsx`, model in `src/shared/db/timeline.ts`):
+- Every open, non-context item with a deadline (any level), grouped **Overdue**, **This week**, **Next week**, then **Week of <Monday>** (weeks run Monday–Sunday, `startOfWeek()`); empty weeks are skipped. Within a group: date, then priority (urgent first), then sort order/id (`compareTimelineItems`).
+- Row: date, title (+ repeat tag), path below the vision, level badge, status, priority, assignee. Click opens the shared detail panel; the checkbox calls the normal `complete` (Undo notice; recurring rolls forward; open sub-items ask before cascading).
+- A recurring task is one row at its current (next) deadline.
+- **No deadline** section at the bottom: count of open items without a deadline (visions left out, since they're open-ended), with Show/Hide to list them in tree order (remembered as `forge:timelineShowNoDeadline`).
+- Same project dropdown and assignee filter as the Board (shared component and store state). Built from the store's active tree, so it updates live. Covered in `test:db`.
 
 ### Phase 3 — AI asset library (planned)
 - Library of AI-related assets (prompts, generated images, model outputs, reference files) linked to projects/tasks, with tagging and search

@@ -6,6 +6,7 @@ import { TasksView } from './views/TasksView'
 import { TodayView } from './views/TodayView'
 import { CompletedView } from './views/CompletedView'
 import { BoardView } from './views/BoardView'
+import { TimelineView } from './views/TimelineView'
 import { ancestorIds, countCompleted, indexTree, loadPref, savePref } from './lib'
 import type { AddTarget } from './components/TaskTree'
 
@@ -54,7 +55,7 @@ export default function App(): React.JSX.Element {
     navigate('tasks')
   }
 
-  // "Add sub-item" from the Board's detail panel continues in the Tasks tree.
+  // "Add sub-item" from the Board's or Timeline's detail panel continues in the Tasks tree.
   const addChildInTasks = (id: number): void => {
     setExpanded((prev) => {
       const s = new Set(prev)
@@ -89,6 +90,8 @@ export default function App(): React.JSX.Element {
             <CompletedView />
           ) : view === 'board' ? (
             <BoardView today={today} selectedId={selectedId} onSelect={setSelectedId} onAddChild={addChildInTasks} />
+          ) : view === 'timeline' ? (
+            <TimelineView today={today} selectedId={selectedId} onSelect={setSelectedId} onAddChild={addChildInTasks} />
           ) : (
             <TasksView
               today={today}

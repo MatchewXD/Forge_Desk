@@ -1304,3 +1304,61 @@ input[type='date']::-webkit-calendar-picker-indicator {
   border-color: var(--success);
   background: rgba(63, 191, 127, 0.1);
 }
+
+/* ---------- timeline ---------- */
+
+.timeline-section {
+  max-width: 1040px;
+}
+.timeline-week-range {
+  font-size: 11.5px;
+  font-weight: 400;
+  text-transform: none;
+  letter-spacing: 0;
+  color: var(--muted);
+}
+.timeline-row.selected {
+  border-color: var(--accent);
+}
+.timeline-row:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+.timeline-date {
+  flex: none;
+  width: 92px;
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-2);
+}
+.timeline-date.overdue {
+  color: var(--danger);
+  font-weight: 600;
+}
+.timeline-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.timeline-priority {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  width: 72px;
+  font-size: 12px;
+  color: var(--text-2);
+}
+.timeline-row .status-pill {
+  width: 82px;
+  text-align: center;
+}
+.timeline-toggle {
+  padding: 0 0 0 4px;
+  text-transform: none;
+  letter-spacing: 0;
+  font-weight: 400;
+}
+.timeline-nodeadline {
+  margin-top: 34px;
+}

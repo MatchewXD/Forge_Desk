@@ -1,6 +1,5 @@
 import { useMemo, useState } from 'react'
 import {
-  ASSIGNEES,
   ASSIGNEE_LABELS,
   LEVEL_LABELS,
   STATUS_LABELS,
@@ -10,13 +9,13 @@ import {
   BOARD_COLUMNS,
   BOARD_LEVELS,
   buildBoard,
-  listBoardProjects,
   type BoardCard,
   type BoardColumn
 } from '@shared/db/board.ts'
 import { useForge } from '../store'
 import { indexTree, loadPref, savePref } from '../lib'
 import { DetailPanel } from '../components/DetailPanel'
+import { AssigneeFilterToggle, ProjectFilter } from '../components/ViewFilters'
 import { DeadlineChip, LevelTag, PriorityDot, ProgressBar, RecurrenceTag } from '../components/Badges'
 
 interface Props {
@@ -33,24 +32,18 @@ const DRAG_TYPE = 'application/x-forge-task'
 
 export function BoardView(p: Props): React.JSX.Element {
   const forge = useForge()
-  const { tree, assigneeFilter, setAssigneeFilter } = forge
+  const { tree, projectFilter: projectId } = forge
   const index = useMemo(() => indexTree(tree), [tree])
   const selected = p.selectedId != null ? (index.get(p.selectedId)?.node ?? null) : null
 
-  // Remembered per machine, like the assignee filter.
-  const [projectId, setProjectIdState] = useState<number | null>(() => loadPref<number | null>('boardProject', null))
+  // Remembered per machine. The project and assignee filters are shared with Timeline (in the store).
   const [levels, setLevelsState] = useState<Level[]>(() => loadPref<Level[]>('boardLevels', [...BOARD_LEVELS]))
-  const setProjectId = (id: number | null): void => {
-    setProjectIdState(id)
-    savePref('boardProject', id)
-  }
   const toggleLevel = (l: Level): void => {
     const next = levels.includes(l) ? levels.filter((x) => x !== l) : [...levels, l]
     setLevelsState(next)
     savePref('boardLevels', next)
   }
 
-  const projects = useMemo(() => listBoardProjects(tree), [tree])
   const board = useMemo(() => buildBoard(tree, { projectId, levels }), [tree, projectId, levels])
   const total = BOARD_COLUMNS.reduce((s, c) => s + board[c].length, 0)
   const cardById = useMemo(() => {
@@ -98,8 +91,6 @@ export function BoardView(p: Props): React.JSX.Element {
     }
   })
 
-  const selectedProjectMissing = projectId != null && !projects.some((pr) => pr.id === projectId)
-
   return (
     <div className="view board-view">
       <div className="view-main">
@@ -111,20 +102,7 @@ export function BoardView(p: Props): React.JSX.Element {
             </p>
           </div>
           <div className="toolbar board-toolbar">
-            <select
-              className="board-project"
-              aria-label="Filter by project"
-              value={projectId ?? ''}
-              onChange={(e) => setProjectId(e.target.value ? Number(e.target.value) : null)}
-            >
-              <option value="">All projects</option>
-              {projects.map((pr) => (
-                <option key={pr.id} value={pr.id}>
-                  {pr.visionTitle ? `${pr.visionTitle} › ${pr.title}` : pr.title}
-                </option>
-              ))}
-              {selectedProjectMissing && <option value={projectId}>(project with no open items)</option>}
-            </select>
+            <ProjectFilter />
             <div className="segmented" role="group" aria-label="Show levels">
               {BOARD_LEVELS.map((l) => (
                 <button
@@ -138,20 +116,7 @@ export function BoardView(p: Props): React.JSX.Element {
                 </button>
               ))}
             </div>
-            <div className="segmented" role="radiogroup" aria-label="Filter by assignee">
-              {(['all', ...ASSIGNEES] as const).map((a) => (
-                <button
-                  key={a}
-                  type="button"
-                  role="radio"
-                  aria-checked={assigneeFilter === a}
-                  className={assigneeFilter === a ? 'active' : ''}
-                  onClick={() => setAssigneeFilter(a)}
-                >
-                  {a === 'all' ? 'Everyone' : ASSIGNEE_LABELS[a]}
-                </button>
-              ))}
-            </div>
+            <AssigneeFilterToggle />
           </div>
         </header>
 
