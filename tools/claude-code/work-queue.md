@@ -1,6 +1,6 @@
 ---
 description: Work through Forge Desk items assigned to claude-code in every linked repo, one at a time, for up to N hours
-argument-hint: "[hours] (default 4, max 12)"
+argument-hint: "[hours] (default 4, max 16)"
 allowed-tools: Agent, mcp__forge-desk__get_queue_status, mcp__forge-desk__get_task, Bash(node {{FORGE_DESK}}/scripts/queue.ts:*)
 ---
 
@@ -26,7 +26,7 @@ Arguments: `$ARGUMENTS`
 
 - If the `mcp__forge-desk__*` tools aren't available, stop and tell Matt to enable the `forge-desk` MCP
   server (`/mcp`). The task subagents need it.
-- Hours: `$ARGUMENTS` if it's a number, else 4. It must be more than 0 and at most 12, otherwise say so
+- Hours: `$ARGUMENTS` if it's a number, else 4. It must be more than 0 and at most 16, otherwise say so
   and stop.
 - Run `Q start --hours <hours>`. If it prints `{"error": …}` (e.g. another queue is already running),
   tell Matt the error and stop. Only use `--force` if Matt explicitly says the old session is gone.

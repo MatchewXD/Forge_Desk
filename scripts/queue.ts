@@ -2,7 +2,7 @@
 // The Claude Code session (see tools/claude-code/work-queue.md) calls it between tasks; every
 // command prints ONE line of JSON on stdout and exits 0 (1 + {"error"} on a bad call).
 //
-//   node scripts/queue.ts start --hours 4 [--force]   begin a session (default 4h, max 12)
+//   node scripts/queue.ts start --hours 4 [--force]   begin a session (default 4h, max 16)
 //   node scripts/queue.ts wait  [--max-seconds 540]    block until a task is ready, time is up, or
 //                                                      max-seconds passes (fits Claude Code's 10-min
 //                                                      Bash limit); polls + heartbeats every 30s

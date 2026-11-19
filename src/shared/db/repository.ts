@@ -581,7 +581,7 @@ export class TaskRepository {
   }
 
   /**
-   * Start a queue session for `hours` (0 < hours <= 12). Refuses if another runner is alive,
+   * Start a queue session for `hours` (0 < hours <= QUEUE_MAX_HOURS = 16). Refuses if another runner is alive,
    * unless `force` (e.g. the previous session crashed but its heartbeat is still recent).
    */
   queueStart(hours: number, opts: { force?: boolean; now?: Date } = {}): QueueStatus {
