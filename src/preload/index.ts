@@ -21,6 +21,9 @@ const api: ForgeApi = {
   deleteTask: (id) => call(CHANNELS.deleteTask, id),
   dbPath: () => call(CHANNELS.dbPath),
   getQueueStatus: () => call(CHANNELS.getQueueStatus),
+  getWebsiteConfig: () => call(CHANNELS.getWebsiteConfig),
+  saveWebsiteConfig: (config) => call(CHANNELS.saveWebsiteConfig, config),
+  getWebsiteTaskboard: (refresh) => call(CHANNELS.getWebsiteTaskboard, refresh),
   onExternalChange: (cb) => {
     const listener = (): void => cb()
     ipcRenderer.on(CHANNELS.dbChanged, listener)

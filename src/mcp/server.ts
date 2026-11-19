@@ -24,6 +24,7 @@ import {
   defaultDbPath,
   openDatabase
 } from '../shared/db/index.ts'
+import { WebsiteTaskboardService } from '../shared/website/index.ts'
 
 // Who this server speaks for: authors notes when add_note gets no explicit author.
 // Set FORGE_DESK_AGENT=claude-code in Claude Code's config; Claude Desktop uses the default.
@@ -34,6 +35,7 @@ const dbPath = defaultDbPath()
 const db = openDatabase(dbPath)
 const repo = new TaskRepository(db)
 const assets = new AssetRepository(db)
+const website = new WebsiteTaskboardService()
 
 const server = new McpServer({ name: 'forge-desk', version: '0.1.0' })
 
@@ -409,6 +411,43 @@ server.registerTool(
         notes: a.notes
       })
     )
+)
+
+  'get_website_taskboard',
+  {
+    title: 'Get website taskboard',
+    description:
+      "Read-only report on the togetherforge.net public volunteer taskboard (Supabase, read with the site's " +
+      'public anon key; nothing is ever written to the site). Returns summary counts over work items ' +
+      '(open = ToDo, inProgress = claimed, inReview = submitted, done), progress per project and per ' +
+      'category, recent activity (claimed / submitted / completed / returned, newest first, with the ' +
+      "volunteer's public username) and the open tasks. Cached: the site is contacted at most every 5 minutes " +
+      '(refresh=true: every minute). offline=true means the site could not be reached and the data is the ' +
+      'cached copy from fetchedAt. state=unconfigured means the URL and key still need to be set on the ' +
+      'Website page in the Forge Desk app.',
+    inputSchema: {
+      refresh: z.boolean().optional().describe('Bypass the 5-minute cache (still at most once a minute)'),
+      recent_limit: z.number().int().min(0).max(60).optional().describe('Recent activity items (default 20)'),
+      open_task_limit: z.number().int().min(0).max(1000).optional().describe('Open tasks to list (default 50)')
+    },
+    annotations: { readOnlyHint: true, openWorldHint: true }
+  },
+  (a) =>
+    run(async () => {
+      const board = await website.getTaskboard({ refresh: a.refresh })
+      const { data, ...meta } = board
+      if (!data) return meta
+      const openLimit = a.open_task_limit ?? 50
+      return {
+        ...meta,
+        summary: data.summary,
+        projects: data.projects,
+        categories: data.categories,
+        recent: data.recent.slice(0, a.recent_limit ?? 20),
+        openTaskCount: data.openTasks.length,
+        openTasks: data.openTasks.slice(0, openLimit)
+      }
+    })
 )
 
 const shutdown = (): void => {

@@ -8,6 +8,7 @@ import { CompletedView } from './views/CompletedView'
 import { BoardView } from './views/BoardView'
 import { TimelineView } from './views/TimelineView'
 import { AssetsView } from './views/AssetsView'
+import { WebsiteView } from './views/WebsiteView'
 import { ancestorIds, countCompleted, indexTree, loadPref, savePref } from './lib'
 import type { AddTarget } from './components/TaskTree'
 
@@ -95,6 +96,8 @@ export default function App(): React.JSX.Element {
             <TimelineView today={today} selectedId={selectedId} onSelect={setSelectedId} onAddChild={addChildInTasks} />
           ) : view === 'assets' ? (
             <AssetsView />
+          ) : view === 'website' ? (
+            <WebsiteView />
           ) : (
             <TasksView
               today={today}

@@ -17,6 +17,7 @@ A personal Windows desktop app for managing all of my projects in one place: lon
 - `npm run test:db` — smoke-test the shared DB layer in plain Node against a temp database
 - `npm run test:assets` — AI asset library test (scanner, the "Explicit" hard block, prompt import, search, metadata, read-only check) in plain Node against a temp database and a temp folder tree
 - `npm run test:mcp` — end-to-end test of the MCP server over stdio (spawns it, calls every tool) against a temp database
+- `npm run test:website` — tests the read-only website taskboard module (config validation, summary, GET-only requests, cache/offline) with a fake fetch; never contacts the real site
 - `npm run mcp` — run the MCP server on stdio (normally launched by Claude, not by hand)
 - `npm run dist` — build the Windows installer: `dist/Forge-Desk-Setup-<version>.exe` (unpacked app in `dist/win-unpacked/`)
 - `npm run test:queue` — end-to-end test of the `/work-queue` runner script against throwaway git repos and a temp database
@@ -40,11 +41,18 @@ src/
     asset-scan.ts   Read-only folder walker + image header reader; enforces the "Explicit" block
     asset-import.ts Prompt auto-import from sidecars/logs (shots_log.jsonl, *_job.json, <stem>.txt)
     index.ts        Public entry point (Node-only: pulls in node:sqlite)
-  mcp/server.ts     MCP server (stdio). Thirteen tools, each a thin wrapper over TaskRepository / AssetRepository
+  shared/website/   Read-only togetherforge.net taskboard (Supabase) — NO Electron or React imports
+    model.ts        Types + refresh constants. Renderer-safe.
+    taskboard.ts    Pure: config validation (public key only), PostgREST GET paths, buildTaskboard()
+    service.ts      WebsiteTaskboardService: config + cache files, GET-only fetch, rate limit, offline
+    index.ts        Public entry point (Node-only: node:fs)
+  mcp/server.ts     MCP server (stdio). Fourteen tools, thin wrappers over TaskRepository / AssetRepository /
+                    WebsiteTaskboardService
   main/             Electron main process: window, IPC handlers -> TaskRepository, external-change watcher;
                     assets.ts = forge-asset:// protocol, thumbnail cache, asset file watcher, asset IPC
   preload/          contextBridge exposing a typed `window.forge` API
-  renderer/         React UI (sidebar, Tasks tree, Today screen, Board, Timeline, Completed archive, AI Assets, detail panel)
+  renderer/         React UI (sidebar, Tasks tree, Today screen, Board, Timeline, Completed archive, AI Assets,
+                    Website page, detail panel)
 scripts/            Node scripts run directly with Node's type stripping: tests (*-smoke.ts), queue.ts
                     (the /work-queue runner), install-commands.ts, make-icon.py
 tools/claude-code/  Source of the user-level /next-task and /work-queue commands (installed to
@@ -63,7 +71,8 @@ electron-builder.yml  Windows installer config (NSIS, per-user) — `npm run dis
 
 - **All business rules live in `TaskRepository`** (assets: `AssetRepository`), never in IPC handlers or UI. The app and the MCP server must behave identically, so anything both need goes in `src/shared/db`.
 - `src/shared/db` uses only erasable TypeScript (no enums, no parameter properties, no namespaces) and `.ts` extensions on relative imports, so it runs directly under `node` with type stripping as well as through Vite.
-- The renderer may import **only** `model.ts`, `dates.ts`, `board.ts` and `timeline.ts` from shared (types/pure helpers; each must also be listed in `tsconfig.web.json`). Never import `index.ts`/`repository.ts` into renderer code.
+- The renderer may import **only** `db/model.ts`, `db/dates.ts`, `db/board.ts`, `db/timeline.ts` and `website/model.ts` from shared (types/pure helpers; each must also be listed in `tsconfig.web.json`). Never import an `index.ts`, `repository.ts`, `assets.ts` or `service.ts` into renderer code.
+- `src/shared/website` follows the same erasable-TypeScript / `.ts`-import rules. It is **strictly read-only** towards the site: GET requests to `/rest/v1/` only, `apikey` header only (no Bearer), and only a public anon / `sb_publishable_` key is accepted.
 - Deadlines are local calendar dates stored as `YYYY-MM-DD` text. Timestamps (`created_at`, etc.) are ISO strings.
 - Schema changes: append a new migration to `schema.ts`; never edit a shipped one.
 
@@ -140,6 +149,7 @@ Tools (thin wrappers over `TaskRepository` — no logic of their own; tool args 
 - `complete_task` — mark done, optionally `cascade` to descendants; on a recurring task, logs the occurrence and returns it with the next deadline
 - `get_today` — overdue / due today / next N days (same query as the Today screen), plus `goals`: each daily-minimum goal's today items, done count, streak, remaining, projected finish, behind / required pace
 - `get_queue_status` — the `/work-queue` runner: status, current task, heartbeat age, `alive`, end time, stop reason
+- `get_website_taskboard` — read-only togetherforge.net taskboard: summary, per-project/category progress, recent activity, open tasks (`refresh`, `recent_limit`, `open_task_limit`); see Phase 1.10
 - `set_queue_paused` — pause/resume the runner (takes effect between tasks; can't start a stopped one)
 - `search_assets` — search the AI asset library (text / kind / folder / tag / project_id / from / to / sort / limit / offset; `rescan: true` refreshes the index from disk first)
 - `update_asset` — set tags (or add_tags / remove_tags), prompt, tool, project_id (a project-level item; null unlinks), notes
@@ -167,7 +177,7 @@ Registration:
 ### Phase 1.7 — Claude Code handoff (done)
 Queue work for Claude Code from the app, have it built on a branch, review the result.
 1. In Forge Desk, create an item, set **Assignee: Claude Code**, write the spec in the description (and notes).
-2. In Claude Code, in the project's repo (see Phase 1.8), run **`/next-task`** (or `/next-task <id>`). It needs the `forge-desk` MCP server enabled and a clean working tree. It picks the highest-priority `todo` item assigned to `claude-code` (then earliest deadline, then lowest id), sets it `in_progress`, implements it on `claude/task-<id>-<slug>` from `main`, runs the repo's verification commands from its CLAUDE.md (here: typecheck / test:db / test:assets / test:mcp / test:queue / build), commits (no push or merge), adds a report note (what was built, branch and commit, how to test, what needs the user), and sets the status to `review`. If the spec is unclear or the checks keep failing, it adds a note and sets the status to `blocked` instead. If nothing is queued, it says so and stops.
+2. In Claude Code, in the project's repo (see Phase 1.8), run **`/next-task`** (or `/next-task <id>`). It needs the `forge-desk` MCP server enabled and a clean working tree. It picks the highest-priority `todo` item assigned to `claude-code` (then earliest deadline, then lowest id), sets it `in_progress`, implements it on `claude/task-<id>-<slug>` from `main`, runs the repo's verification commands from its CLAUDE.md (here: typecheck / test:db / test:assets / test:mcp / test:queue / test:website / build), commits (no push or merge), adds a report note (what was built, branch and commit, how to test, what needs the user), and sets the status to `review`. If the spec is unclear or the checks keep failing, it adds a note and sets the status to `blocked` instead. If nothing is queued, it says so and stops.
 3. Review the branch, then mark the item done (or add a note and set it back to `todo`).
 
 Data/UI: `assignee` field and filter (Tasks page), `review` status, append-only notes in the detail panel; MCP `add_note` / `list_notes` and `assignee` on create/update/list.
@@ -199,6 +209,13 @@ Matt talks only to Claude in chat; Claude queues tasks (assignee `claude-code`, 
 - **Permissions:** a headless/unattended session can't answer prompts, so the session needs these approved: the `forge-desk` MCP tools, `node <Forge_Desk>/scripts/queue.ts …`, the Agent tool, `git` commands in the repos, each repo's test/build commands, and file edits (`--permission-mode acceptEdits`). A task subagent that is denied a tool reports it; the session then stops with `permission denied: …` rather than failing every task.
 - **Desktop shortcuts** (`tools/shortcuts/`, install with `npm run install:shortcuts`): *Forge Workday* and *Forge Weekend* run `launch.ps1 -Mode Workday|Weekend` through `powershell.exe -WindowStyle Hidden`. Both open the Claude desktop app and Forge Desk via their Start-menu AppIDs (`Get-StartApps` by name, `shell:AppsFolder\<id>`), skipping one that's running (the Claude desktop app is told apart from the Claude Code CLI, also `claude.exe`, by its `WindowsApps`/`AnthropicClaude` path). Workday then opens a Windows Terminal tab (`wt -w 0 new-tab -d <WorkDir>`) running `claude --remote-control "Work queue" --permission-mode acceptEdits "/work-queue <Hours>"`, unless `queue.ts status` reports a live runner. Params: `-Hours` (default 16, 1–16), `-WorkDir` (default `E:\Coding`), `-PermissionMode`, `-SessionName`, `-DryRun` (print, launch nothing). Errors go to a message box. Icons: `python scripts/make-shortcut-icons.py build/icon.png tools/shortcuts`.
 - Stops at the time limit, after 3 tasks in a row end blocked, or when Matt says stop. Status is in `queue_state`: shown as the sidebar **queue badge** in the app (waiting / working on #id / paused / stopped / not responding), and readable/controllable from chat with `get_queue_status` / `set_queue_paused`.
+
+### Phase 1.10 — Website taskboard (done)
+A view-only **Website** sidebar page (and MCP `get_website_taskboard`) showing the togetherforge.net volunteer taskboard, read from the site's Supabase with its **public** URL and anon key, so RLS gives us exactly what any visitor sees. Nothing writes to Supabase. The TFWebsite_2 repo is not touched.
+- **Config:** `%APPDATA%\ForgeDesk\website-config.json` (`{ url, anonKey }`, next to the DB, so `FORGE_DESK_DB` moves it too), edited in the page's Settings form. `validateWebsiteConfig` refuses non-https URLs, service-role JWTs (any role other than `anon`) and `sb_secret_` keys. Not in git (and `.gitignore`d just in case).
+- **What we read** (`taskboard.ts`): `projects` (id, slug, title); `tasks` (id, project_id, parent_task_id, title, category, difficulty, status, estimated_effort, staff_only, created_at, completed_at) with `board_scope=eq.public&archived_at=is.null`, paged 1000 at a time; `activity_log` (id, project_id, action, target_id, target_title, created_at, `profiles(username)`) for the claim/submit/complete/return actions, newest 60. Never `metadata`, descriptions, claim notes or evidence.
+- **Site statuses:** tasks `ToDo` (open) / `InProgress` (claimed) / `InReview` (submitted) / `Completed`. Counts and progress use **work items only**: a task with sub-tasks on the public board (Epic/Mid) is a container and isn't counted. Recent activity is limited to tasks currently on the public board (the site's `activity_log` is world-readable, including Staging rows).
+- **Gentle on the site:** `WebsiteTaskboardService` keeps `website-cache.json` (shared by the app and the MCP server). It contacts the site only if the last attempt (success or failure) is ≥ 5 min old; "Refresh now" / `refresh: true` lowers that to 1 min. On failure it returns the last good data with `offline: true` and the error; the page shows an "Offline" banner and "Last updated". The page re-asks every 5 min while open.
 
 ### Phase 2 — Kanban + timeline views
 **Board (done)** — sidebar **Board** page (`src/renderer/src/views/BoardView.tsx`, model in `src/shared/db/board.ts`):

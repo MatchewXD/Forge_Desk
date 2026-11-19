@@ -1653,3 +1653,147 @@ input[type='date']::-webkit-calendar-picker-indicator {
   margin: 10px 0 0 !important;
   font-size: 12px;
 }
+
+/* ---------- website taskboard (read-only) ---------- */
+
+.web-scroll {
+  flex: 1;
+  overflow: auto;
+  padding: 18px 32px 40px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+.web-updated {
+  font-size: 12px;
+}
+.web-banner {
+  padding: 10px 14px;
+  border-radius: var(--radius);
+  border: 1px solid var(--border);
+  background: var(--surface);
+}
+.web-banner.warn {
+  border-color: rgba(231, 179, 67, 0.45);
+  background: rgba(231, 179, 67, 0.1);
+  color: var(--warning);
+}
+.web-stats {
+  flex-wrap: wrap;
+}
+.stat.info .stat-value { color: var(--info); }
+.stat.success .stat-value { color: var(--success); }
+.web-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+  gap: 16px;
+}
+.web-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 14px 16px;
+  min-width: 0;
+}
+.web-bars {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.web-bar-row {
+  display: grid;
+  grid-template-columns: minmax(90px, 1fr) 2fr auto;
+  align-items: center;
+  gap: 10px;
+}
+.web-bar-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.web-track {
+  width: 100%;
+}
+.web-activity,
+.web-tasks {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.web-activity li {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 0;
+  border-bottom: 1px solid var(--border);
+}
+.web-activity li:last-child,
+.web-tasks li:last-child {
+  border-bottom: none;
+}
+.web-activity-text {
+  flex: 1;
+  min-width: 0;
+}
+.web-activity em {
+  font-style: normal;
+  color: var(--text-2);
+}
+.web-dot {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--muted);
+}
+.kind-claimed .web-dot { background: var(--info); }
+.kind-submitted .web-dot { background: var(--warning); }
+.kind-completed .web-dot { background: var(--success); }
+.web-time,
+.web-meta {
+  flex: none;
+  font-size: 12px;
+}
+.web-filters {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.web-filters input {
+  flex: 2;
+}
+.web-filters select {
+  flex: 1;
+}
+.web-tasks li {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 0;
+  border-bottom: 1px solid var(--border);
+}
+.web-task-main {
+  flex: 1;
+  min-width: 0;
+}
+.web-task-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.web-settings {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-width: 640px;
+}
+.web-settings p {
+  margin: 0;
+}
+.web-settings code {
+  font-size: 12px;
+}
+.web-error {
+  color: var(--danger);
+  margin: 0;
+}
