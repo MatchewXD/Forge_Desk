@@ -8,9 +8,11 @@ import type {
   TaskNode,
   TodayView,
   UpdateTaskInput,
+  WatchChannelMode,
   WatchList,
   WatchVideo
 } from '@shared/db/model.ts'
+import type { WatchSummarizerStatus } from '../../preload/api'
 import { toLocalDateString } from '@shared/db/dates.ts'
 import { loadPref, longDate, savePref } from './lib'
 
@@ -69,6 +71,16 @@ export interface ForgeData {
   /** Link a Patreon RSS link to a channel; true on success */
   setWatchPatreon: (channelId: string, url: string) => Promise<boolean>
   removeWatchPatreon: (channelId: string) => Promise<void>
+  /** Summary queue state (null until first load) */
+  summarizer: WatchSummarizerStatus | null
+  /** Mark a Read list item read (toast with Undo) */
+  markRead: (video: WatchVideo) => Promise<void>
+  setWatchChannelMode: (channelId: string, mode: WatchChannelMode) => Promise<void>
+  /** Verify + save the Anthropic API key; true on success */
+  setAnthropicKey: (key: string) => Promise<boolean>
+  removeAnthropicKey: () => Promise<void>
+  setWatchSummarySettings: (patch: { model?: string; monthlyCapUsd?: number }) => Promise<boolean>
+  retryWatchSummary: (video: WatchVideo) => Promise<void>
 }
 
 let noticeSeq = 0
@@ -82,6 +94,7 @@ export function useForgeData(): ForgeData {
   const [queue, setQueue] = useState<QueueStatus | null>(null)
   const [watch, setWatch] = useState<WatchList | null>(null)
   const [watchChecking, setWatchChecking] = useState(false)
+  const [summarizer, setSummarizer] = useState<WatchSummarizerStatus | null>(null)
   const [assigneeFilter, setAssigneeFilterState] = useState<AssigneeFilter>(() => {
     try {
       return (localStorage.getItem('forge:assigneeFilter') as AssigneeFilter | null) ?? 'all'
@@ -209,6 +222,22 @@ export function useForgeData(): ForgeData {
     }
   }
 
+  const markRead = async (video: WatchVideo): Promise<void> => {
+    const out = await run(() => api.markWatched(video.videoId))
+    if (out) {
+      notify({ kind: 'info', text: `Read “${video.title}”`, action: { label: 'Undo', run: () => void markUnwatched(video) } })
+    }
+  }
+
+  // Summary queue progress is pushed by the main process ("Summarizing 3 of 7").
+  useEffect(() => {
+    api
+      .getWatchSummarizer()
+      .then(setSummarizer)
+      .catch(() => undefined)
+    return api.onWatchSummarizer(setSummarizer)
+  }, [])
+
   const checkWatchFeeds = async (opts: { quiet?: boolean } = {}): Promise<void> => {
     setWatchChecking(true)
     try {
@@ -263,6 +292,28 @@ export function useForgeData(): ForgeData {
       return ch !== null
     },
     removeWatchPatreon: async (channelId) => void (await run(() => api.removeWatchPatreon(channelId))),
+    summarizer,
+    markRead,
+    setWatchChannelMode: async (channelId, mode) => {
+      const ch = await run(() => api.setWatchChannelMode(channelId, mode))
+      if (ch && mode === 'summarize') {
+        notify({ kind: 'info', text: `${ch.title}: new videos will be summarized and go on the Read list.` })
+      }
+    },
+    setAnthropicKey: async (key) => {
+      const s = await run(() => api.setAnthropicKey(key))
+      if (s) {
+        setSummarizer(s)
+        notify({ kind: 'info', text: 'API key verified and saved in Windows Credential Manager.' })
+      }
+      return s !== null
+    },
+    removeAnthropicKey: async () => {
+      const s = await run(() => api.removeAnthropicKey())
+      if (s) setSummarizer(s)
+    },
+    setWatchSummarySettings: async (patch) => (await run(() => api.setWatchSummarySettings(patch))) !== null,
+    retryWatchSummary: async (video) => void (await run(() => api.retryWatchSummary(video.videoId))),
     assigneeFilter,
     setAssigneeFilter,
     projectFilter,

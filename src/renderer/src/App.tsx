@@ -84,7 +84,7 @@ export default function App(): React.JSX.Element {
             overdue: forge.today?.overdue.length ?? 0,
             today: forge.today?.dueToday.length ?? 0,
             completed: completedCount,
-            watch: forge.watch?.unwatched.length ?? 0
+            watch: (forge.watch?.unwatched.length ?? 0) + (forge.watch?.toRead.length ?? 0)
           }}
         />
         <main className="content">

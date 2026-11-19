@@ -232,6 +232,44 @@ const MIGRATIONS: (string | Migration)[] = [
   ALTER TABLE watch_videos ADD COLUMN match_video_id TEXT;
   ALTER TABLE watch_videos ADD COLUMN match_sure INTEGER NOT NULL DEFAULT 0;
   `
+  },
+  // 10: Watch List "Summarize" channels (Forge #166): a mode per channel, a summary per video, and
+  // a log of every Anthropic API call's cost (kept even when the video/channel goes, for the
+  // monthly cap). The API key itself is never stored here (Windows Credential Manager only).
+  // Has a present() check because other review branches may also add a migration 10.
+  {
+    present: (db) =>
+      hasColumn(db, 'watch_channels', 'mode') && hasTable(db, 'watch_summaries') && hasTable(db, 'watch_api_usage'),
+    sql: `
+  ALTER TABLE watch_channels ADD COLUMN mode TEXT NOT NULL DEFAULT 'watch' CHECK (mode IN ('watch','summarize'));
+  CREATE TABLE watch_summaries (
+    video_id           TEXT PRIMARY KEY REFERENCES watch_videos(video_id) ON DELETE CASCADE,
+    status             TEXT NOT NULL CHECK (status IN ('pending','done','no_transcript','failed')),
+    attempts           INTEGER NOT NULL DEFAULT 0,
+    next_attempt_at    TEXT,
+    last_error         TEXT,
+    tldr               TEXT,
+    key_points         TEXT,
+    moments            TEXT,
+    duration_seconds   INTEGER,
+    transcript_source  TEXT,
+    model              TEXT,
+    cost_usd           REAL NOT NULL DEFAULT 0,
+    queued_at          TEXT NOT NULL,
+    summarized_at      TEXT
+  );
+  CREATE INDEX idx_watch_summaries_status ON watch_summaries(status, next_attempt_at);
+  CREATE TABLE watch_api_usage (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    at             TEXT NOT NULL,
+    video_id       TEXT,
+    model          TEXT NOT NULL,
+    input_tokens   INTEGER NOT NULL,
+    output_tokens  INTEGER NOT NULL,
+    cost_usd       REAL NOT NULL
+  );
+  CREATE INDEX idx_watch_api_usage_at ON watch_api_usage(at);
+  `
   }
 ]
 
@@ -263,7 +301,7 @@ function nextMigration(db: DatabaseSync, version: number): { index: number; skip
  * Runs pending migrations, each in its own transaction. Foreign keys are switched off while
  * they run (the PRAGMA is a no-op inside a transaction, so it's set outside) so a migration can
  * rebuild a table, and each one must pass foreign_key_check before it commits. Which migrations are
- * pending is decided by nextMigration(): user_version, plus a schema check for migrations 6-9.
+ * pending is decided by nextMigration(): user_version, plus a schema check for migrations 6-10.
  */
 export function migrate(db: DatabaseSync): void {
   const userVersion = (): number =>

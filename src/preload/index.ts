@@ -33,6 +33,18 @@ const api: ForgeApi = {
   checkWatchFeeds: () => call(CHANNELS.checkWatchFeeds),
   setWatchPatreon: (channelId, url) => call(CHANNELS.setWatchPatreon, channelId, url),
   removeWatchPatreon: (channelId) => call(CHANNELS.removeWatchPatreon, channelId),
+  setWatchChannelMode: (channelId, mode) => call(CHANNELS.setWatchChannelMode, channelId, mode),
+  getWatchSummarizer: () => call(CHANNELS.getWatchSummarizer),
+  setAnthropicKey: (key) => call(CHANNELS.setAnthropicKey, key),
+  removeAnthropicKey: () => call(CHANNELS.removeAnthropicKey),
+  setWatchSummarySettings: (patch) => call(CHANNELS.setWatchSummarySettings, patch),
+  retryWatchSummary: (videoId) => call(CHANNELS.retryWatchSummary, videoId),
+  runWatchSummaries: () => call(CHANNELS.runWatchSummaries),
+  onWatchSummarizer: (cb) => {
+    const listener = (_e: unknown, s: Parameters<typeof cb>[0]): void => cb(s)
+    ipcRenderer.on(CHANNELS.watchSummarizerChanged, listener)
+    return () => ipcRenderer.removeListener(CHANNELS.watchSummarizerChanged, listener)
+  },
   onExternalChange: (cb) => {
     const listener = (): void => cb()
     ipcRenderer.on(CHANNELS.dbChanged, listener)

@@ -466,7 +466,12 @@ server.registerTool(
       'Channels may also have a Patreon feed (hasPatreon): Patreon-only episodes are listed with ' +
       "source 'patreon' and open the Patreon post; an episode that is also on YouTube is listed once, as " +
       'the YouTube video (preferred, to support the channel). When unsure, both are listed and point at ' +
-      'each other via twin.',
+      'each other via twin. ' +
+      "Channels in mode 'summarize' get a Claude summary of each new video instead: those videos are in " +
+      'toRead (the Read list), each with summary { status: done | pending | failed, tldr, keyPoints, ' +
+      'moments (timestamped links, only with include_descriptions), durationSeconds }. Relay the tldr and key ' +
+      "points when the user asks what's new. A video with no captions stays in unwatched with summary.status " +
+      "'no_transcript'. mark_watched marks Read list items read. summaries = model, monthly cap and spending.",
     inputSchema: {
       include_descriptions: z
         .boolean()
@@ -478,12 +483,29 @@ server.registerTool(
   (a) =>
     run(() => {
       const list = watch.getWatchList()
-      if (a.include_descriptions !== false) return list
-      const strip = (v: (typeof list.unwatched)[number]): Omit<typeof v, 'description'> => {
-        const { description: _d, ...rest } = v
-        return rest
+      const full = a.include_descriptions !== false
+      type Video = (typeof list.unwatched)[number]
+      // Short form of a summary: what Claude needs to relay it, not the queue's internals.
+      const shortSummary = (s: Video['summary']) =>
+        s && {
+          status: s.status,
+          tldr: s.tldr,
+          keyPoints: s.keyPoints,
+          ...(full ? { moments: s.moments } : {}),
+          durationSeconds: s.durationSeconds,
+          ...(s.status === 'failed' || s.status === 'pending' ? { lastError: s.lastError } : {})
+        }
+      const shape = (v: Video) => {
+        const { description, summary, ...rest } = v
+        return { ...rest, ...(full ? { description } : {}), summary: shortSummary(summary) }
       }
-      return { ...list, unwatched: list.unwatched.map(strip), recentlyWatched: list.recentlyWatched.map(strip) }
+      return {
+        ...list,
+        unwatched: list.unwatched.map(shape),
+        toRead: list.toRead.map(shape),
+        recentlyWatched: list.recentlyWatched.map(shape),
+        recentlyRead: list.recentlyRead.map(shape)
+      }
     })
 )
 

@@ -20,10 +20,27 @@ import type {
   UpdateTaskInput,
   WatchChannel,
   WatchCheckResult,
+  WatchChannelMode,
   WatchList,
+  WatchSummaryStats,
   WatchVideo
 } from '../shared/db/model.ts'
 import type { WebsiteConfig, WebsiteTaskboard } from '../shared/website/model.ts'
+
+/** The summary queue's state (main process only; mirrors SummarizerProgress in watch-summarizer.ts). */
+export interface WatchSummarizerStatus {
+  running: boolean
+  done: number
+  total: number
+  currentTitle: string | null
+  stopped: 'no_key' | 'auth' | 'cap' | 'rate' | null
+  message: string | null
+  finishedAt: string | null
+  /** An Anthropic API key is saved in Windows Credential Manager (the key itself never leaves the main process) */
+  hasApiKey: boolean
+  /** yt-dlp was found (optional; used for transcripts and catch-up when installed) */
+  hasYtDlp: boolean
+}
 
 export type IpcResult<T> = { ok: true; data: T } | { ok: false; error: string }
 
@@ -63,6 +80,20 @@ export interface ForgeApi {
   setWatchPatreon(channelId: string, url: string): Promise<WatchChannel>
   /** Unlink the Patreon feed (forgets the link and the Patreon episodes) */
   removeWatchPatreon(channelId: string): Promise<WatchChannel>
+  /** Watch (Watch List) or Summarize (Read list) */
+  setWatchChannelMode(channelId: string, mode: WatchChannelMode): Promise<WatchChannel>
+  /** Summary queue state + whether an API key is saved */
+  getWatchSummarizer(): Promise<WatchSummarizerStatus>
+  /** Verify the key with Anthropic (free call), then save it to Windows Credential Manager only */
+  setAnthropicKey(key: string): Promise<WatchSummarizerStatus>
+  removeAnthropicKey(): Promise<WatchSummarizerStatus>
+  setWatchSummarySettings(patch: { model?: string; monthlyCapUsd?: number }): Promise<WatchSummaryStats>
+  /** Try a failed summary again now */
+  retryWatchSummary(videoId: string): Promise<WatchVideo>
+  /** Start the summary queue now (it also runs after every feed check) */
+  runWatchSummaries(): Promise<WatchSummarizerStatus>
+  /** Summary queue progress, pushed by the main process */
+  onWatchSummarizer(cb: (s: WatchSummarizerStatus) => void): () => void
   /** Fires when the database is changed by another process (e.g. the MCP server). */
   onExternalChange(cb: () => void): () => void
   assets: AssetsApi
@@ -116,6 +147,14 @@ export const CHANNELS = {
   checkWatchFeeds: 'watch:check',
   setWatchPatreon: 'watch:setPatreon',
   removeWatchPatreon: 'watch:removePatreon',
+  setWatchChannelMode: 'watch:setMode',
+  getWatchSummarizer: 'watch:summarizer',
+  setAnthropicKey: 'watch:setApiKey',
+  removeAnthropicKey: 'watch:removeApiKey',
+  setWatchSummarySettings: 'watch:summarySettings',
+  retryWatchSummary: 'watch:retrySummary',
+  runWatchSummaries: 'watch:runSummaries',
+  watchSummarizerChanged: 'watch:summarizerChanged',
   dbChanged: 'db:changed',
   assetsSearch: 'assets:search',
   assetsGet: 'assets:get',
