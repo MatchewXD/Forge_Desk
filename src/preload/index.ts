@@ -56,6 +56,37 @@ const api: ForgeApi = {
       ipcRenderer.on(CHANNELS.assetsChanged, listener)
       return () => ipcRenderer.removeListener(CHANNELS.assetsChanged, listener)
     }
+  },
+  money: {
+    overview: () => call(CHANNELS.moneyOverview),
+    check: () => call(CHANNELS.moneyCheck),
+    transactions: (q) => call(CHANNELS.moneyTransactions, q),
+    spending: (month) => call(CHANNELS.moneySpending, month),
+    setCategory: (id, categoryId, learn) => call(CHANNELS.moneySetCategory, id, categoryId, learn),
+    sortGroups: () => call(CHANNELS.moneySortGroups),
+    sortGroup: (sourceKey, categoryId) => call(CHANNELS.moneySortGroup, sourceKey, categoryId),
+    undoSort: (undo) => call(CHANNELS.moneyUndoSort, undo),
+    rules: () => call(CHANNELS.moneyRules),
+    createRule: (pattern, match, categoryId) => call(CHANNELS.moneyCreateRule, pattern, match, categoryId),
+    updateRule: (id, patch) => call(CHANNELS.moneyUpdateRule, id, patch),
+    deleteRule: (id) => call(CHANNELS.moneyDeleteRule, id),
+    createCategory: (name, kind) => call(CHANNELS.moneyCreateCategory, name, kind),
+    updateCategory: (id, patch) => call(CHANNELS.moneyUpdateCategory, id, patch),
+    deleteCategory: (id) => call(CHANNELS.moneyDeleteCategory, id),
+    createAccount: (input) => call(CHANNELS.moneyCreateAccount, input),
+    updateAccount: (id, patch) => call(CHANNELS.moneyUpdateAccount, id, patch),
+    deleteAccount: (id) => call(CHANNELS.moneyDeleteAccount, id),
+    connect: (token) => call(CHANNELS.moneyConnect, token),
+    disconnect: () => call(CHANNELS.moneyDisconnect),
+    refresh: () => call(CHANNELS.moneyRefresh),
+    importCsv: (target) => call(CHANNELS.moneyImportCsv, target),
+    setAiAccess: (on) => call(CHANNELS.moneySetAiAccess, on),
+    reset: () => call(CHANNELS.moneyReset),
+    onChange: (cb) => {
+      const listener = (): void => cb()
+      ipcRenderer.on(CHANNELS.moneyChanged, listener)
+      return () => ipcRenderer.removeListener(CHANNELS.moneyChanged, listener)
+    }
   }
 }
 

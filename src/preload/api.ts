@@ -24,6 +24,26 @@ import type {
   WatchVideo
 } from '../shared/db/model.ts'
 import type { WebsiteConfig, WebsiteTaskboard } from '../shared/website/model.ts'
+import type {
+  CategoryKind,
+  CategoryRule,
+  CsvImportResult,
+  CsvImportTarget,
+  ManualAccountInput,
+  MoneyAccount,
+  MoneyCategory,
+  MoneyCheck,
+  MoneyOverview,
+  MoneyTransaction,
+  MonthlySpending,
+  RefreshResult,
+  RuleMatch,
+  SortGroup,
+  SortUndo,
+  TransactionPage,
+  TransactionQuery,
+  UpdateAccountInput
+} from '../shared/money/model.ts'
 
 export type IpcResult<T> = { ok: true; data: T } | { ok: false; error: string }
 
@@ -59,6 +79,41 @@ export interface ForgeApi {
   /** Fires when the database is changed by another process (e.g. the MCP server). */
   onExternalChange(cb: () => void): () => void
   assets: AssetsApi
+  money: MoneyApi
+}
+
+/** Money (personal finances). Read-only towards the bank: SimpleFIN only ever fetches. */
+export interface MoneyApi {
+  overview(): Promise<MoneyOverview>
+  /** Today screen card (never creates the money file) */
+  check(): Promise<MoneyCheck>
+  transactions(q?: TransactionQuery): Promise<TransactionPage>
+  spending(month?: string): Promise<MonthlySpending>
+  /** learn (default true) saves a rule for the transaction's source */
+  setCategory(id: string, categoryId: number | null, learn?: boolean): Promise<MoneyTransaction>
+  sortGroups(): Promise<SortGroup[]>
+  sortGroup(sourceKey: string, categoryId: number): Promise<SortUndo>
+  undoSort(undo: SortUndo): Promise<void>
+  rules(): Promise<CategoryRule[]>
+  createRule(pattern: string, match: RuleMatch, categoryId: number): Promise<CategoryRule>
+  updateRule(id: number, patch: { pattern?: string; match?: RuleMatch; categoryId?: number }): Promise<CategoryRule>
+  deleteRule(id: number): Promise<void>
+  createCategory(name: string, kind?: CategoryKind): Promise<MoneyCategory>
+  updateCategory(id: number, patch: { name?: string; kind?: CategoryKind; budgetCents?: number | null }): Promise<MoneyCategory>
+  deleteCategory(id: number): Promise<void>
+  createAccount(input: ManualAccountInput): Promise<MoneyAccount>
+  updateAccount(id: number, patch: UpdateAccountInput): Promise<MoneyAccount>
+  deleteAccount(id: number): Promise<void>
+  /** Claim a SimpleFIN setup token (the access URL goes to Windows Credential Manager), then fetch */
+  connect(setupToken: string): Promise<RefreshResult>
+  disconnect(): Promise<void>
+  refresh(): Promise<RefreshResult>
+  /** Opens a file picker; null if cancelled */
+  importCsv(target: CsvImportTarget): Promise<CsvImportResult | null>
+  setAiAccess(on: boolean): Promise<boolean>
+  /** Delete the money file and its key (when the key is lost) */
+  reset(): Promise<void>
+  onChange(cb: () => void): () => void
 }
 
 /** AI asset library. Files are shown via forge-asset://file/<id> and forge-asset://thumb/<id>. */
@@ -122,5 +177,30 @@ export const CHANNELS = {
   assetsPickFolder: 'assets:pickFolder',
   assetsShowInFolder: 'assets:showInFolder',
   assetsFfmpeg: 'assets:ffmpeg',
-  assetsChanged: 'assets:changed'
+  assetsChanged: 'assets:changed',
+  moneyOverview: 'money:overview',
+  moneyCheck: 'money:check',
+  moneyTransactions: 'money:transactions',
+  moneySpending: 'money:spending',
+  moneySetCategory: 'money:setCategory',
+  moneySortGroups: 'money:sortGroups',
+  moneySortGroup: 'money:sortGroup',
+  moneyUndoSort: 'money:undoSort',
+  moneyRules: 'money:rules',
+  moneyCreateRule: 'money:createRule',
+  moneyUpdateRule: 'money:updateRule',
+  moneyDeleteRule: 'money:deleteRule',
+  moneyCreateCategory: 'money:createCategory',
+  moneyUpdateCategory: 'money:updateCategory',
+  moneyDeleteCategory: 'money:deleteCategory',
+  moneyCreateAccount: 'money:createAccount',
+  moneyUpdateAccount: 'money:updateAccount',
+  moneyDeleteAccount: 'money:deleteAccount',
+  moneyConnect: 'money:connect',
+  moneyDisconnect: 'money:disconnect',
+  moneyRefresh: 'money:refresh',
+  moneyImportCsv: 'money:importCsv',
+  moneySetAiAccess: 'money:setAiAccess',
+  moneyReset: 'money:reset',
+  moneyChanged: 'money:changed'
 } as const

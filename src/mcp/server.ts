@@ -26,6 +26,7 @@ import {
   openDatabase
 } from '../shared/db/index.ts'
 import { WebsiteTaskboardService } from '../shared/website/index.ts'
+import { MoneyService, getMoneyAiAccess, moneySummaryForAi } from '../shared/money/index.ts'
 
 // Who this server speaks for: authors notes when add_note gets no explicit author.
 // Set FORGE_DESK_AGENT=claude-code in Claude Code's config; Claude Desktop uses the default.
@@ -500,6 +501,31 @@ server.registerTool(
   (a) =>
     run(() => (a.unwatched ? a.video_ids.map((v) => watch.markUnwatched(v)) : watch.markWatched(a.video_ids)))
 )
+
+// ---- Money: NO tools unless Matt turned on "Let Claude read money summaries" in the app ----
+// (off by default). Even then it is one read-only summary: no transactions, no account numbers.
+// The switch is checked at start (tool registration) and again on every call, so turning it off
+// takes effect immediately; turning it on needs the MCP server to restart.
+if (getMoneyAiAccess(db)) {
+  const money = new MoneyService({ readOnly: true })
+  server.registerTool(
+    'get_money_summary',
+    {
+      title: 'Get money summary',
+      description:
+        "Read-only summary of the user's personal finances from Forge Desk: account balances, cash total, " +
+        'spending this week, this month by category (with budgets), loans (owed, next payment, deferred) and ' +
+        'the number of uncategorized transactions. No individual transactions. Nothing can be changed.',
+      inputSchema: {},
+      annotations: { readOnlyHint: true }
+    },
+    () =>
+      run(async () => {
+        if (!getMoneyAiAccess(db)) throw new Error('Money access for Claude is turned off in Forge Desk (Money › Settings).')
+        return moneySummaryForAi(await money.open())
+      })
+  )
+}
 
 const shutdown = (): void => {
   try {
