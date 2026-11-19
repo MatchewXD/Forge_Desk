@@ -21,7 +21,12 @@ import {
   RECURRENCES,
   STATUSES,
   TaskRepository,
+  TIME_GROUPS,
+  TimeRepository,
   WatchRepository,
+  formatDuration,
+  toLocalDateString,
+  addDays,
   defaultDbPath,
   openDatabase
 } from '../shared/db/index.ts'
@@ -38,6 +43,7 @@ const repo = new TaskRepository(db)
 const assets = new AssetRepository(db)
 const website = new WebsiteTaskboardService()
 const watch = new WatchRepository(db)
+const time = new TimeRepository(db)
 
 const server = new McpServer({ name: 'forge-desk', version: '0.1.0' })
 
@@ -327,14 +333,15 @@ server.registerTool(
       'each with its ancestor path. Uses the local date unless `today` is given. `goals` lists the ' +
       "daily-minimum goals: todayItems (\"Today's N\": done today + next open items), doneToday, metToday, " +
       'streak (days in a row the minimum was met), remaining, total, projectedFinish, and when finishBy ' +
-      'is set, behind + requiredPace (items/day needed). Items under a goal appear only in its goal entry.',
+      'is set, behind + requiredPace (items/day needed). Items under a goal appear only in its goal entry. ' +
+      '`weekTime` = time tracked this week (Monday to today): total, today, per project.',
     inputSchema: {
       today: date.optional(),
       days: z.number().int().min(1).max(90).optional()
     },
     annotations: { readOnlyHint: true }
   },
-  (a) => run(() => repo.getToday(a.today, a.days))
+  (a) => run(() => ({ ...repo.getToday(a.today, a.days), weekTime: time.getWeekTime(a.today) }))
 )
 
 server.registerTool(
@@ -499,6 +506,83 @@ server.registerTool(
   },
   (a) =>
     run(() => (a.unwatched ? a.video_ids.map((v) => watch.markUnwatched(v)) : watch.markWatched(a.video_ids)))
+)
+
+server.registerTool(
+  'start_timer',
+  {
+    title: 'Start timer',
+    description:
+      "Start the user's time-tracking timer on an item (project, milestone, task or micro-task; not a vision). " +
+      'Only one timer runs at a time: a running timer on another item is stopped first (its time is kept). ' +
+      'Starting the item that is already running changes nothing. The timer shows in the Forge Desk sidebar.',
+    inputSchema: {
+      task_id: id,
+      note: z.string().optional().describe('Optional note on the time entry')
+    }
+  },
+  (a) => run(() => time.startTimer(a.task_id, { note: a.note }))
+)
+
+server.registerTool(
+  'stop_timer',
+  {
+    title: 'Stop timer',
+    description:
+      'Stop the running time-tracking timer. Returns the finished entry (item, start, end, seconds), or ' +
+      '{ running: false } if no timer was running. Also reports what is running when called with peek=true.',
+    inputSchema: {
+      peek: z.boolean().optional().describe("Don't stop anything: just return the running timer (or null)")
+    },
+    annotations: { idempotentHint: true }
+  },
+  (a) =>
+    run(() => {
+      if (a.peek) return { running: time.getRunning() }
+      const entry = time.stopTimer()
+      return entry ? { stopped: entry, duration: formatDuration(entry.seconds) } : { running: false }
+    })
+)
+
+server.registerTool(
+  'get_time_report',
+  {
+    title: 'Get time report',
+    description:
+      'Time tracked in a date range (local dates, inclusive; an entry counts on the day it started): total, ' +
+      'per day/week/month buckets, and per project › milestone › task rows (seconds include sub-items; ' +
+      'ownSeconds is time logged on the item itself). Imported Clockify time that was kept as imported shows as ' +
+      '"Clockify: <project>" rows. Defaults: this week (Monday to today), grouped by day. Also returns the ' +
+      'running timer and, with include_entries, the individual entries.',
+    inputSchema: {
+      from: date.optional().describe('First day (YYYY-MM-DD); default Monday of this week'),
+      to: date.optional().describe('Last day (YYYY-MM-DD); default today'),
+      project_id: id.optional().describe('Only this project'),
+      group_by: z.enum(TIME_GROUPS).optional(),
+      include_entries: z.boolean().optional().describe('Also list the entries (newest first, max 200)')
+    },
+    annotations: { readOnlyHint: true }
+  },
+  (a) =>
+    run(() => {
+      const today = toLocalDateString()
+      const dow = new Date().getDay()
+      const from = a.from ?? addDays(today, -((dow + 6) % 7))
+      const to = a.to ?? today
+      const report = time.getReport({ from, to, projectId: a.project_id ?? null, groupBy: a.group_by })
+      const entries = a.include_entries
+        ? time
+            .listEntries({ from, to, underId: a.project_id, limit: 200 })
+            .map(({ importClient: _c, importTask: _t, ...e }) => e)
+        : undefined
+      return {
+        ...report,
+        total: formatDuration(report.totalSeconds),
+        rows: report.rows.map((r) => ({ ...r, duration: formatDuration(r.seconds) })),
+        running: time.getRunning(),
+        entries
+      }
+    })
 )
 
 const shutdown = (): void => {

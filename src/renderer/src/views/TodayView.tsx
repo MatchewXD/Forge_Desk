@@ -1,10 +1,12 @@
 import type { GoalItem, GoalStatus, TaskWithPath } from '@shared/db/model.ts'
 import { useForge } from '../store'
 import { longDate } from '../lib'
+import { TimerButton } from '../components/Timer'
+import { formatDuration } from '@shared/db/model.ts'
 import { AssigneeTag, CheckButton, DeadlineChip, LevelTag, PriorityDot, RecurrenceTag } from '../components/Badges'
 
 export function TodayView(props: { onOpenTask: (id: number) => void }): React.JSX.Element {
-  const { today: view, tree } = useForge()
+  const { today: view, tree, weekTime } = useForge()
   if (!view) return <div className="view" />
 
   const total = view.overdue.length + view.dueToday.length + view.upcoming.length + view.goals.length
@@ -29,6 +31,19 @@ export function TodayView(props: { onOpenTask: (id: number) => void }): React.JS
             <Stat label="Overdue" value={view.overdue.length} tone="danger" />
             <Stat label="Due today" value={view.dueToday.length} tone="accent" />
             <Stat label="Next 7 days" value={view.upcoming.length} />
+            {weekTime && (
+              <div
+                className="stat time-stat"
+                title={
+                  weekTime.byProject.length
+                    ? weekTime.byProject.map((p) => `${p.title}: ${formatDuration(p.seconds)}`).join('\n')
+                    : 'Nothing tracked this week yet'
+                }
+              >
+                <span className="stat-value">{formatDuration(weekTime.totalSeconds)}</span>
+                <span className="stat-label">Tracked this week</span>
+              </div>
+            )}
           </div>
         </header>
 
@@ -137,6 +152,7 @@ function TodayRow(props: { task: TaskWithPath; today: string; onOpen: (id: numbe
         </div>
         {t.path.length > 0 && <div className="today-path">{t.path.join(' › ')}</div>}
       </div>
+      <TimerButton task={t} />
       <RecurrenceTag recurrence={t.recurrence} />
       <LevelTag level={t.level} />
       <PriorityDot priority={t.priority} />
@@ -203,6 +219,7 @@ function GoalRow(props: { item: GoalItem; onOpen: (id: number) => void }): React
         </div>
         {t.path.length > 0 && <div className="today-path">{t.path.join(' › ')}</div>}
       </div>
+      {!done && <TimerButton task={t} />}
       <LevelTag level={t.level} />
     </div>
   )

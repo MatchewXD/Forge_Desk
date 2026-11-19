@@ -26,3 +26,14 @@ export {
   type FeedVideo,
   type ChannelFeed
 } from './watch-feed.ts'
+export { TimeRepository, TimeError, trackedSecondsByTask } from './time.ts'
+export {
+  parseClockifyFile,
+  parseClockifyRows,
+  parseCsv,
+  readXlsx,
+  clockifyKey,
+  CLOCKIFY_NO_PROJECT,
+  type ClockifyEntry,
+  type ClockifyParseResult
+} from './clockify.ts'

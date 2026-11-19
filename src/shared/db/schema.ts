@@ -216,6 +216,34 @@ const MIGRATIONS: (string | Migration)[] = [
     VALUES ('UCKl1rNF6tE8waTadKDiYKmg', 'Based Camp with Simone & Malcolm Collins',
             'https://www.youtube.com/@SimoneandMalcolm', 1, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
   `
+  },
+  // 9: time tracking — timer runs, manual entries and imported Clockify history.
+  // ended_at NULL = the running timer (at most one, enforced by the partial unique index).
+  // task_id is SET NULL when the item is deleted so the hours stay in reports. import_* keep the
+  // Clockify labels; import_key makes re-importing the same export a no-op.
+  // Has a schema check like 6-8, because other review branches may also add a "migration 9".
+  {
+    present: (db) => hasTable(db, 'time_entries'),
+    sql: `
+  CREATE TABLE time_entries (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id         INTEGER REFERENCES tasks(id) ON DELETE SET NULL,
+    started_at      TEXT NOT NULL,
+    ended_at        TEXT,
+    note            TEXT NOT NULL DEFAULT '',
+    source          TEXT NOT NULL DEFAULT 'timer' CHECK (source IN ('timer','manual','clockify')),
+    import_project  TEXT,
+    import_client   TEXT,
+    import_task     TEXT,
+    import_key      TEXT UNIQUE,
+    created_at      TEXT NOT NULL,
+    updated_at      TEXT NOT NULL,
+    CHECK (ended_at IS NULL OR ended_at >= started_at)
+  );
+  CREATE INDEX idx_time_task    ON time_entries(task_id);
+  CREATE INDEX idx_time_started ON time_entries(started_at);
+  CREATE UNIQUE INDEX idx_time_running ON time_entries((ended_at IS NULL)) WHERE ended_at IS NULL;
+  `
   }
 ]
 
@@ -230,6 +258,7 @@ const isPresent = (db: DatabaseSync, m: string | Migration): boolean | undefined
  * - At or above user_version it is skipped (user_version moves past it) when its schema is already
  *   there.
  * - Migrations without a check (1-5, all shipped in order on main) trust user_version.
+ * - Migration 9 (time tracking) also has a check, in case another branch's migration 9 lands first.
  */
 function nextMigration(db: DatabaseSync, version: number): { index: number; skip: boolean } | null {
   for (let i = 0; i < MIGRATIONS.length; i++) {

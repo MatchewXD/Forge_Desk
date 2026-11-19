@@ -9,9 +9,12 @@ import type {
   TodayView,
   UpdateTaskInput,
   WatchList,
-  WatchVideo
+  WatchVideo,
+  RunningTimer,
+  WeekTime
 } from '@shared/db/model.ts'
 import { toLocalDateString } from '@shared/db/dates.ts'
+import { formatDuration } from '@shared/db/model.ts'
 import { loadPref, longDate, savePref } from './lib'
 
 const api = window.forge
@@ -66,6 +69,13 @@ export interface ForgeData {
   removeWatchChannel: (channelId: string) => Promise<void>
   setWatchHideShorts: (channelId: string, hide: boolean) => Promise<void>
   checkWatchFeeds: (opts?: { quiet?: boolean }) => Promise<void>
+  /** The running time-tracking timer (null = none). Lives in the DB, so it survives restarts. */
+  timer: RunningTimer | null
+  /** Time tracked this week (Monday to today) */
+  weekTime: WeekTime | null
+  /** Start a timer on an item (stops any other running timer) */
+  startTimer: (taskId: number) => Promise<void>
+  stopTimer: () => Promise<void>
 }
 
 let noticeSeq = 0
@@ -79,6 +89,8 @@ export function useForgeData(): ForgeData {
   const [queue, setQueue] = useState<QueueStatus | null>(null)
   const [watch, setWatch] = useState<WatchList | null>(null)
   const [watchChecking, setWatchChecking] = useState(false)
+  const [timer, setTimer] = useState<RunningTimer | null>(null)
+  const [weekTime, setWeekTime] = useState<WeekTime | null>(null)
   const [assigneeFilter, setAssigneeFilterState] = useState<AssigneeFilter>(() => {
     try {
       return (localStorage.getItem('forge:assigneeFilter') as AssigneeFilter | null) ?? 'all'
@@ -116,12 +128,15 @@ export function useForgeData(): ForgeData {
   const refresh = useCallback(async () => {
     const mine = ++seq.current
     try {
-      const [t, c, d, q, w] = await Promise.all([
+      const today = toLocalDateString()
+      const [t, c, d, q, w, tm, wk] = await Promise.all([
         api.getTree({ view: 'active', assignee: assigneeFilter === 'all' ? undefined : assigneeFilter }),
         api.getTree({ view: 'completed' }),
-        api.getToday(toLocalDateString()),
+        api.getToday(today),
         api.getQueueStatus(),
-        api.getWatchList()
+        api.getWatchList(),
+        api.time.running(),
+        api.time.week(today)
       ])
       if (mine !== seq.current) return // a newer refresh superseded this one
       setTree(t)
@@ -129,6 +144,8 @@ export function useForgeData(): ForgeData {
       setToday(d)
       setQueue(q)
       setWatch(w)
+      setTimer(tm)
+      setWeekTime(wk)
       setLoaded(true)
       setVersion((v) => v + 1)
     } catch (e) {
@@ -234,9 +251,18 @@ export function useForgeData(): ForgeData {
     return () => window.removeEventListener('online', onOnline)
   }, [])
 
+  const stopTimer = async (): Promise<void> => {
+    const out = await run(() => api.time.stop())
+    if (out) notify({ kind: 'info', text: `Stopped “${out.title}” · ${formatDuration(out.seconds)}` })
+  }
+
   return {
     tree,
     queue,
+    timer,
+    weekTime,
+    startTimer: async (taskId) => void (await run(() => api.time.start(taskId))),
+    stopTimer,
     watch,
     watchChecking,
     markWatched,

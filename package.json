@@ -13,6 +13,7 @@
     "test:db": "node scripts/db-smoke.ts",
     "test:assets": "node scripts/assets-smoke.ts",
     "test:watch": "node scripts/watch-smoke.ts",
+    "test:time": "node scripts/time-smoke.ts",
     "mcp": "node src/mcp/server.ts",
     "test:mcp": "node scripts/mcp-smoke.ts",
     "test:website": "node scripts/website-smoke.ts",

@@ -1,8 +1,9 @@
 // Same art as the window/taskbar icon (build/icon.ico), so the app has one logo.
 import appIcon from '../../../../build/icon.png'
 import { QueueBadge } from './QueueBadge'
+import { TimerBadge } from './Timer'
 
-export type View = 'today' | 'tasks' | 'board' | 'timeline' | 'completed' | 'assets' | 'website' | 'watch'
+export type View = 'today' | 'tasks' | 'board' | 'timeline' | 'completed' | 'assets' | 'website' | 'watch' | 'time'
 
 interface NavItem {
   id: View
@@ -23,6 +24,7 @@ const NAV: NavItem[] = [
   { id: 'completed', label: 'Completed', icon: icon('M20 12a8 8 0 11-16 0 8 8 0 0116 0zM8.5 12.5l2.4 2.3 4.6-5') },
   { id: 'board', label: 'Board', icon: icon('M4 4h4v16H4zM10 4h4v10h-4zM16 4h4v13h-4z') },
   { id: 'timeline', label: 'Timeline', icon: icon('M4 6h10M8 12h12M4 18h8') },
+  { id: 'time', label: 'Time', icon: icon('M12 21a8 8 0 100-16 8 8 0 000 16zM12 9v4l2.5 2.5M9.5 2.5h5') },
   { id: 'assets', label: 'AI Assets', icon: icon('M12 3l2.5 5.5L20 11l-5.5 2.5L12 19l-2.5-5.5L4 11l5.5-2.5z') },
   { id: 'website', label: 'Website', icon: icon('M12 21a9 9 0 100-18 9 9 0 000 18zM3.6 9h16.8M3.6 15h16.8M12 3a14 14 0 010 18M12 3a14 14 0 000 18') },
   { id: 'watch', label: 'Watch List', icon: icon('M4 6h16v12H4zM10 9.5v5l4.5-2.5z') }
@@ -32,6 +34,8 @@ export function Sidebar(props: {
   view: View
   onNavigate: (v: View) => void
   counts: { overdue: number; today: number; completed: number; watch: number }
+  onOpenTask: (id: number) => void
+  onFocus: () => void
 }): React.JSX.Element {
   return (
     <aside className="sidebar">
@@ -72,6 +76,7 @@ export function Sidebar(props: {
         })}
       </nav>
       <div className="sidebar-bottom">
+        <TimerBadge onOpen={props.onOpenTask} onFocus={props.onFocus} />
         <QueueBadge />
         <div className="sidebar-footer">v0.1 · Phase 1</div>
       </div>

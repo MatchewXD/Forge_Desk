@@ -7,6 +7,7 @@ import { indexTree, loadPref, savePref } from '../lib'
 import { DetailPanel } from '../components/DetailPanel'
 import { AssigneeFilterToggle, ProjectFilter } from '../components/ViewFilters'
 import { CheckButton, LevelTag, PriorityDot, RecurrenceTag, StatusPill } from '../components/Badges'
+import { TimerButton } from '../components/Timer'
 
 interface Props {
   today: string
@@ -176,6 +177,7 @@ function TimelineRow(props: {
         </div>
         {path.length > 0 && <div className="today-path">{path.join(' › ')}</div>}
       </div>
+      <TimerButton task={n} />
       <LevelTag level={n.level} />
       <StatusPill status={n.status} />
       <span className="timeline-priority" title={`${PRIORITY_LABELS[n.priority]} priority`}>
