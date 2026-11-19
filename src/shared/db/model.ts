@@ -55,6 +55,12 @@ export const RECURRENCE_LABELS: Record<Recurrence, string> = {
 /** Only these levels may repeat. */
 export const RECURRING_LEVELS: readonly Level[] = ['task', 'microtask']
 
+/** Only these levels may carry a daily-minimum goal. */
+export const GOAL_LEVELS: readonly Level[] = ['milestone', 'task']
+
+/** Largest daily minimum a goal may ask for. */
+export const MAX_DAILY_MINIMUM = 100
+
 /** Which items a tree contains. Pruned-away ancestors are kept as `isContext` nodes. */
 export type TreeView = 'all' | 'active' | 'completed'
 
@@ -81,6 +87,10 @@ export interface Task {
   assignee: Assignee
   /** Project level only: absolute path of the project's local git repo (used by /next-task). */
   repoPath: string | null
+  /** Milestone/task only: daily-minimum goal, N open leaf items under it per day. */
+  dailyMinimum: number | null
+  /** Optional target date (YYYY-MM-DD) for finishing a daily-minimum goal. */
+  finishBy: string | null
   sortOrder: number
   createdAt: string
   updatedAt: string
@@ -126,8 +136,47 @@ export interface TaskWithPath extends Task {
   path: string[]
 }
 
+/** A leaf item in a goal's "Today's N", with the titles between the goal and the item. */
+export interface GoalItem extends Task {
+  /** Titles from the goal (exclusive) down to the item's parent */
+  path: string[]
+}
+
+/** Today's state of one daily-minimum goal (milestone or task with dailyMinimum set). */
+export interface GoalStatus {
+  goal: TaskWithPath
+  dailyMinimum: number
+  finishBy: string | null
+  /**
+   * "Today's N": the items finished today (local date) under the goal, then the next open leaf
+   * items in tree order, topped up to N. Never more than N open items, whatever happened before.
+   */
+  todayItems: GoalItem[]
+  /** Leaf items under the goal completed today (may exceed dailyMinimum) */
+  doneToday: number
+  /** doneToday >= dailyMinimum */
+  metToday: boolean
+  /**
+   * Days in a row the minimum was met, ending today (if met) or yesterday (today isn't over yet,
+   * so not having met it so far doesn't break the streak).
+   */
+  streak: number
+  /** Open leaf items left under the goal */
+  remaining: number
+  /** All leaf items under the goal */
+  total: number
+  /** Day the last item gets done at dailyMinimum per day (today's unfilled slots count); null when nothing remains */
+  projectedFinish: string | null
+  /** finishBy is set and projectedFinish is after it */
+  behind: boolean
+  /** When behind: items per day needed from today to make finishBy (null if finishBy has passed) */
+  requiredPace: number | null
+}
+
 export interface TodayView {
   today: string
+  /** Daily-minimum goals, in tree order. Items under a goal are left out of the lists below. */
+  goals: GoalStatus[]
   overdue: TaskWithPath[]
   dueToday: TaskWithPath[]
   upcoming: TaskWithPath[]
@@ -148,6 +197,10 @@ export interface CreateTaskInput {
   assignee?: Assignee
   /** Project level only */
   repoPath?: string | null
+  /** Milestone/task only: daily-minimum goal (null = none) */
+  dailyMinimum?: number | null
+  /** Milestone/task only: target finish date for the goal */
+  finishBy?: string | null
 }
 
 export interface UpdateTaskInput {
@@ -160,6 +213,10 @@ export interface UpdateTaskInput {
   assignee?: Assignee
   /** Project level only; null or '' clears it */
   repoPath?: string | null
+  /** Milestone/task only; null clears the goal */
+  dailyMinimum?: number | null
+  /** Milestone/task only; null clears it */
+  finishBy?: string | null
 }
 
 /** /work-queue runner state. 'running' = working on a task, 'idle' = waiting for one. */

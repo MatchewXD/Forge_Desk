@@ -2,7 +2,9 @@ import { useEffect, useMemo, useState } from 'react'
 import {
   ASSIGNEES,
   ASSIGNEE_LABELS,
+  GOAL_LEVELS,
   LEVEL_LABELS,
+  MAX_DAILY_MINIMUM,
   PRIORITIES,
   PRIORITY_LABELS,
   RECURRENCES,
@@ -36,13 +38,15 @@ export function DetailPanel({ node, index, onClose, onSelect, onAddChild }: Prop
   const [title, setTitle] = useState(node.title)
   const [description, setDescription] = useState(node.description)
   const [repoPath, setRepoPath] = useState(node.repoPath ?? '')
+  const [dailyMin, setDailyMin] = useState(node.dailyMinimum?.toString() ?? '')
 
   // Resync local edits when another item is selected or the item changes underneath us.
   useEffect(() => {
     setTitle(node.title)
     setDescription(node.description)
     setRepoPath(node.repoPath ?? '')
-  }, [node.id, node.title, node.description, node.repoPath])
+    setDailyMin(node.dailyMinimum?.toString() ?? '')
+  }, [node.id, node.title, node.description, node.repoPath, node.dailyMinimum])
 
   const ancestors = ancestorIds(index, node.id).map((id) => index.get(id)!.node)
   const parentLvl = parentLevel(node.level)
@@ -79,6 +83,17 @@ export function DetailPanel({ node, index, onClose, onSelect, onAddChild }: Prop
     // On a rejected path (e.g. already used by another project) show the stored value again.
     void forge.updateTask(node.id, { repoPath: next }).then((ok) => {
       if (!ok) setRepoPath(node.repoPath ?? '')
+    })
+  }
+
+  const saveDailyMin = (): void => {
+    const raw = dailyMin.trim()
+    const next = raw === '' ? null : Number(raw)
+    if (next === node.dailyMinimum) return setDailyMin(node.dailyMinimum?.toString() ?? '')
+    // Clearing the minimum ends the goal, so drop its finish-by date too.
+    const patch = next === null ? { dailyMinimum: null, finishBy: null } : { dailyMinimum: next }
+    void forge.updateTask(node.id, patch).then((ok) => {
+      if (!ok) setDailyMin(node.dailyMinimum?.toString() ?? '')
     })
   }
 
@@ -257,6 +272,59 @@ export function DetailPanel({ node, index, onClose, onSelect, onAddChild }: Prop
             }}
           />
         </label>
+      )}
+
+      {GOAL_LEVELS.includes(node.level) && (
+        <div className="field-grid">
+          <label className="field">
+            <span>Daily minimum</span>
+            <input
+              type="number"
+              min={1}
+              max={MAX_DAILY_MINIMUM}
+              step={1}
+              placeholder="None"
+              title="Items to finish each day (shows as Today's N on the Today screen)"
+              value={dailyMin}
+              onChange={(e) => setDailyMin(e.target.value)}
+              onBlur={saveDailyMin}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') (e.target as HTMLInputElement).blur()
+                if (e.key === 'Escape') setDailyMin(node.dailyMinimum?.toString() ?? '')
+              }}
+            />
+          </label>
+          {(node.dailyMinimum !== null || node.finishBy !== null) && (
+            <label className="field">
+              <span>Finish by</span>
+              <div className="date-row">
+                <input
+                  type="date"
+                  value={node.finishBy ?? ''}
+                  onChange={(e) => void forge.updateTask(node.id, { finishBy: e.target.value || null })}
+                />
+                {node.finishBy && (
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    title="Clear finish-by date"
+                    onClick={() => void forge.updateTask(node.id, { finishBy: null })}
+                  >
+                    ×
+                  </button>
+                )}
+              </div>
+            </label>
+          )}
+        </div>
+      )}
+
+      {node.dailyMinimum !== null && (
+        <p className="recur-hint muted">
+          Today shows the next {node.dailyMinimum} open item{node.dailyMinimum === 1 ? '' : 's'} under this{' '}
+          {LEVEL_LABELS[node.level].toLowerCase()}. Every day asks for {node.dailyMinimum} again: extra work isn't
+          banked and missed days don't pile up.
+        </p>
       )}
 
       {node.recurrence && (

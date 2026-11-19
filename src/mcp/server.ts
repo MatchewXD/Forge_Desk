@@ -14,6 +14,7 @@ import { z } from 'zod'
 import {
   ASSIGNEES,
   LEVELS,
+  MAX_DAILY_MINIMUM,
   PRIORITIES,
   RECURRENCES,
   STATUSES,
@@ -67,6 +68,20 @@ const recurrence = z
       'next occurrence; it never stays done. Without a deadline the first occurrence is due today.'
   )
 const date = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Use YYYY-MM-DD')
+const dailyMinimum = z
+  .number()
+  .int()
+  .min(1)
+  .max(MAX_DAILY_MINIMUM)
+  .nullable()
+  .describe(
+    "Milestones/tasks only: daily-minimum goal, N items a day (\"Today's N\" on the Today screen: the next N " +
+      'open leaf items under it, in tree order). Extra items done today earn no credit for tomorrow and ' +
+      'missed days never pile up. null clears the goal.'
+  )
+const finishBy = date
+  .nullable()
+  .describe('Milestones/tasks only: target date for finishing a daily-minimum goal (null clears it)')
 
 const HIERARCHY =
   'Hierarchy (strict, one level per step): vision > project > milestone > task > microtask. ' +
@@ -129,6 +144,7 @@ server.registerTool(
     description:
       'Get one item with its rolled-up progress, its ancestors (root first), its full subtree of children, ' +
       'its notes (oldest first) and, for recurring tasks, its log of completed occurrences. ' +
+      'dailyMinimum / finishBy show a daily-minimum goal (its progress today is in get_today.goals). ' +
       'The description plus notes are the spec for the work.',
     inputSchema: { id },
     annotations: { readOnlyHint: true }
@@ -154,7 +170,9 @@ server.registerTool(
       priority: priority.optional().describe('Default medium'),
       recurrence: recurrence.optional(),
       assignee: assignee.optional().describe("Default 'me'"),
-      repo_path: repoPath.optional()
+      repo_path: repoPath.optional(),
+      daily_minimum: dailyMinimum.optional(),
+      finish_by: finishBy.optional()
     }
   },
   (a) =>
@@ -169,7 +187,9 @@ server.registerTool(
         priority: a.priority,
         recurrence: a.recurrence,
         assignee: a.assignee,
-        repoPath: a.repo_path
+        repoPath: a.repo_path,
+        dailyMinimum: a.daily_minimum,
+        finishBy: a.finish_by
       })
     )
 )
@@ -193,10 +213,15 @@ server.registerTool(
       priority: priority.optional(),
       recurrence: recurrence.optional(),
       assignee: assignee.optional(),
-      repo_path: repoPath.optional()
+      repo_path: repoPath.optional(),
+      daily_minimum: dailyMinimum.optional(),
+      finish_by: finishBy.optional()
     }
   },
-  ({ id, repo_path, ...patch }) => run(() => repo.updateTask(id, { ...patch, repoPath: repo_path }))
+  ({ id, repo_path, daily_minimum, finish_by, ...patch }) =>
+    run(() =>
+      repo.updateTask(id, { ...patch, repoPath: repo_path, dailyMinimum: daily_minimum, finishBy: finish_by })
+    )
 )
 
 server.registerTool(
@@ -292,7 +317,10 @@ server.registerTool(
     title: "Get today's agenda",
     description:
       'The Today screen: open items that are overdue, due today, and due in the next N days (default 7), ' +
-      'each with its ancestor path. Uses the local date unless `today` is given.',
+      'each with its ancestor path. Uses the local date unless `today` is given. `goals` lists the ' +
+      "daily-minimum goals: todayItems (\"Today's N\": done today + next open items), doneToday, metToday, " +
+      'streak (days in a row the minimum was met), remaining, total, projectedFinish, and when finishBy ' +
+      'is set, behind + requiredPace (items/day needed). Items under a goal appear only in its goal entry.',
     inputSchema: {
       today: date.optional(),
       days: z.number().int().min(1).max(90).optional()

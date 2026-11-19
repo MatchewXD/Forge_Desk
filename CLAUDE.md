@@ -74,13 +74,13 @@ Single `tasks` table, self-referencing via `parent_id` (cascade delete).
 | task | 3 | milestone |
 | microtask | 4 | task (leaf; cannot have children) |
 
-Every item has: `title`, `description`, `status` (`todo` / `in_progress` / `blocked` / `review` / `done`; `review` = work finished, waiting for the user to check it, still counts as open), `deadline` (nullable date), `priority` (`low` / `medium` / `high` / `urgent`), `recurrence` (nullable: `daily` / `weekdays` / `weekly`), `assignee` (`me` default / `claude-code` / `claude`), `repo_path` (projects only, nullable: the project's local git repo, used by `/next-task`; matched with `normalizeRepoPath()` — slashes, case, trailing slash and Git Bash `/e/...` form are ignored — and unique across projects), plus `sort_order`, `created_at`, `updated_at`, `completed_at`.
+Every item has: `title`, `description`, `status` (`todo` / `in_progress` / `blocked` / `review` / `done`; `review` = work finished, waiting for the user to check it, still counts as open), `deadline` (nullable date), `priority` (`low` / `medium` / `high` / `urgent`), `recurrence` (nullable: `daily` / `weekdays` / `weekly`), `assignee` (`me` default / `claude-code` / `claude`), `repo_path` (projects only, nullable: the project's local git repo, used by `/next-task`; matched with `normalizeRepoPath()` — slashes, case, trailing slash and Git Bash `/e/...` form are ignored — and unique across projects), `daily_minimum` (milestones/tasks only, nullable integer 1–100) and `finish_by` (milestones/tasks only, nullable date) for daily-minimum goals (see below), plus `sort_order`, `created_at`, `updated_at`, `completed_at`.
 
 `task_completions` (task_id → tasks, cascade delete; `occurrence_date`, `completed_at`) logs each completed occurrence of a recurring task.
 
 `task_notes` (task_id → tasks, cascade delete; `created_at`, `author` (same values as assignee), `text`) is an **append-only** log per item: `addNote` / `listNotes` only, and triggers reject UPDATE and DELETE except the cascade when the item itself is deleted.
 
-**Migrations:** `migrate()` turns foreign keys off while migrations run (so a migration can rebuild a table — SQLite can't alter a CHECK), runs `foreign_key_check` before each commit, and re-reads `user_version` under the write lock because the app and the MCP server may start at the same time. Migration 3 rebuilds `tasks` this way; migration 4 adds `repo_path`; migration 5 adds `queue_state`.
+**Migrations:** `migrate()` turns foreign keys off while migrations run (so a migration can rebuild a table — SQLite can't alter a CHECK), runs `foreign_key_check` before each commit, and re-reads `user_version` under the write lock because the app and the MCP server may start at the same time. Migration 3 rebuilds `tasks` this way; migration 4 adds `repo_path`; migration 5 adds `queue_state`; migration 6 adds `daily_minimum` and `finish_by`.
 
 `queue_state` is a single row (id 1) for the `/work-queue` runner: `status` (`running` = on a task, `idle` = waiting, `paused`, `stopped`), `paused` (pause requested; takes effect between tasks), `current_task_id`, `started_at`, `ends_at`, `heartbeat_at`, `stopped_reason`, `blocked_streak`. `getQueueStatus()` derives `alive`: not stopped and a heartbeat within `QUEUE_STALE_SECONDS` (150s) while waiting/paused, or `QUEUE_STALE_RUNNING_SECONDS` (4h) while on a task (a subagent is working and can't heartbeat).
 
@@ -100,6 +100,13 @@ Every item has: `title`, `description`, `status` (`todo` / `in_progress` / `bloc
 - Completing one (`completeTask`, or `updateTask` with `status: 'done'`) inserts a `task_completions` row, resets the task and its sub-items to `todo`, and moves the deadline to `nextOccurrence()` in `dates.ts`. That steps forward by the rule until the date is after today, so a missed streak isn't immediately overdue again, and weekly keeps the same weekday. A recurring task never stays `done`. To end it, set `recurrence: null` and then complete it.
 - It shows on Today by its current deadline like any other item.
 
+**Daily-minimum goals ("Today's N"):** a milestone or task with `daily_minimum` = N is a goal; open goals appear in `TodayView.goals` (Today screen section "Daily minimums", MCP `get_today`), computed in `TaskRepository.goalStatuses()` from the tree — there is no extra table:
+- The goal's items are its **leaf** descendants in tree order (sort_order). Recurring items and their checklists are skipped (they never stay done) and stay on the normal Today lists.
+- **Today's N** = leaves completed today + the next open leaves, topped up to N. Doing more today earns no credit for tomorrow, and missed days never pile up: every day asks for N again. Days are local dates (`completed_at` converted to the local calendar day), so reopening an item drops it from its day's count.
+- `streak` = consecutive days with ≥ N leaves completed, ending today if met, else yesterday (today isn't over, so it doesn't break yet). `remaining`/`total` count open/all leaves.
+- `projectedFinish`: today's unfilled slots (N − done today) count first, then N per day — i.e. today + ceil(remaining / N), less a day when today's minimum isn't met yet. If `finish_by` is set and the projection is later, `behind` is true and `requiredPace` = ceil((remaining + done today) / days left including today), or null once the date has passed.
+- Items under a goal (any depth, except recurring ones) are left out of overdue / due today / upcoming, so nothing shows twice.
+
 **Database location:** `%APPDATA%\ForgeDesk\forge-desk.db` by default; override with the `FORGE_DESK_DB` environment variable (use this for tests and for pointing the MCP server at the same file).
 
 ## Roadmap
@@ -110,19 +117,23 @@ Every item has: `title`, `description`, `status` (`todo` / `in_progress` / `bloc
 - Collapsible tree view with progress bars rolled up from children; create / edit / move / delete / complete
 - Today screen: overdue, due today, and next 7 days (excluding done items)
 
+### Daily minimums (done)
+- Goal on a milestone or task: Daily minimum (N/day) and optional Finish by, in the detail panel; MCP `create_task` / `update_task` (`daily_minimum`, `finish_by`), shown by `get_task`
+- Today screen "Daily minimums" section at the top: per goal, "Today's N" with checkboxes, "x of N done today", streak, items left, projected finish, and a gentle pace hint when behind `finish_by`. Rules in **Data model › Daily-minimum goals**
+
 ### Phase 1.5 — MCP server (done)
 A stdio MCP server (`src/mcp/server.ts`, `@modelcontextprotocol/sdk` + `zod`) so Claude can manage the task board. It imports `src/shared/db` and opens the **same SQLite file** as the app (`%APPDATA%\ForgeDesk\forge-desk.db`, or `FORGE_DESK_DB`).
 
 Tools (thin wrappers over `TaskRepository` — no logic of their own; tool args are snake_case):
 - `list_tasks` — flat list filtered by parent_id / level / status / due_before / include_done / assignee / under_id (descendants at any depth) / repo_path (the project linked to a repo), or `tree: true` (optionally `root_id`, `view: all|active|completed`) for the nested tree with progress
 - `get_task` — one item with progress, its ancestors, its subtree, its notes and its completion log (`repo.getTaskDetail`)
-- `create_task` — title, parent_id, level, description, status, deadline, priority, recurrence, assignee, repo_path (projects)
-- `update_task` — patch title / description / status / deadline / priority / recurrence (null stops repeating) / assignee / repo_path (projects; null clears)
+- `create_task` — title, parent_id, level, description, status, deadline, priority, recurrence, assignee, repo_path (projects), daily_minimum / finish_by (milestones/tasks)
+- `update_task` — patch title / description / status / deadline / priority / recurrence (null stops repeating) / assignee / repo_path (projects; null clears) / daily_minimum / finish_by (null clears)
 - `add_note` — append a note (author defaults to the server's agent, `FORGE_DESK_AGENT`, else `claude`)
 - `list_notes` — an item's notes, oldest first
 - `move_task` — new_parent_id and/or index (validated against level rules)
 - `complete_task` — mark done, optionally `cascade` to descendants; on a recurring task, logs the occurrence and returns it with the next deadline
-- `get_today` — overdue / due today / next N days (same query as the Today screen)
+- `get_today` — overdue / due today / next N days (same query as the Today screen), plus `goals`: each daily-minimum goal's today items, done count, streak, remaining, projected finish, behind / required pace
 - `get_queue_status` — the `/work-queue` runner: status, current task, heartbeat age, `alive`, end time, stop reason
 - `set_queue_paused` — pause/resume the runner (takes effect between tasks; can't start a stopped one)
 
