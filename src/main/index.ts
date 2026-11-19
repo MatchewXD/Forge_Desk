@@ -49,6 +49,7 @@ function registerIpc(dbPath: string): void {
   )
   handle(CHANNELS.deleteTask, (id: number) => repo.deleteTask(id))
   handle(CHANNELS.dbPath, () => dbPath)
+  handle(CHANNELS.getQueueStatus, () => repo.getQueueStatus())
 }
 
 /**

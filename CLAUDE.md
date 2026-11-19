@@ -18,7 +18,9 @@ A personal Windows desktop app for managing all of my projects in one place: lon
 - `npm run test:mcp` — end-to-end test of the MCP server over stdio (spawns it, calls every tool) against a temp database
 - `npm run mcp` — run the MCP server on stdio (normally launched by Claude, not by hand)
 - `npm run dist` — build the Windows installer: `dist/Forge-Desk-Setup-<version>.exe` (unpacked app in `dist/win-unpacked/`)
-- `npm run install:next-task` — install/refresh the user-level `/next-task` command (`~/.claude/commands/next-task.md`) from `tools/claude-code/next-task.md`
+- `npm run test:queue` — end-to-end test of the `/work-queue` runner script against throwaway git repos and a temp database
+- `npm run install:commands` — install/refresh the user-level Claude Code commands (`/next-task`, `/work-queue`) from `tools/claude-code/` into `~/.claude/commands/` (`install:next-task` is an alias)
+- `npm run queue -- <start|wait|done|stop|status>` — the `/work-queue` runner (`scripts/queue.ts`); `npm run queue:wait` = `queue wait`. Normally called by the `/work-queue` session, not by hand
 
 ## Layout
 
@@ -31,13 +33,15 @@ src/
     connection.ts   openDatabase(), defaultDbPath() (WAL + busy_timeout for multi-process use)
     repository.ts   TaskRepository: all reads/writes and business rules
     index.ts        Public entry point (Node-only: pulls in node:sqlite)
-  mcp/server.ts     MCP server (stdio). Nine tools, each a thin wrapper over TaskRepository
+  mcp/server.ts     MCP server (stdio). Eleven tools, each a thin wrapper over TaskRepository
   main/             Electron main process: window, IPC handlers -> TaskRepository, external-change watcher
   preload/          contextBridge exposing a typed `window.forge` API
   renderer/         React UI (sidebar, Tasks tree, Today screen, Completed archive, detail panel)
-scripts/            Node scripts (e.g. db-smoke.ts) run directly with Node's type stripping
-tools/claude-code/  Source of the user-level /next-task command (installed to ~/.claude/commands by
-                    `npm run install:next-task`; there is deliberately no project-level copy)
+scripts/            Node scripts run directly with Node's type stripping: tests (*-smoke.ts), queue.ts
+                    (the /work-queue runner), install-commands.ts, make-icon.py
+tools/claude-code/  Source of the user-level /next-task and /work-queue commands (installed to
+                    ~/.claude/commands by `npm run install:commands`, which also fills in {{FORGE_DESK}}
+                    with this repo's path; there are deliberately no project-level copies)
 build/              App icon: icon-source.png (original art), icon.png (1024, transparent corners),
                     icon.ico (16/24/32/48/64/128/256). Also electron-builder's buildResources dir.
 electron-builder.yml  Windows installer config (NSIS, per-user) — `npm run dist`
@@ -71,7 +75,9 @@ Every item has: `title`, `description`, `status` (`todo` / `in_progress` / `bloc
 
 `task_notes` (task_id → tasks, cascade delete; `created_at`, `author` (same values as assignee), `text`) is an **append-only** log per item: `addNote` / `listNotes` only, and triggers reject UPDATE and DELETE except the cascade when the item itself is deleted.
 
-**Migrations:** `migrate()` turns foreign keys off while migrations run (so a migration can rebuild a table — SQLite can't alter a CHECK), runs `foreign_key_check` before each commit, and re-reads `user_version` under the write lock because the app and the MCP server may start at the same time. Migration 3 rebuilds `tasks` this way; migration 4 adds `repo_path`.
+**Migrations:** `migrate()` turns foreign keys off while migrations run (so a migration can rebuild a table — SQLite can't alter a CHECK), runs `foreign_key_check` before each commit, and re-reads `user_version` under the write lock because the app and the MCP server may start at the same time. Migration 3 rebuilds `tasks` this way; migration 4 adds `repo_path`; migration 5 adds `queue_state`.
+
+`queue_state` is a single row (id 1) for the `/work-queue` runner: `status` (`running` = on a task, `idle` = waiting, `paused`, `stopped`), `paused` (pause requested; takes effect between tasks), `current_task_id`, `started_at`, `ends_at`, `heartbeat_at`, `stopped_reason`, `blocked_streak`. `getQueueStatus()` derives `alive`: not stopped and a heartbeat within `QUEUE_STALE_SECONDS` (150s) while waiting/paused, or `QUEUE_STALE_RUNNING_SECONDS` (4h) while on a task (a subagent is working and can't heartbeat).
 
 **Progress roll-up:** a leaf is 100% if `done`, else 0%. A parent's progress is the average of its children's progress (recursively). Computed in `repository.ts` (`getTree`) on the **full** tree, so filtered views show the same numbers.
 
@@ -112,6 +118,8 @@ Tools (thin wrappers over `TaskRepository` — no logic of their own; tool args 
 - `move_task` — new_parent_id and/or index (validated against level rules)
 - `complete_task` — mark done, optionally `cascade` to descendants; on a recurring task, logs the occurrence and returns it with the next deadline
 - `get_today` — overdue / due today / next N days (same query as the Today screen)
+- `get_queue_status` — the `/work-queue` runner: status, current task, heartbeat age, `alive`, end time, stop reason
+- `set_queue_paused` — pause/resume the runner (takes effect between tasks; can't start a stopped one)
 
 How it fits together:
 - Runs as TypeScript directly (`node src/mcp/server.ts`, Node >= 22.18 type stripping) — no build step. `src/mcp/package.json` marks it ESM.
@@ -136,7 +144,7 @@ Registration:
 ### Phase 1.7 — Claude Code handoff (done)
 Queue work for Claude Code from the app, have it built on a branch, review the result.
 1. In Forge Desk, create an item, set **Assignee: Claude Code**, write the spec in the description (and notes).
-2. In Claude Code, in the project's repo (see Phase 1.8), run **`/next-task`** (or `/next-task <id>`). It needs the `forge-desk` MCP server enabled and a clean working tree. It picks the highest-priority `todo` item assigned to `claude-code` (then earliest deadline, then lowest id), sets it `in_progress`, implements it on `claude/task-<id>-<slug>` from `main`, runs typecheck / test:db / test:mcp / build, commits (no push or merge), adds a report note (what was built, branch and commit, how to test, what needs the user), and sets the status to `review`. If the spec is unclear or the checks keep failing, it adds a note and sets the status to `blocked` instead. If nothing is queued, it says so and stops.
+2. In Claude Code, in the project's repo (see Phase 1.8), run **`/next-task`** (or `/next-task <id>`). It needs the `forge-desk` MCP server enabled and a clean working tree. It picks the highest-priority `todo` item assigned to `claude-code` (then earliest deadline, then lowest id), sets it `in_progress`, implements it on `claude/task-<id>-<slug>` from `main`, runs the repo's verification commands from its CLAUDE.md (here: typecheck / test:db / test:mcp / test:queue / build), commits (no push or merge), adds a report note (what was built, branch and commit, how to test, what needs the user), and sets the status to `review`. If the spec is unclear or the checks keep failing, it adds a note and sets the status to `blocked` instead. If nothing is queued, it says so and stops.
 3. Review the branch, then mark the item done (or add a note and set it back to `todo`).
 
 Data/UI: `assignee` field and filter (Tasks page), `review` status, append-only notes in the detail panel; MCP `add_note` / `list_notes` and `assignee` on create/update/list.
@@ -156,6 +164,15 @@ Data/UI: `assignee` field and filter (Tasks page), `review` status, append-only 
 - It's **generic**: build/test commands come from the repo's CLAUDE.md. If a repo has no CLAUDE.md, or the file names no verification commands, it notes that on the item and sets it `blocked` without creating a branch.
 - Link a project: select it in Forge Desk and fill in **Repo path** (detail panel, projects only), or `update_task { id, repo_path }`. The Forge Desk project is linked to `E:\Coding\Forge_Desk`.
 - Test commands from other repos aren't pre-approved in the command, so Claude Code asks permission the first time it runs them in a repo.
+
+### Phase 1.9 — Work queue mode (done)
+Matt talks only to Claude in chat; Claude queues tasks (assignee `claude-code`, under a project with a Repo path); a Claude Code session running **`/work-queue [hours]`** (default 4, max 12) picks them up.
+- Start it from a folder that contains every linked repo (`E:\Coding`), e.g. `claude --remote-control "Work queue"` there, then `/work-queue`.
+- **Runner script** `scripts/queue.ts` does the cheap, deterministic part. `start` refuses if another runner is alive. `wait` polls every 30s, heartbeats and respects pause and the time limit. It returns as soon as a task is ready, after ~9 min (Claude Code's 10-min Bash limit) with `keep-waiting`, or with `stopped`. `done <id>` updates the blocked streak and says whether to stop. If the task was left `todo`/`in_progress` (the subagent crashed or was denied a tool), it blocks the task with a note first, so it isn't handed out again in a loop. `brief` prints `tools/claude-code/next-task.md` for the task subagents. They get the procedure through the already-approved runner command and never need to read `~/.claude`, which is outside the session folder. Pick order = `repo.nextQueueTask()`: highest-priority `todo` claude-code item under any open project with a repo_path (then earliest deadline, then id).
+- Before handing out a task, `wait` checks its repo: it must exist, be the git root, sit inside the session's folder, and be clean. Otherwise it blocks the task with a note ("Blocked by /work-queue: …") and moves on.
+- **The session is only a dispatcher.** Each task runs in a fresh `general-purpose` subagent that follows the installed `/next-task` procedure for that task id and repo (`git -C`, `cd <repo> && …`), so the session's context stays small. One task at a time; never push or merge.
+- **Permissions:** a headless/unattended session can't answer prompts, so the session needs these approved: the `forge-desk` MCP tools, `node <Forge_Desk>/scripts/queue.ts …`, the Agent tool, `git` commands in the repos, each repo's test/build commands, and file edits (`--permission-mode acceptEdits`). A task subagent that is denied a tool reports it; the session then stops with `permission denied: …` rather than failing every task.
+- Stops at the time limit, after 3 tasks in a row end blocked, or when Matt says stop. Status is in `queue_state`: shown as the sidebar **queue badge** in the app (waiting / working on #id / paused / stopped / not responding), and readable/controllable from chat with `get_queue_status` / `set_queue_paused`.
 
 ### Phase 2 — Kanban + timeline views (planned)
 - Kanban board grouped by status, filterable by vision/project, drag to change status

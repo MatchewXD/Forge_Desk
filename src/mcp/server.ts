@@ -257,6 +257,36 @@ server.registerTool(
 )
 
 server.registerTool(
+  'get_queue_status',
+  {
+    title: 'Get work-queue status',
+    description:
+      'Status of the /work-queue runner (a Claude Code session that picks up todo items assigned to ' +
+      'claude-code in every project with a repo_path). status: running (on a task, see currentTaskId) / ' +
+      'idle (waiting for work) / paused / stopped (see stoppedReason). alive=false means stopped, or no ' +
+      'heartbeat for too long (the session was probably closed). endsAt is when it stops taking tasks; ' +
+      'blockedStreak counts tasks in a row that ended blocked (it stops at 3).',
+    inputSchema: {},
+    annotations: { readOnlyHint: true }
+  },
+  () => run(() => repo.getQueueStatus())
+)
+
+server.registerTool(
+  'set_queue_paused',
+  {
+    title: 'Pause or resume the work queue',
+    description:
+      'Pause (paused=true) or resume (paused=false) the /work-queue runner. A pause takes effect between ' +
+      'tasks: a task already running finishes first, then the runner waits until resumed. It cannot ' +
+      'start a stopped runner (that needs /work-queue in Claude Code).',
+    inputSchema: { paused: z.boolean() },
+    annotations: { idempotentHint: true }
+  },
+  (a) => run(() => repo.setQueuePaused(a.paused))
+)
+
+server.registerTool(
   'get_today',
   {
     title: "Get today's agenda",

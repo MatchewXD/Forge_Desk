@@ -2,6 +2,7 @@ import type { DatabaseSync, SQLInputValue } from 'node:sqlite'
 import {
   ASSIGNEES,
   PRIORITIES,
+  QUEUE_MAX_HOURS,
   RECURRENCES,
   RECURRING_LEVELS,
   STATUSES,
@@ -14,6 +15,9 @@ import {
   type Level,
   type Note,
   type Priority,
+  type QueuePick,
+  type QueueStatus,
+  type QueueStatusValue,
   type Recurrence,
   type Status,
   type Task,
@@ -94,6 +98,36 @@ function toCompletion(r: CompletionRow): Completion {
 }
 
 const PRIORITY_RANK: Record<Priority, number> = { urgent: 0, high: 1, medium: 2, low: 3 }
+
+/** No heartbeat for this long while waiting/paused => the runner is considered gone. */
+export const QUEUE_STALE_SECONDS = 150
+/** While on a task the runner can't heartbeat (a subagent is working), so allow much longer. */
+export const QUEUE_STALE_RUNNING_SECONDS = 4 * 3600
+
+interface QueueRow {
+  id: number
+  status: QueueStatusValue
+  paused: number
+  current_task_id: number | null
+  started_at: string | null
+  ends_at: string | null
+  heartbeat_at: string | null
+  stopped_reason: string | null
+  blocked_streak: number
+  updated_at: string | null
+}
+
+/** Work order for /next-task and /work-queue: priority, then earliest deadline (none last), then id. */
+function byQueueOrder(a: Task, b: Task): number {
+  const p = PRIORITY_RANK[a.priority] - PRIORITY_RANK[b.priority]
+  if (p !== 0) return p
+  if (a.deadline !== b.deadline) {
+    if (!a.deadline) return 1
+    if (!b.deadline) return -1
+    return a.deadline.localeCompare(b.deadline)
+  }
+  return a.id - b.id
+}
 
 function byDeadlineThenPriority(a: Task, b: Task): number {
   const d = (a.deadline ?? '').localeCompare(b.deadline ?? '')
@@ -505,6 +539,127 @@ export class TaskRepository {
         this.db.prepare('SELECT * FROM task_notes WHERE id = ?').get(Number(r.lastInsertRowid)) as unknown as NoteRow
       )
     })
+  }
+
+  // ---------- /work-queue ----------
+
+  /**
+   * The next item for the work queue: the highest-priority `todo` item assigned to claude-code
+   * under ANY open project that has a repo_path (then earliest deadline — none last — then
+   * lowest id). Same ordering as /next-task, across every linked repo.
+   */
+  nextQueueTask(): QueuePick | null {
+    const picks: QueuePick[] = []
+    for (const project of this.listTasks({ level: 'project' })) {
+      if (!project.repoPath || project.status === 'done') continue
+      for (const task of this.listTasks({ underId: project.id, assignee: 'claude-code', status: 'todo' })) {
+        picks.push({ task, project, repoPath: project.repoPath })
+      }
+    }
+    picks.sort((a, b) => byQueueOrder(a.task, b.task))
+    return picks[0] ?? null
+  }
+
+  getQueueStatus(now: Date = new Date()): QueueStatus {
+    const r = this.queueRow()
+    const current = r.current_task_id != null ? this.getTask(r.current_task_id) : null
+    const age = r.heartbeat_at ? Math.max(0, Math.round((now.getTime() - Date.parse(r.heartbeat_at)) / 1000)) : null
+    const limit = r.status === 'running' ? QUEUE_STALE_RUNNING_SECONDS : QUEUE_STALE_SECONDS
+    return {
+      status: r.status,
+      paused: r.paused === 1,
+      currentTaskId: current?.id ?? null,
+      currentTaskTitle: current?.title ?? null,
+      startedAt: r.started_at,
+      endsAt: r.ends_at,
+      heartbeatAt: r.heartbeat_at,
+      heartbeatAgeSeconds: age,
+      alive: r.status !== 'stopped' && age !== null && age <= limit,
+      stoppedReason: r.stopped_reason,
+      blockedStreak: r.blocked_streak
+    }
+  }
+
+  /**
+   * Start a queue session for `hours` (0 < hours <= 12). Refuses if another runner is alive,
+   * unless `force` (e.g. the previous session crashed but its heartbeat is still recent).
+   */
+  queueStart(hours: number, opts: { force?: boolean; now?: Date } = {}): QueueStatus {
+    if (!(hours > 0 && hours <= QUEUE_MAX_HOURS)) {
+      throw new TaskError(`Queue hours must be more than 0 and at most ${QUEUE_MAX_HOURS}`)
+    }
+    const now = opts.now ?? new Date()
+    const before = this.getQueueStatus(now)
+    if (before.alive && !opts.force) {
+      throw new TaskError(
+        `A work queue is already ${before.status} (last heartbeat ${before.heartbeatAgeSeconds}s ago). ` +
+          'Stop it first, or start with --force if that session is gone.'
+      )
+    }
+    const ends = new Date(now.getTime() + hours * 3_600_000).toISOString()
+    this.updateQueue({
+      status: 'idle', paused: 0, current_task_id: null, started_at: now.toISOString(), ends_at: ends,
+      heartbeat_at: now.toISOString(), stopped_reason: null, blocked_streak: 0
+    })
+    return this.getQueueStatus(now)
+  }
+
+  /** Runner is alive and waiting; reports 'paused' while a pause is requested. */
+  queueHeartbeat(now: Date = new Date()): QueueStatus {
+    const r = this.queueRow()
+    if (r.status === 'stopped') return this.getQueueStatus(now)
+    const status: QueueStatusValue = r.status === 'running' ? 'running' : r.paused ? 'paused' : 'idle'
+    this.updateQueue({ status, heartbeat_at: now.toISOString() })
+    return this.getQueueStatus(now)
+  }
+
+  /** Runner picked up `taskId`. */
+  queueBegin(taskId: number, now: Date = new Date()): QueueStatus {
+    this.requireTask(taskId)
+    this.updateQueue({ status: 'running', current_task_id: taskId, heartbeat_at: now.toISOString() })
+    return this.getQueueStatus(now)
+  }
+
+  /**
+   * Runner finished `taskId` (whatever the outcome). Updates the blocked-in-a-row streak from
+   * the task's status and goes back to waiting (or paused).
+   */
+  queueEnd(taskId: number, now: Date = new Date()): { taskStatus: Status; queue: QueueStatus } {
+    const task = this.requireTask(taskId)
+    const r = this.queueRow()
+    const streak = task.status === 'blocked' ? r.blocked_streak + 1 : 0
+    const status: QueueStatusValue = r.status === 'stopped' ? 'stopped' : r.paused ? 'paused' : 'idle'
+    this.updateQueue({ status, current_task_id: null, blocked_streak: streak, heartbeat_at: now.toISOString() })
+    return { taskStatus: task.status, queue: this.getQueueStatus(now) }
+  }
+
+  queueStop(reason: string, now: Date = new Date()): QueueStatus {
+    this.updateQueue({ status: 'stopped', current_task_id: null, stopped_reason: reason, heartbeat_at: now.toISOString() })
+    return this.getQueueStatus(now)
+  }
+
+  /**
+   * Pause or resume the queue (MCP set_queue_paused). A pause takes effect between tasks: a
+   * task already running finishes first.
+   */
+  setQueuePaused(paused: boolean, now: Date = new Date()): QueueStatus {
+    const r = this.queueRow()
+    let status = r.status
+    if (status === 'idle' && paused) status = 'paused'
+    else if (status === 'paused' && !paused) status = 'idle'
+    this.updateQueue({ paused: paused ? 1 : 0, status })
+    return this.getQueueStatus(now)
+  }
+
+  private queueRow(): QueueRow {
+    return this.db.prepare('SELECT * FROM queue_state WHERE id = 1').get() as unknown as QueueRow
+  }
+
+  private updateQueue(fields: Partial<Omit<QueueRow, 'id' | 'updated_at'>>): void {
+    const keys = Object.keys(fields) as (keyof typeof fields)[]
+    const sets = [...keys.map((k) => `${k} = ?`), 'updated_at = ?']
+    const params = [...keys.map((k) => fields[k] as SQLInputValue), new Date().toISOString()]
+    this.db.prepare(`UPDATE queue_state SET ${sets.join(', ')} WHERE id = 1`).run(...params)
   }
 
   /** Back to todo (and its done ancestors with it). No-op for an item that isn't done. */

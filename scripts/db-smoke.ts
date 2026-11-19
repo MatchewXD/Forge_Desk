@@ -14,6 +14,7 @@ import {
   nextOccurrence,
   toLocalDateString,
   normalizeRepoPath,
+  QUEUE_STALE_SECONDS,
   type TaskNode
 } from '../src/shared/db/index.ts'
 
@@ -219,6 +220,99 @@ try {
     [deep.id]
   )
   assert.deepEqual(repo.listTasks({ underId: p3.id }), [])
+
+  // ---------- /work-queue ----------
+  {
+    const qv = repo.createTask({ title: 'Queue vision' })
+    const linked1 = repo.createTask({ parentId: qv.id, title: 'Linked 1', repoPath: 'E:\\q\\one' })
+    const linked2 = repo.createTask({ parentId: qv.id, title: 'Linked 2', repoPath: 'E:\\q\\two' })
+    const unlinked = repo.createTask({ parentId: qv.id, title: 'Unlinked' })
+    const m1 = repo.createTask({ parentId: linked1.id, title: 'm1' })
+    const m2 = repo.createTask({ parentId: linked2.id, title: 'm2' })
+    const mu = repo.createTask({ parentId: unlinked.id, title: 'mu' })
+    // Clear claude-code todos left by earlier sections so the pick is deterministic
+    for (const t of repo.listTasks({ assignee: 'claude-code', status: 'todo' })) repo.updateTask(t.id, { assignee: 'me' })
+
+    assert.equal(repo.nextQueueTask(), null)
+    repo.createTask({ parentId: mu.id, title: 'Urgent but unlinked', assignee: 'claude-code', priority: 'urgent' })
+    assert.equal(repo.nextQueueTask(), null) // projects without a repo_path never count
+    const medLate = repo.createTask({ parentId: m1.id, title: 'med late', assignee: 'claude-code', priority: 'medium', deadline: '2026-12-31' })
+    const medNone = repo.createTask({ parentId: m2.id, title: 'med none', assignee: 'claude-code', priority: 'medium' })
+    const medEarly = repo.createTask({ parentId: m2.id, title: 'med early', assignee: 'claude-code', priority: 'medium', deadline: '2026-12-01' })
+    let pick = repo.nextQueueTask()!
+    assert.equal(pick.task.id, medEarly.id) // same priority: earliest deadline wins, across projects
+    assert.equal(pick.project.id, linked2.id)
+    assert.equal(pick.repoPath, 'E:\\q\\two')
+    const high = repo.createTask({ parentId: m1.id, title: 'high', assignee: 'claude-code', priority: 'high' })
+    assert.equal(repo.nextQueueTask()!.task.id, high.id) // priority beats deadline
+    repo.updateTask(high.id, { status: 'review' })
+    repo.updateTask(medEarly.id, { status: 'blocked' })
+    assert.equal(repo.nextQueueTask()!.task.id, medLate.id) // only todo; dated before undated
+    repo.updateTask(medLate.id, { status: 'review' })
+    assert.equal(repo.nextQueueTask()!.task.id, medNone.id)
+
+    // State machine + liveness
+    const t0 = new Date('2026-11-19T10:00:00Z')
+    const at = (s: number): Date => new Date(t0.getTime() + s * 1000)
+    assert.equal(repo.getQueueStatus(t0).status, 'stopped')
+    assert.equal(repo.getQueueStatus(t0).alive, false)
+    assert.throws(() => repo.queueStart(13, { now: t0 }), /at most 12/)
+    assert.throws(() => repo.queueStart(0, { now: t0 }), /more than 0/)
+    let q = repo.queueStart(4, { now: t0 })
+    assert.equal(q.status, 'idle')
+    assert.equal(q.endsAt, '2026-11-19T14:00:00.000Z')
+    assert.equal(q.alive, true)
+    assert.throws(() => repo.queueStart(1, { now: at(10) }), /already idle/) // one runner at a time
+    assert.equal(repo.getQueueStatus(at(QUEUE_STALE_SECONDS + 1)).alive, false) // went quiet
+    assert.equal(repo.queueHeartbeat(at(200)).alive, true)
+
+    q = repo.setQueuePaused(true, at(210))
+    assert.equal(q.status, 'paused')
+    assert.equal(q.paused, true)
+    assert.equal(repo.queueHeartbeat(at(220)).status, 'paused')
+    q = repo.setQueuePaused(false, at(230))
+    assert.equal(q.status, 'idle')
+
+    q = repo.queueBegin(medNone.id, at(240))
+    assert.equal(q.status, 'running')
+    assert.equal(q.currentTaskTitle, 'med none')
+    assert.equal(repo.getQueueStatus(at(240 + 3600)).alive, true) // long task: still alive
+    // Pause while running: the task keeps running; queueEnd then lands in 'paused'
+    assert.equal(repo.setQueuePaused(true, at(300)).status, 'running')
+    repo.updateTask(medNone.id, { status: 'review' })
+    let end = repo.queueEnd(medNone.id, at(400))
+    assert.equal(end.taskStatus, 'review')
+    assert.equal(end.queue.status, 'paused')
+    assert.equal(end.queue.currentTaskId, null)
+    assert.equal(end.queue.blockedStreak, 0)
+    repo.setQueuePaused(false, at(410))
+
+    // Blocked streak counts consecutive blocked outcomes and resets on success
+    const b = [1, 2, 3].map((i) => repo.createTask({ parentId: m1.id, title: `b${i}`, assignee: 'claude-code' }))
+    for (const [i, t] of b.entries()) {
+      repo.queueBegin(t.id, at(500 + i))
+      repo.updateTask(t.id, { status: i === 1 ? 'review' : 'blocked' })
+      end = repo.queueEnd(t.id, at(510 + i))
+    }
+    assert.equal(end.queue.blockedStreak, 1) // blocked, review (reset), blocked
+    const b4 = repo.createTask({ parentId: m1.id, title: 'b4', assignee: 'claude-code' })
+    repo.queueBegin(b4.id, at(600))
+    repo.updateTask(b4.id, { status: 'blocked' })
+    assert.equal(repo.queueEnd(b4.id, at(610)).queue.blockedStreak, 2)
+
+    q = repo.queueStop('time limit reached', at(700))
+    assert.equal(q.status, 'stopped')
+    assert.equal(q.stoppedReason, 'time limit reached')
+    assert.equal(q.alive, false)
+    assert.equal(repo.queueHeartbeat(at(710)).status, 'stopped') // heartbeats don't revive it
+    assert.equal(repo.queueStart(0.5, { now: at(720) }).blockedStreak, 0) // fresh start resets
+    repo.queueStop('test done', at(730))
+    // Deleting the current task doesn't break the status
+    repo.queueBegin(b4.id, at(740))
+    repo.deleteTask(b4.id)
+    assert.equal(repo.getQueueStatus(at(750)).currentTaskId, null)
+    repo.queueStop('test done', at(760))
+  }
 
   otherDb.close()
   db.close()

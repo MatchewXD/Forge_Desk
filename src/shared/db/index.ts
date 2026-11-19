@@ -4,4 +4,10 @@ export * from './model.ts'
 export * from './dates.ts'
 export { openDatabase, defaultDbPath, dataVersion } from './connection.ts'
 export { SCHEMA_VERSION } from './schema.ts'
-export { TaskRepository, TaskError, normalizeRepoPath } from './repository.ts'
+export {
+  TaskRepository,
+  TaskError,
+  normalizeRepoPath,
+  QUEUE_STALE_SECONDS,
+  QUEUE_STALE_RUNNING_SECONDS
+} from './repository.ts'

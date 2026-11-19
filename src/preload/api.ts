@@ -3,6 +3,7 @@
 import type {
   Assignee,
   Note,
+  QueueStatus,
   CreateTaskInput,
   Task,
   TaskNode,
@@ -26,6 +27,7 @@ export interface ForgeApi {
   addNote(taskId: number, text: string, author?: Assignee): Promise<Note>
   deleteTask(id: number): Promise<void>
   dbPath(): Promise<string>
+  getQueueStatus(): Promise<QueueStatus>
   /** Fires when the database is changed by another process (e.g. the MCP server). */
   onExternalChange(cb: () => void): () => void
 }
@@ -43,5 +45,6 @@ export const CHANNELS = {
   addNote: 'notes:add',
   deleteTask: 'tasks:delete',
   dbPath: 'app:dbPath',
+  getQueueStatus: 'queue:status',
   dbChanged: 'db:changed'
 } as const

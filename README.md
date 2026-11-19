@@ -12,6 +12,7 @@ npm install
 npm run dev        # launch the app with hot reload
 npm run test:db    # smoke-test the shared database layer
 npm run test:mcp   # end-to-end test of the MCP server
+npm run test:queue # end-to-end test of the /work-queue runner
 npm run typecheck
 ```
 
@@ -25,7 +26,7 @@ Then run `dist\Forge-Desk-Setup-<version>.exe`. It installs for your user only (
 
 ## MCP server (let Claude manage your tasks)
 
-`src/mcp/server.ts` exposes `list_tasks`, `get_task`, `create_task`, `update_task`, `move_task`, `complete_task` and `get_today` over stdio, against the same database as the app. Changes appear in the running app within ~2 seconds.
+`src/mcp/server.ts` exposes `list_tasks`, `get_task`, `create_task`, `update_task`, `move_task`, `complete_task`, `add_note`, `list_notes`, `get_today`, `get_queue_status` and `set_queue_paused` over stdio, against the same database as the app. Changes appear in the running app within ~2 seconds.
 
 - **Claude Code:** register it once at user scope so it's available in every repo:
   `claude mcp add --scope user forge-desk -e FORGE_DESK_AGENT=claude-code -- node E:/Coding/Forge_Desk/src/mcp/server.ts`
@@ -46,8 +47,19 @@ Data is stored in `%APPDATA%\ForgeDesk\forge-desk.db` (override with the `FORGE_
 
 ## Handing work to Claude Code
 
-0. One-time setup: `npm run install:next-task` (installs `/next-task` for all repos), register the MCP server at user scope (above), and in Forge Desk set the **Repo path** of each project you want Claude Code to work on (select the project, detail panel). The repo needs a `CLAUDE.md` that names its build/test commands.
+0. One-time setup: `npm run install:commands` (installs `/next-task` and `/work-queue` for all repos), register the MCP server at user scope (above), and in Forge Desk set the **Repo path** of each project you want Claude Code to work on (select the project, detail panel). The repo needs a `CLAUDE.md` that names its build/test commands.
 1. In Forge Desk, set an item's **Assignee** to *Claude Code* and write the spec in its description and notes.
 2. In Claude Code, in that project's repo, run `/next-task` (or `/next-task <id>`). It needs a clean working tree.
 3. Claude builds the highest-priority item on a `claude/task-<id>-…` branch, runs the tests, commits, writes a report note on the item and sets it to **Review**.
 4. Read the note in the detail panel, check the branch, then mark the item done, or add a note and set it back to *To do*.
+
+### Work queue mode (hands-off)
+
+Let a Claude Code session pick up queued work by itself while you only talk to Claude in chat:
+
+1. Open a terminal in the folder that contains all your linked repos (`E:\Coding`) and start Claude Code there, with Remote Control if you want to watch it from your phone: `claude --remote-control "Work queue"`.
+2. Run `/work-queue` (4 hours) or `/work-queue 8` (max 12).
+3. Anything assigned to *Claude Code* under a project with a Repo path is picked up automatically, highest priority first, one at a time, each in a fresh subagent following `/next-task`. Finished items land in **Review** with a report note.
+4. The sidebar badge in Forge Desk shows whether the queue is waiting, working, paused, stopped or not responding. Claude in chat can check it (`get_queue_status`) and pause/resume it (`set_queue_paused`).
+
+It never pushes or merges. It skips (blocks with a note) tasks whose repo has uncommitted changes, and stops after the time limit or after 3 tasks in a row end blocked.

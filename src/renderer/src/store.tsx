@@ -2,6 +2,7 @@ import { createContext, useCallback, useContext, useEffect, useRef, useState } f
 import type {
   Assignee,
   CreateTaskInput,
+  QueueStatus,
   Note,
   Task,
   TaskNode,
@@ -29,6 +30,8 @@ export interface ForgeData {
   setAssigneeFilter: (f: AssigneeFilter) => void
   /** Bumps on every data refresh (incl. external changes) so per-item fetches can follow. */
   version: number
+  /** /work-queue runner status (null until first load) */
+  queue: QueueStatus | null
   listNotes: (taskId: number) => Promise<Note[]>
   addNote: (taskId: number, text: string) => Promise<boolean>
   /** Completed archive tree: done items + recurring completion logs, open ancestors as context. */
@@ -57,6 +60,7 @@ export function useForgeData(): ForgeData {
   const [today, setToday] = useState<TodayView | null>(null)
   const [loaded, setLoaded] = useState(false)
   const [version, setVersion] = useState(0)
+  const [queue, setQueue] = useState<QueueStatus | null>(null)
   const [assigneeFilter, setAssigneeFilterState] = useState<AssigneeFilter>(() => {
     try {
       return (localStorage.getItem('forge:assigneeFilter') as AssigneeFilter | null) ?? 'all'
@@ -87,15 +91,17 @@ export function useForgeData(): ForgeData {
   const refresh = useCallback(async () => {
     const mine = ++seq.current
     try {
-      const [t, c, d] = await Promise.all([
+      const [t, c, d, q] = await Promise.all([
         api.getTree({ view: 'active', assignee: assigneeFilter === 'all' ? undefined : assigneeFilter }),
         api.getTree({ view: 'completed' }),
-        api.getToday(toLocalDateString())
+        api.getToday(toLocalDateString()),
+        api.getQueueStatus()
       ])
       if (mine !== seq.current) return // a newer refresh superseded this one
       setTree(t)
       setCompleted(c)
       setToday(d)
+      setQueue(q)
       setLoaded(true)
       setVersion((v) => v + 1)
     } catch (e) {
@@ -114,6 +120,17 @@ export function useForgeData(): ForgeData {
       window.removeEventListener('focus', onFocus)
     }
   }, [refresh])
+
+  // Queue liveness is time-based: if the runner dies nothing writes to the DB, so re-check on a timer.
+  useEffect(() => {
+    const id = setInterval(() => {
+      api
+        .getQueueStatus()
+        .then(setQueue)
+        .catch(() => undefined)
+    }, 30_000)
+    return () => clearInterval(id)
+  }, [])
 
   const run = useCallback(
     async <T,>(fn: () => Promise<T>): Promise<T | null> => {
@@ -153,6 +170,7 @@ export function useForgeData(): ForgeData {
 
   return {
     tree,
+    queue,
     assigneeFilter,
     setAssigneeFilter,
     version,

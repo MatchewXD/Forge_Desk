@@ -82,6 +82,23 @@ const MIGRATIONS: string[] = [
   // 4: local git repo of a project, so /next-task can find "this repo's" work.
   `
   ALTER TABLE tasks ADD COLUMN repo_path TEXT;
+  `,
+  // 5: state of the /work-queue runner (a single row, id = 1).
+  `
+  CREATE TABLE queue_state (
+    id               INTEGER PRIMARY KEY CHECK (id = 1),
+    status           TEXT NOT NULL DEFAULT 'stopped'
+                     CHECK (status IN ('running','idle','paused','stopped')),
+    paused           INTEGER NOT NULL DEFAULT 0,
+    current_task_id  INTEGER REFERENCES tasks(id) ON DELETE SET NULL,
+    started_at       TEXT,
+    ends_at          TEXT,
+    heartbeat_at     TEXT,
+    stopped_reason   TEXT,
+    blocked_streak   INTEGER NOT NULL DEFAULT 0,
+    updated_at       TEXT
+  );
+  INSERT INTO queue_state (id) VALUES (1);
   `
 ]
 

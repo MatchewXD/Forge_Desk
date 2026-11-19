@@ -1,0 +1,173 @@
+// End-to-end test of the /work-queue runner script (scripts/queue.ts), the way the Claude Code
+// session drives it, against throwaway git repos and a temp DB:
+//   npm run test:queue
+// Covers: empty queue, a task queued while waiting, priority across two projects, a dirty repo,
+// a repo outside the session folder, pause/resume, 3 blocked in a row, and the time limit.
+import assert from 'node:assert/strict'
+import { execFile, execFileSync } from 'node:child_process'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+import { promisify } from 'node:util'
+import { TaskRepository, openDatabase } from '../src/shared/db/index.ts'
+
+const run = promisify(execFile)
+const QUEUE = resolve(import.meta.dirname, 'queue.ts')
+const root = mkdtempSync(join(tmpdir(), 'forge-queue-'))
+const session = join(root, 'Coding') // the folder /work-queue is started from
+const outside = join(root, 'Elsewhere')
+const dbPath = join(root, 'queue.db')
+const env = { ...process.env, FORGE_DESK_DB: dbPath, FORGE_DESK_QUEUE_POLL_SECONDS: '1' }
+
+const git = (cwd: string, ...a: string[]): string => execFileSync('git', a, { cwd, encoding: 'utf8' })
+function makeRepo(dir: string): string {
+  mkdirSync(dir, { recursive: true })
+  git(dir, 'init', '-q', '-b', 'main')
+  writeFileSync(join(dir, 'README.md'), '# test\n')
+  git(dir, 'add', '-A')
+  git(dir, '-c', 'user.name=t', '-c', 'user.email=t@example.com', 'commit', '-q', '-m', 'init')
+  return dir
+}
+/** Run the runner like the session does; errors exit 1 but still print one JSON line. */
+async function q(...a: string[]): Promise<any> {
+  let stdout: string
+  try {
+    stdout = (await run(process.execPath, [QUEUE, ...a], { cwd: session, env })).stdout
+  } catch (err) {
+    stdout = (err as { stdout?: string }).stdout ?? ''
+    if (!stdout.includes('"error"')) throw err
+  }
+  return JSON.parse(stdout.trim().split('\n').pop()!)
+}
+
+const db = openDatabase(dbPath)
+const repo = new TaskRepository(db)
+try {
+  const repoA = makeRepo(join(session, 'alpha'))
+  const repoB = makeRepo(join(session, 'beta'))
+  const repoOut = makeRepo(join(outside, 'gamma'))
+  const v = repo.createTask({ title: 'V' })
+  const pA = repo.createTask({ parentId: v.id, title: 'Alpha', repoPath: repoA })
+  const pB = repo.createTask({ parentId: v.id, title: 'Beta', repoPath: repoB })
+  const pOut = repo.createTask({ parentId: v.id, title: 'Gamma', repoPath: repoOut })
+  const mA = repo.createTask({ parentId: pA.id, title: 'mA' })
+  const mB = repo.createTask({ parentId: pB.id, title: 'mB' })
+  const mOut = repo.createTask({ parentId: pOut.id, title: 'mOut' })
+  const todo = (parentId: number, title: string, priority: 'low' | 'medium' | 'high' | 'urgent' = 'medium') =>
+    repo.createTask({ parentId, title, assignee: 'claude-code', priority })
+
+  // Start
+  assert.match((await q('start', '--hours', '13')).error, /at most 12/)
+  const started = await q('start', '--hours', '1')
+  assert.equal(started.event, 'started')
+  assert.match((await q('start')).error, /already idle/) // one runner at a time
+
+  // Empty queue: wait returns keep-waiting after max-seconds, status idle
+  let w = await q('wait', '--max-seconds', '2')
+  assert.equal(w.event, 'keep-waiting')
+  assert.equal(w.status, 'idle')
+
+  // Task queued WHILE waiting: wait returns it within a poll or two
+  const pending = q('wait', '--max-seconds', '20')
+  await new Promise((r) => setTimeout(r, 1500))
+  const t1 = todo(mA.id, 'queued while waiting')
+  const t0 = Date.now()
+  w = await pending
+  assert.equal(w.event, 'task')
+  assert.equal(w.taskId, t1.id)
+  assert.equal(w.project, 'Alpha')
+  assert.equal(w.repo.toLowerCase(), repoA.replace(/\\/g, '/').toLowerCase())
+  assert.ok(Date.now() - t0 < 5000, 'picked up within a few seconds')
+  assert.equal(repo.getQueueStatus().status, 'running')
+  assert.equal(repo.getQueueStatus().currentTaskId, t1.id)
+  repo.updateTask(t1.id, { status: 'review' }) // (the subagent's job)
+  let d = await q('done', String(t1.id))
+  assert.deepEqual([d.taskStatus, d.next, d.blockedStreak], ['review', 'wait', 0])
+  assert.equal(repo.getQueueStatus().status, 'idle')
+
+  // Dirty repo: its higher-priority task is blocked with a note; the next task is picked instead
+  writeFileSync(join(repoB, 'wip.txt'), 'uncommitted\n')
+  const dirtyTask = todo(mB.id, 'in dirty repo', 'urgent')
+  const cleanTask = todo(mA.id, 'in clean repo', 'low')
+  w = await q('wait', '--max-seconds', '5')
+  assert.equal(w.event, 'task')
+  assert.equal(w.taskId, cleanTask.id)
+  assert.equal(w.skipped.length, 1)
+  assert.equal(w.skipped[0].taskId, dirtyTask.id)
+  assert.match(w.skipped[0].reason, /uncommitted changes \(wip\.txt\)/)
+  assert.equal(repo.getTask(dirtyTask.id)!.status, 'blocked')
+  assert.match(repo.listNotes(dirtyTask.id)[0].text, /^Blocked by \/work-queue: .*uncommitted changes/)
+  assert.equal(repo.listNotes(dirtyTask.id)[0].author, 'claude-code')
+  repo.updateTask(cleanTask.id, { status: 'review' })
+  d = await q('done', String(cleanTask.id))
+  assert.equal(d.blockedStreak, 0) // a success resets the streak
+
+  // A run that ends without handing back (still todo/in_progress) is blocked by `done`,
+  // so `wait` doesn't hand out the same task again
+  const stuck = todo(mA.id, 'subagent gave up', 'urgent')
+  w = await q('wait', '--max-seconds', '5')
+  assert.equal(w.taskId, stuck.id)
+  d = await q('done', String(stuck.id))
+  assert.deepEqual([d.taskStatus, d.blockedStreak, d.next], ['blocked', 1, 'wait'])
+  assert.match(repo.listNotes(stuck.id).at(-1)!.text, /ended without handing back \(status was still todo\)/)
+  w = await q('wait', '--max-seconds', '2')
+  assert.equal(w.event, 'keep-waiting') // not handed out again
+  const ok = todo(mA.id, 'fine one', 'low')
+  w = await q('wait', '--max-seconds', '5')
+  repo.updateTask(ok.id, { status: 'review' })
+  assert.equal((await q('done', String(ok.id))).blockedStreak, 0)
+
+  // `brief` prints the /next-task procedure for subagents
+  const { stdout: brief } = await run(process.execPath, [QUEUE, 'brief'], { cwd: session, env })
+  assert.match(brief, /^---\r?\ndescription: Pick up the top Forge Desk item/)
+  assert.match(brief, /# \/next-task/)
+
+  // Pause: a ready task is NOT picked up while paused; resume picks it up
+  repo.setQueuePaused(true)
+  const afterPause = todo(mA.id, 'after pause', 'high')
+  w = await q('wait', '--max-seconds', '3')
+  assert.equal(w.event, 'keep-waiting')
+  assert.equal(w.status, 'paused')
+  assert.equal(repo.getQueueStatus().status, 'paused')
+  assert.equal(repo.getTask(afterPause.id)!.status, 'todo')
+  repo.setQueuePaused(false)
+  w = await q('wait', '--max-seconds', '5')
+  assert.equal(w.taskId, afterPause.id)
+  repo.updateTask(afterPause.id, { status: 'review' })
+  await q('done', String(afterPause.id))
+
+  // 3 blocked in a row => stop: outside-folder repo, dirty repo, then a task the "subagent" blocks
+  const outTask = todo(mOut.id, 'outside the session folder', 'urgent')
+  const dirty2 = todo(mB.id, 'dirty again', 'high')
+  const lastOne = todo(mA.id, 'ends blocked', 'medium')
+  w = await q('wait', '--max-seconds', '5')
+  assert.equal(w.event, 'task')
+  assert.equal(w.taskId, lastOne.id)
+  assert.deepEqual(w.skipped.map((s: any) => s.taskId), [outTask.id, dirty2.id])
+  assert.match(w.skipped[0].reason, /outside the work-queue session's folder/)
+  repo.updateTask(lastOne.id, { status: 'blocked' })
+  d = await q('done', String(lastOne.id))
+  assert.deepEqual([d.blockedStreak, d.next], [3, 'stop'])
+  assert.match(d.reason, /3 tasks in a row ended blocked/)
+  let st = await q('status')
+  assert.equal(st.status, 'stopped')
+  assert.equal(st.alive, false)
+  w = await q('wait', '--max-seconds', '2')
+  assert.equal(w.event, 'stopped') // a stopped queue never hands out work
+
+  // Time limit: a ~1s session stops by itself, even with work available
+  rmSync(join(repoB, 'wip.txt'))
+  repo.updateTask(dirty2.id, { status: 'todo' })
+  await q('start', '--hours', String(1 / 3600))
+  await new Promise((r) => setTimeout(r, 1200))
+  w = await q('wait', '--max-seconds', '5')
+  assert.deepEqual([w.event, w.reason], ['stopped', 'time limit reached'])
+  assert.equal(repo.getTask(dirty2.id)!.status, 'todo') // not picked up after the limit
+  st = await q('status')
+  assert.equal(st.stoppedReason, 'time limit reached')
+
+  console.log('queue-smoke: all checks passed')
+} finally {
+  db.close()
+  rmSync(root, { recursive: true, force: true })
+}

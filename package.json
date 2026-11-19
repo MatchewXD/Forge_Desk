@@ -14,7 +14,11 @@
     "mcp": "node src/mcp/server.ts",
     "test:mcp": "node scripts/mcp-smoke.ts",
     "dist": "npm run build && electron-builder --win",
-    "install:next-task": "node scripts/install-next-task.ts"
+    "install:next-task": "node scripts/install-commands.ts",
+    "queue": "node scripts/queue.ts",
+    "queue:wait": "node scripts/queue.ts wait",
+    "install:commands": "node scripts/install-commands.ts",
+    "test:queue": "node scripts/queue-smoke.ts"
   },
   "devDependencies": {
     "@types/node": "^26.6.6",

@@ -20,6 +20,7 @@ const api: ForgeApi = {
   addNote: (taskId, text, author) => call(CHANNELS.addNote, taskId, text, author),
   deleteTask: (id) => call(CHANNELS.deleteTask, id),
   dbPath: () => call(CHANNELS.dbPath),
+  getQueueStatus: () => call(CHANNELS.getQueueStatus),
   onExternalChange: (cb) => {
     const listener = (): void => cb()
     ipcRenderer.on(CHANNELS.dbChanged, listener)

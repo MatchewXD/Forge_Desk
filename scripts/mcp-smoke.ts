@@ -37,11 +37,13 @@ try {
     'add_note',
     'complete_task',
     'create_task',
+    'get_queue_status',
     'get_task',
     'get_today',
     'list_notes',
     'list_tasks',
     'move_task',
+    'set_queue_paused',
     'update_task'
   ])
 
@@ -136,6 +138,15 @@ try {
   assert.ok(scoped.length > 0 && scoped.every((t: any) => t.assignee === 'me'))
   assert.deepEqual(await call('list_tasks', { under_id: proj2.id }), [])
   assert.equal((await call('update_task', { id: proj2.id, repo_path: null })).repoPath, null)
+
+  // Work-queue status + pause/resume (the runner itself is driven by scripts/queue.ts)
+  let qs = await call('get_queue_status')
+  assert.equal(qs.status, 'stopped')
+  assert.equal(qs.alive, false)
+  qs = await call('set_queue_paused', { paused: true })
+  assert.equal(qs.paused, true)
+  assert.equal(qs.status, 'stopped') // pausing can't start a stopped runner
+  assert.equal((await call('set_queue_paused', { paused: false })).paused, false)
 
   // Repository rules surface as tool errors
   await assert.rejects(call('create_task', { title: 'Bad', parent_id: vision.id, level: 'task' }), /must be a project/)

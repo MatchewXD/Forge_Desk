@@ -162,6 +162,42 @@ export interface UpdateTaskInput {
   repoPath?: string | null
 }
 
+/** /work-queue runner state. 'running' = working on a task, 'idle' = waiting for one. */
+export const QUEUE_STATUSES = ['running', 'idle', 'paused', 'stopped'] as const
+export type QueueStatusValue = (typeof QUEUE_STATUSES)[number]
+
+/** Longest /work-queue session, in hours. */
+export const QUEUE_MAX_HOURS = 12
+
+export interface QueueStatus {
+  status: QueueStatusValue
+  /** Pause requested (via set_queue_paused). Takes effect between tasks. */
+  paused: boolean
+  currentTaskId: number | null
+  currentTaskTitle: string | null
+  startedAt: string | null
+  /** When the session stops taking new tasks */
+  endsAt: string | null
+  heartbeatAt: string | null
+  heartbeatAgeSeconds: number | null
+  /**
+   * False when stopped, or when the runner has gone quiet for too long (no heartbeat for
+   * QUEUE_STALE_SECONDS while waiting, or QUEUE_STALE_RUNNING_SECONDS while on a task) —
+   * e.g. the Claude Code session was closed.
+   */
+  alive: boolean
+  stoppedReason: string | null
+  /** Tasks in a row that ended blocked; the runner stops at 3 */
+  blockedStreak: number
+}
+
+/** A queue pick: the task plus the project (and repo) it belongs to. */
+export interface QueuePick {
+  task: Task
+  project: Task
+  repoPath: string
+}
+
 export interface ListTasksFilter {
   parentId?: number | null
   level?: Level

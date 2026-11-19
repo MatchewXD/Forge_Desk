@@ -1,5 +1,6 @@
 // Same art as the window/taskbar icon (build/icon.ico), so the app has one logo.
 import appIcon from '../../../../build/icon.png'
+import { QueueBadge } from './QueueBadge'
 
 export type View = 'today' | 'tasks' | 'completed'
 
@@ -65,7 +66,10 @@ export function Sidebar(props: {
           )
         })}
       </nav>
-      <div className="sidebar-footer">v0.1 · Phase 1</div>
+      <div className="sidebar-bottom">
+        <QueueBadge />
+        <div className="sidebar-footer">v0.1 · Phase 1</div>
+      </div>
     </aside>
   )
 }
