@@ -16,6 +16,7 @@ import {
   openDatabase
 } from '../shared/db/index.ts'
 import { WebsiteTaskboardService, type WebsiteConfig } from '../shared/website/index.ts'
+import { BriefService } from '../shared/brief/index.ts'
 import { CHANNELS, type IpcResult } from '../preload/api'
 import { registerAssetScheme, setupAssets } from './assets'
 // Multi-size .ico (16-256px) used for the window and taskbar; `?asset` copies it next to the
@@ -27,6 +28,7 @@ let repo: TaskRepository
 let watch: WatchRepository
 let mainWindow: BrowserWindow | null = null
 let website: WebsiteTaskboardService
+let brief: BriefService
 
 // The forge-asset:// scheme (asset files + thumbnails) must be registered before 'ready'.
 registerAssetScheme()
@@ -97,6 +99,9 @@ function registerIpc(dbPath: string): void {
     watch.addChannelFromInput(input, { hideShorts })
   )
   handle(CHANNELS.checkWatchFeeds, () => checkWatchFeeds())
+  // Brief ("Since you were last here"): cards built in src/shared/brief, last visit kept in app_settings.
+  handle(CHANNELS.getBrief, (lastSeenAt?: string | null) => brief.getBrief({ lastSeenAt }))
+  handle(CHANNELS.markBriefSeen, () => brief.markSeen())
 }
 
 /**
@@ -158,6 +163,7 @@ app.whenReady().then(() => {
   repo = new TaskRepository(db)
   website = new WebsiteTaskboardService()
   watch = new WatchRepository(db)
+  brief = new BriefService(db, { tasks: repo, watch, website })
   registerIpc(dbPath)
   setupAssets({
     assets: new AssetRepository(db),

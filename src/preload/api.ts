@@ -24,6 +24,7 @@ import type {
   WatchVideo
 } from '../shared/db/model.ts'
 import type { WebsiteConfig, WebsiteTaskboard } from '../shared/website/model.ts'
+import type { Brief } from '../shared/brief/model.ts'
 
 export type IpcResult<T> = { ok: true; data: T } | { ok: false; error: string }
 
@@ -56,6 +57,13 @@ export interface ForgeApi {
   setWatchHideShorts(channelId: string, hide: boolean): Promise<WatchChannel>
   /** Check every channel's feed now (also runs on start and on a timer in the main process). */
   checkWatchFeeds(): Promise<WatchCheckResult>
+  /**
+   * The Brief ("Since you were last here"). lastSeenAt: the visit to compare against; omit it to use
+   * the stored last visit (the page passes the value it opened with, so cards don't vanish while open).
+   */
+  getBrief(lastSeenAt?: string | null): Promise<Brief>
+  /** Record a visit now (opening the Brief, or "Mark all seen"); returns the stored time. */
+  markBriefSeen(): Promise<string>
   /** Fires when the database is changed by another process (e.g. the MCP server). */
   onExternalChange(cb: () => void): () => void
   assets: AssetsApi
@@ -107,6 +115,8 @@ export const CHANNELS = {
   removeWatchChannel: 'watch:removeChannel',
   setWatchHideShorts: 'watch:setHideShorts',
   checkWatchFeeds: 'watch:check',
+  getBrief: 'brief:get',
+  markBriefSeen: 'brief:markSeen',
   dbChanged: 'db:changed',
   assetsSearch: 'assets:search',
   assetsGet: 'assets:get',

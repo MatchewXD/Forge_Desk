@@ -2,7 +2,8 @@
 import appIcon from '../../../../build/icon.png'
 import { QueueBadge } from './QueueBadge'
 
-export type View = 'today' | 'tasks' | 'board' | 'timeline' | 'completed' | 'assets' | 'website' | 'watch'
+export const VIEWS = ['brief', 'today', 'tasks', 'board', 'timeline', 'completed', 'assets', 'website', 'watch'] as const
+export type View = (typeof VIEWS)[number]
 
 interface NavItem {
   id: View
@@ -18,6 +19,7 @@ const icon = (d: string): React.JSX.Element => (
 )
 
 const NAV: NavItem[] = [
+  { id: 'brief', label: 'Brief', icon: icon('M5 4h14v16H5zM8 8h8M8 12h8M8 16h5') },
   { id: 'today', label: 'Today', icon: icon('M12 3v2M12 19v2M4.2 4.2l1.4 1.4M18.4 18.4l1.4 1.4M3 12h2M19 12h2M4.2 19.8l1.4-1.4M18.4 5.6l1.4-1.4M12 8a4 4 0 100 8 4 4 0 000-8z') },
   { id: 'tasks', label: 'Tasks', icon: icon('M4 5h4M4 12h4M4 19h4M11 5h9M14 12h6M14 19h6M8 5v14') },
   { id: 'completed', label: 'Completed', icon: icon('M20 12a8 8 0 11-16 0 8 8 0 0116 0zM8.5 12.5l2.4 2.3 4.6-5') },

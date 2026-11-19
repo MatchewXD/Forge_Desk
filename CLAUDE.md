@@ -17,6 +17,7 @@ A personal Windows desktop app for managing all of my projects in one place: lon
 - `npm run test:db` — smoke-test the shared DB layer in plain Node against a temp database
 - `npm run test:assets` — AI asset library test (scanner, the "Explicit" hard block, prompt import, search, metadata, read-only check) in plain Node against a temp database and a temp folder tree
 - `npm run test:watch` — Watch List: feed/URL parsing and `WatchRepository` rules against a temp database and a fake fetch (no network)
+- `npm run test:brief` — Brief: every card's rules, last-visit bookkeeping, the website timeout and error isolation, against a temp database and a fake website source (no network)
 - `npm run test:mcp` — end-to-end test of the MCP server over stdio (spawns it, calls every tool) against a temp database
 - `npm run test:website` — tests the read-only website taskboard module (config validation, summary, GET-only requests, cache/offline) with a fake fetch; never contacts the real site
 - `npm run mcp` — run the MCP server on stdio (normally launched by Claude, not by hand)
@@ -49,13 +50,18 @@ src/
     taskboard.ts    Pure: config validation (public key only), PostgREST GET paths, buildTaskboard()
     service.ts      WebsiteTaskboardService: config + cache files, GET-only fetch, rate limit, offline
     index.ts        Public entry point (Node-only: node:fs)
-  mcp/server.ts     MCP server (stdio). Sixteen tools, thin wrappers over TaskRepository / AssetRepository /
-                    WatchRepository / WebsiteTaskboardService
+  shared/brief/     The Brief ("Since you were last here") — NO Electron or React imports
+    model.ts        Types, timeAgo(), briefToText(). Renderer-safe.
+    cards.ts        One BriefCardProvider per card + BRIEF_CARDS (page order). Add new cards here.
+    service.ts      BriefService: builds the cards, last visit in app_settings (`brief.lastSeenAt`)
+    index.ts        Public entry point (Node-only)
+  mcp/server.ts     MCP server (stdio). Seventeen tools, thin wrappers over TaskRepository / AssetRepository /
+                    WatchRepository / WebsiteTaskboardService / BriefService
   main/             Electron main process: window, IPC handlers -> repositories, external-change watcher,
                     Watch List feed timer; assets.ts = forge-asset:// protocol, thumbnail cache, asset file
                     watcher, asset IPC
   preload/          contextBridge exposing a typed `window.forge` API
-  renderer/         React UI (sidebar, Tasks tree, Today screen, Board, Timeline, Completed archive, AI Assets,
+  renderer/         React UI (sidebar, Brief (landing page), Tasks tree, Today screen, Board, Timeline, Completed archive, AI Assets,
                     Website page, Watch List, detail panel)
 scripts/            Node scripts run directly with Node's type stripping: tests (*-smoke.ts), queue.ts
                     (the /work-queue runner), install-commands.ts, make-icon.py
@@ -75,8 +81,8 @@ electron-builder.yml  Windows installer config (NSIS, per-user) — `npm run dis
 
 - **All business rules live in `TaskRepository`** (assets: `AssetRepository`; Watch List: `WatchRepository`), never in IPC handlers or UI. The app and the MCP server must behave identically, so anything both need goes in `src/shared/db`.
 - `src/shared/db` uses only erasable TypeScript (no enums, no parameter properties, no namespaces) and `.ts` extensions on relative imports, so it runs directly under `node` with type stripping as well as through Vite.
-- The renderer may import **only** `db/model.ts`, `db/dates.ts`, `db/board.ts`, `db/timeline.ts` and `website/model.ts` from shared (types/pure helpers; each must also be listed in `tsconfig.web.json`). Never import an `index.ts`, `repository.ts`, `assets.ts` or `service.ts` into renderer code.
-- `src/shared/website` follows the same erasable-TypeScript / `.ts`-import rules. It is **strictly read-only** towards the site: GET requests to `/rest/v1/` only, `apikey` header only (no Bearer), and only a public anon / `sb_publishable_` key is accepted.
+- The renderer may import **only** `db/model.ts`, `db/dates.ts`, `db/board.ts`, `db/timeline.ts`, `website/model.ts` and `brief/model.ts` from shared (types/pure helpers; each must also be listed in `tsconfig.web.json`). Never import an `index.ts`, `repository.ts`, `assets.ts` or `service.ts` into renderer code.
+- `src/shared/website` and `src/shared/brief` follow the same erasable-TypeScript / `.ts`-import rules. The website module is **strictly read-only** towards the site: GET requests to `/rest/v1/` only, `apikey` header only (no Bearer), and only a public anon / `sb_publishable_` key is accepted.
 - Deadlines are local calendar dates stored as `YYYY-MM-DD` text. Timestamps (`created_at`, etc.) are ISO strings.
 - Schema changes: append a new migration to `schema.ts`; never edit a shipped one.
 
@@ -160,6 +166,7 @@ Tools (thin wrappers over `TaskRepository` — no logic of their own; tool args 
 - `mark_watched` — `video_ids` → watched (`unwatched: true` puts them back)
 - `get_queue_status` — the `/work-queue` runner: status, current task, heartbeat age, `alive`, end time, stop reason
 - `get_website_taskboard` — read-only togetherforge.net taskboard: summary, per-project/category progress, recent activity, open tasks (`refresh`, `recent_limit`, `open_task_limit`); see Phase 1.10
+- `get_brief` — the Brief (same cards as the app's landing page) since the last visit, or `since`; `text` is a plain-text version; read-only unless `mark_seen: true` (records a visit, like "Mark all seen")
 - `set_queue_paused` — pause/resume the runner (takes effect between tasks; can't start a stopped one)
 - `search_assets` — search the AI asset library (text / kind / folder / tag / project_id / from / to / sort / limit / offset; `rescan: true` refreshes the index from disk first)
 - `update_asset` — set tags (or add_tags / remove_tags), prompt, tool, project_id (a project-level item; null unlinks), notes
@@ -187,7 +194,7 @@ Registration:
 ### Phase 1.7 — Claude Code handoff (done)
 Queue work for Claude Code from the app, have it built on a branch, review the result.
 1. In Forge Desk, create an item, set **Assignee: Claude Code**, write the spec in the description (and notes).
-2. In Claude Code, in the project's repo (see Phase 1.8), run **`/next-task`** (or `/next-task <id>`). It needs the `forge-desk` MCP server enabled and a clean working tree. It picks the highest-priority `todo` item assigned to `claude-code` (then earliest deadline, then lowest id), sets it `in_progress`, implements it on `claude/task-<id>-<slug>` from `main`, runs the repo's verification commands from its CLAUDE.md (here: typecheck / test:db / test:assets / test:watch / test:mcp / test:queue / test:website / build), commits (no push or merge), adds a report note (what was built, branch and commit, how to test, what needs the user), and sets the status to `review`. If the spec is unclear or the checks keep failing, it adds a note and sets the status to `blocked` instead. If nothing is queued, it says so and stops.
+2. In Claude Code, in the project's repo (see Phase 1.8), run **`/next-task`** (or `/next-task <id>`). It needs the `forge-desk` MCP server enabled and a clean working tree. It picks the highest-priority `todo` item assigned to `claude-code` (then earliest deadline, then lowest id), sets it `in_progress`, implements it on `claude/task-<id>-<slug>` from `main`, runs the repo's verification commands from its CLAUDE.md (here: typecheck / test:db / test:assets / test:watch / test:brief / test:mcp / test:queue / test:website / build), commits (no push or merge), adds a report note (what was built, branch and commit, how to test, what needs the user), and sets the status to `review`. If the spec is unclear or the checks keep failing, it adds a note and sets the status to `blocked` instead. If nothing is queued, it says so and stops.
 3. Review the branch, then mark the item done (or add a note and set it back to `todo`).
 
 Data/UI: `assignee` field and filter (Tasks page), `review` status, append-only notes in the detail panel; MCP `add_note` / `list_notes` and `assignee` on create/update/list.
@@ -236,6 +243,18 @@ Sidebar **Watch List** page: new videos from followed YouTube channels, kept unt
 - **UI (`views/WatchView.tsx`):** cards with thumbnail, title, date, description clamped to 3 lines (Show more), **Mark watched** (toast with Undo); collapsible Recently watched with Undo; **Channels** panel to add (URL/handle + Hide Shorts) / remove channels and toggle Hide Shorts. Links open in the default browser through the window-open handler. Sidebar badge = unwatched count. CSP allows `img-src https://*.ytimg.com` for thumbnails.
 - **MCP:** `get_watch_list`, `mark_watched`. The MCP server doesn't fetch feeds; it reads what the app last stored.
 - Patreon is not supported yet. Its per-user private RSS link (Patreon › Membership › "Get RSS link", podcast-style RSS 2.0) could be added later as a second source type with an RSS 2.0 parser; the link is a secret, so it would need to be stored privately.
+
+### Brief — "Since you were last here" (done)
+Sidebar **Brief** page, the landing page (the app always opens on it): a one-screen summary of what changed since Matt last looked, whatever the time of day. MCP `get_brief` gives Claude in chat the same summary.
+- **Last visit:** `app_settings` key `brief.lastSeenAt` (shared by the app and the MCP server). Opening the page records a visit, but the page keeps comparing against the visit before it (it passes that value to `getBrief`) so cards don't empty out while it's on screen; **Mark all seen** records "now" and the page re-counts from it. No visit yet → the last `BRIEF_FIRST_VISIT_HOURS` (24) hours. Header: "Since you were last here" + `timeAgo()`.
+- **Cards** (`src/shared/brief/cards.ts`, each shown only when it has something; header link opens its page, lines open the item (`taskId`) or the URL; at most `BRIEF_MAX_LINES` (6) lines, then "…and N more"):
+  - **Claude Code** — claude-code items finished (`completed_at` after the visit), waiting in review or blocked (`updated_at` after the visit), blocked first.
+  - **Today's goals** — daily minimums ("Today's 5: Goal: 2 of 5 done", streak, behind pace) plus overdue and due-today items from `getToday()` (not tied to the visit).
+  - **Watch List** — unwatched videos whose `first_seen_at` is after the visit.
+  - **Website** — taskboard activity (claimed / submitted / completed / returned) after the visit, from `WebsiteTaskboardService`'s cache rules; the Brief waits at most 4 s for it, else skips the card.
+  - Calendar, Email, Money and the Go Public countdown are in the spec but those features aren't on this branch yet; each becomes one more provider.
+- **Adding a card:** write a `BriefCardProvider` (`id`, `title`, `build(ctx)` → card or null; read only), add any new data source to `BriefContext` / `BriefService.getBrief()`, list it in `BRIEF_CARDS`, test it in `scripts/brief-smoke.ts`. The page renders every card generically; `page` must be a sidebar view id (`VIEWS` in `Sidebar.tsx`). A provider that throws shows as an error card instead of breaking the Brief. Cards with amounts the user may want hidden set `sensitive` (for the Money card's blur setting).
+- **UI** (`views/BriefView.tsx`): responsive card grid, each card collapsible (remembered in localStorage `forge:briefCollapsed`); reloads on every data change.
 
 ### Phase 2 — Kanban + timeline views
 **Board (done)** — sidebar **Board** page (`src/renderer/src/views/BoardView.tsx`, model in `src/shared/db/board.ts`):

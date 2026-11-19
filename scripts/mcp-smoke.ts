@@ -45,6 +45,7 @@ try {
     'add_note',
     'complete_task',
     'create_task',
+    'get_brief',
     'get_queue_status',
     'get_task',
     'get_today',
@@ -241,6 +242,26 @@ try {
   assert.deepEqual(wl.recentlyWatched.map((v: any) => v.videoId), ['vid1'])
   assert.equal((await call('mark_watched', { video_ids: ['vid1'], unwatched: true }))[0].status, 'unwatched')
   await assert.rejects(call('mark_watched', { video_ids: ['nope'] }), /not on the watch list/)
+
+  // Brief: same cards as the app; read-only unless mark_seen
+  await call('create_task', { title: 'Due for the brief', parent_id: ms1.id, deadline: today })
+  let brief = await call('get_brief')
+  assert.equal(brief.lastSeenAt, null)
+  assert.equal(brief.cards.find((c: any) => c.id === 'today').summary, '1 due today')
+  assert.equal(brief.cards.find((c: any) => c.id === 'watch').summary, '1 new · 1 unwatched')
+  assert.match(brief.text, /^Since you were last here \(first visit\)/)
+  assert.equal(brief.markedSeenAt, undefined)
+  brief = await call('get_brief', { mark_seen: true })
+  assert.equal(brief.lastSeenAt, null)
+  assert.ok(brief.markedSeenAt)
+  const markedAt = brief.markedSeenAt
+  brief = await call('get_brief')
+  assert.equal(brief.lastSeenAt, markedAt)
+  assert.equal(brief.cards.find((c: any) => c.id === 'watch'), undefined, 'nothing new since the visit')
+  assert.ok(brief.cards.some((c: any) => c.id === 'today'), 'due today is not tied to the visit')
+  brief = await call('get_brief', { since: '2000-01-01T00:00:00Z' })
+  assert.equal(brief.since, '2000-01-01T00:00:00Z')
+  await assert.rejects(call('get_brief', { since: 'yesterday' }))
 
   // Repository rules surface as tool errors
   await assert.rejects(call('create_task', { title: 'Bad', parent_id: vision.id, level: 'task' }), /must be a project/)

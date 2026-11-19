@@ -1964,3 +1964,123 @@ input[type='date']::-webkit-calendar-picker-indicator {
   margin: 8px 0 0;
   font-size: 12px;
 }
+
+/* ---------- Brief ("Since you were last here") ---------- */
+
+.brief-scroll {
+  flex: 1;
+  overflow: auto;
+  padding: 18px 32px 40px;
+}
+.brief-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(380px, 1fr));
+  gap: 14px;
+  align-items: start;
+  max-width: 1200px;
+}
+.brief-error {
+  color: var(--danger);
+  margin-bottom: 14px;
+}
+.brief-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  overflow: hidden;
+}
+.brief-card-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px 6px 4px;
+}
+.brief-card:not(.collapsed) .brief-card-head {
+  border-bottom: 1px solid var(--border);
+}
+.brief-toggle {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 6px 8px;
+  background: none;
+  border: 0;
+  text-align: left;
+  cursor: pointer;
+  border-radius: 6px;
+}
+.brief-toggle:hover {
+  background: var(--surface-hover);
+}
+.brief-caret {
+  color: var(--muted);
+  width: 10px;
+  flex-shrink: 0;
+}
+.brief-card-title {
+  font-weight: 600;
+  flex-shrink: 0;
+}
+.brief-card-summary {
+  color: var(--text-2);
+  font-size: 12.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.brief-open {
+  flex-shrink: 0;
+  font-size: 12px;
+  padding: 3px 8px;
+}
+.brief-lines {
+  list-style: none;
+  margin: 0;
+  padding: 4px 0;
+}
+.brief-line {
+  box-shadow: inset 3px 0 0 transparent;
+}
+.brief-line.tone-good { box-shadow: inset 3px 0 0 var(--success); }
+.brief-line.tone-warn { box-shadow: inset 3px 0 0 var(--warning); }
+.brief-line.tone-danger { box-shadow: inset 3px 0 0 var(--danger); }
+.brief-line-link {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  width: 100%;
+  padding: 5px 14px;
+  background: none;
+  border: 0;
+  text-align: left;
+  color: inherit;
+  text-decoration: none;
+}
+button.brief-line-link,
+a.brief-line-link {
+  cursor: pointer;
+}
+button.brief-line-link:hover,
+a.brief-line-link:hover {
+  background: var(--surface-hover);
+}
+.brief-line-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.brief-line-detail {
+  flex-shrink: 0;
+  font-size: 12px;
+  color: var(--muted);
+}
+.brief-line.tone-danger .brief-line-detail { color: var(--danger); }
+.brief-line.tone-good .brief-line-detail { color: var(--success); }
+.brief-line.tone-warn .brief-line-detail { color: var(--warning); }
+.brief-more {
+  padding: 2px 0 4px;
+}
