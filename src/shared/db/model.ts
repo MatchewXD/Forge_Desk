@@ -226,3 +226,71 @@ export function parentLevel(level: Level): Level | null {
   const i = levelIndex(level)
   return i > 0 ? LEVELS[i - 1] : null
 }
+
+// ---------- Watch List (new videos from followed YouTube channels) ----------
+
+/** How many watched videos the "Recently watched" list keeps (for Undo). */
+export const WATCH_RECENT_LIMIT = 20
+/** How often the app re-checks the feeds while it's open. */
+export const WATCH_CHECK_INTERVAL_MINUTES = 45
+
+/** A followed YouTube channel. */
+export interface WatchChannel {
+  id: number
+  /** YouTube channel id (UC...) */
+  channelId: string
+  title: string
+  /** What the user added it as (channel or @handle URL) */
+  url: string
+  hideShorts: boolean
+  addedAt: string
+  lastCheckedAt: string | null
+  /** Error from the last check (e.g. offline), cleared by the next successful one */
+  lastError: string | null
+  /** Unwatched videos from this channel (Shorts excluded when hideShorts) */
+  unwatchedCount: number
+}
+
+/** 'seen' = already out when the channel was added (never listed). */
+export const WATCH_VIDEO_STATUSES = ['seen', 'unwatched', 'watched'] as const
+export type WatchVideoStatus = (typeof WATCH_VIDEO_STATUSES)[number]
+
+export interface WatchVideo {
+  /** YouTube video id */
+  videoId: string
+  channelId: string
+  channelTitle: string
+  title: string
+  description: string
+  url: string
+  thumbnailUrl: string | null
+  publishedAt: string
+  isShort: boolean
+  status: WatchVideoStatus
+  firstSeenAt: string
+  watchedAt: string | null
+}
+
+export interface WatchList {
+  /** Unwatched videos, newest first */
+  unwatched: WatchVideo[]
+  /** Last WATCH_RECENT_LIMIT watched videos, most recently watched first */
+  recentlyWatched: WatchVideo[]
+  channels: WatchChannel[]
+}
+
+export interface AddWatchChannelInput {
+  channelId: string
+  title: string
+  url: string
+  hideShorts?: boolean
+}
+
+/** Result of checking every channel's feed. */
+export interface WatchCheckResult {
+  checkedAt: string
+  /** Videos that became unwatched in this check */
+  newVideos: number
+  /** Per-channel failures (e.g. offline); other channels still update */
+  errors: { channelId: string; title: string; error: string }[]
+}

@@ -21,6 +21,13 @@ const api: ForgeApi = {
   deleteTask: (id) => call(CHANNELS.deleteTask, id),
   dbPath: () => call(CHANNELS.dbPath),
   getQueueStatus: () => call(CHANNELS.getQueueStatus),
+  getWatchList: () => call(CHANNELS.getWatchList),
+  markWatched: (videoId) => call(CHANNELS.markWatched, videoId),
+  markUnwatched: (videoId) => call(CHANNELS.markUnwatched, videoId),
+  addWatchChannel: (input, hideShorts) => call(CHANNELS.addWatchChannel, input, hideShorts),
+  removeWatchChannel: (channelId) => call(CHANNELS.removeWatchChannel, channelId),
+  setWatchHideShorts: (channelId, hide) => call(CHANNELS.setWatchHideShorts, channelId, hide),
+  checkWatchFeeds: () => call(CHANNELS.checkWatchFeeds),
   onExternalChange: (cb) => {
     const listener = (): void => cb()
     ipcRenderer.on(CHANNELS.dbChanged, listener)

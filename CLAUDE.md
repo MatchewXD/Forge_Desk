@@ -15,6 +15,7 @@ A personal Windows desktop app for managing all of my projects in one place: lon
 - `npm run build` — production bundle into `out/`
 - `npm run typecheck` — type-check main/preload/shared and renderer
 - `npm run test:db` — smoke-test the shared DB layer in plain Node against a temp database
+- `npm run test:watch` — Watch List: feed/URL parsing and `WatchRepository` rules against a temp database and a fake fetch (no network)
 - `npm run test:mcp` — end-to-end test of the MCP server over stdio (spawns it, calls every tool) against a temp database
 - `npm run mcp` — run the MCP server on stdio (normally launched by Claude, not by hand)
 - `npm run dist` — build the Windows installer: `dist/Forge-Desk-Setup-<version>.exe` (unpacked app in `dist/win-unpacked/`)
@@ -33,11 +34,14 @@ src/
     schema.ts       Migrations, keyed off PRAGMA user_version
     connection.ts   openDatabase(), defaultDbPath() (WAL + busy_timeout for multi-process use)
     repository.ts   TaskRepository: all reads/writes and business rules
+    watch-feed.ts   Watch List: parse channel URL/@handle, resolve channel id, fetch + parse YouTube RSS
+    watch-repository.ts  WatchRepository: Watch List reads/writes and rules (+ async feed checks)
     index.ts        Public entry point (Node-only: pulls in node:sqlite)
-  mcp/server.ts     MCP server (stdio). Eleven tools, each a thin wrapper over TaskRepository
-  main/             Electron main process: window, IPC handlers -> TaskRepository, external-change watcher
+  mcp/server.ts     MCP server (stdio). Thirteen tools, each a thin wrapper over TaskRepository / WatchRepository
+  main/             Electron main process: window, IPC handlers -> repositories, external-change watcher,
+                    Watch List feed timer
   preload/          contextBridge exposing a typed `window.forge` API
-  renderer/         React UI (sidebar, Tasks tree, Today screen, Completed archive, detail panel)
+  renderer/         React UI (sidebar, Tasks tree, Today screen, Completed archive, Watch List, detail panel)
 scripts/            Node scripts run directly with Node's type stripping: tests (*-smoke.ts), queue.ts
                     (the /work-queue runner), install-commands.ts, make-icon.py
 tools/claude-code/  Source of the user-level /next-task and /work-queue commands (installed to
@@ -54,7 +58,7 @@ electron-builder.yml  Windows installer config (NSIS, per-user) — `npm run dis
 
 ## Conventions
 
-- **All business rules live in `TaskRepository`**, never in IPC handlers or UI. The app and the MCP server must behave identically, so anything both need goes in `src/shared/db`.
+- **All business rules live in `TaskRepository`** (Watch List: `WatchRepository`), never in IPC handlers or UI. The app and the MCP server must behave identically, so anything both need goes in `src/shared/db`.
 - `src/shared/db` uses only erasable TypeScript (no enums, no parameter properties, no namespaces) and `.ts` extensions on relative imports, so it runs directly under `node` with type stripping as well as through Vite.
 - The renderer may import **only** `model.ts` and `dates.ts` from shared (types/pure helpers). Never import `index.ts`/`repository.ts` into renderer code.
 - Deadlines are local calendar dates stored as `YYYY-MM-DD` text. Timestamps (`created_at`, etc.) are ISO strings.
@@ -78,7 +82,7 @@ Every item has: `title`, `description`, `status` (`todo` / `in_progress` / `bloc
 
 `task_notes` (task_id → tasks, cascade delete; `created_at`, `author` (same values as assignee), `text`) is an **append-only** log per item: `addNote` / `listNotes` only, and triggers reject UPDATE and DELETE except the cascade when the item itself is deleted.
 
-**Migrations:** `migrate()` turns foreign keys off while migrations run (so a migration can rebuild a table — SQLite can't alter a CHECK), runs `foreign_key_check` before each commit, and re-reads `user_version` under the write lock because the app and the MCP server may start at the same time. Migration 3 rebuilds `tasks` this way; migration 4 adds `repo_path`; migration 5 adds `queue_state`.
+**Migrations:** `migrate()` turns foreign keys off while migrations run (so a migration can rebuild a table — SQLite can't alter a CHECK), runs `foreign_key_check` before each commit, and re-reads `user_version` under the write lock because the app and the MCP server may start at the same time. Migration 3 rebuilds `tasks` this way; migration 4 adds `repo_path`; migration 5 adds `queue_state`; migration 6 adds `watch_channels` / `watch_videos` (and seeds the Based Camp channel).
 
 `queue_state` is a single row (id 1) for the `/work-queue` runner: `status` (`running` = on a task, `idle` = waiting, `paused`, `stopped`), `paused` (pause requested; takes effect between tasks), `current_task_id`, `started_at`, `ends_at`, `heartbeat_at`, `stopped_reason`, `blocked_streak`. `getQueueStatus()` derives `alive`: not stopped and a heartbeat within `QUEUE_STALE_SECONDS` (150s) while waiting/paused, or `QUEUE_STALE_RUNNING_SECONDS` (4h) while on a task (a subagent is working and can't heartbeat).
 
@@ -97,6 +101,8 @@ Every item has: `title`, `description`, `status` (`todo` / `in_progress` / `bloc
 - Only `task` and `microtask` levels may repeat. Setting a recurrence without a deadline makes the first occurrence due today (next weekday for `weekdays`).
 - Completing one (`completeTask`, or `updateTask` with `status: 'done'`) inserts a `task_completions` row, resets the task and its sub-items to `todo`, and moves the deadline to `nextOccurrence()` in `dates.ts`. That steps forward by the rule until the date is after today, so a missed streak isn't immediately overdue again, and weekly keeps the same weekday. A recurring task never stays `done`. To end it, set `recurrence: null` and then complete it.
 - It shows on Today by its current deadline like any other item.
+
+`watch_channels` (`channel_id` = YouTube `UC…` id, unique; `title`, `url`, `hide_shorts` (default 1), `added_at`, `last_checked_at` (last *successful* check), `last_error`) and `watch_videos` (`video_id` = YouTube id, primary key; `channel_id` → watch_channels.channel_id, cascade delete; `title`, `description`, `url`, `thumbnail_url`, `published_at` (ISO, normalized with `toISOString`), `is_short` (feed link is `/shorts/`), `status` `seen` / `unwatched` / `watched`, `first_seen_at`, `watched_at`). See Phase 1.10.
 
 **Database location:** `%APPDATA%\ForgeDesk\forge-desk.db` by default; override with the `FORGE_DESK_DB` environment variable (use this for tests and for pointing the MCP server at the same file).
 
@@ -121,6 +127,8 @@ Tools (thin wrappers over `TaskRepository` — no logic of their own; tool args 
 - `move_task` — new_parent_id and/or index (validated against level rules)
 - `complete_task` — mark done, optionally `cascade` to descendants; on a recurring task, logs the occurrence and returns it with the next deadline
 - `get_today` — overdue / due today / next N days (same query as the Today screen)
+- `get_watch_list` — Watch List: unwatched videos (newest first), recently watched, followed channels; `include_descriptions: false` for a short answer
+- `mark_watched` — `video_ids` → watched (`unwatched: true` puts them back)
 - `get_queue_status` — the `/work-queue` runner: status, current task, heartbeat age, `alive`, end time, stop reason
 - `set_queue_paused` — pause/resume the runner (takes effect between tasks; can't start a stopped one)
 
@@ -147,7 +155,7 @@ Registration:
 ### Phase 1.7 — Claude Code handoff (done)
 Queue work for Claude Code from the app, have it built on a branch, review the result.
 1. In Forge Desk, create an item, set **Assignee: Claude Code**, write the spec in the description (and notes).
-2. In Claude Code, in the project's repo (see Phase 1.8), run **`/next-task`** (or `/next-task <id>`). It needs the `forge-desk` MCP server enabled and a clean working tree. It picks the highest-priority `todo` item assigned to `claude-code` (then earliest deadline, then lowest id), sets it `in_progress`, implements it on `claude/task-<id>-<slug>` from `main`, runs the repo's verification commands from its CLAUDE.md (here: typecheck / test:db / test:mcp / test:queue / build), commits (no push or merge), adds a report note (what was built, branch and commit, how to test, what needs the user), and sets the status to `review`. If the spec is unclear or the checks keep failing, it adds a note and sets the status to `blocked` instead. If nothing is queued, it says so and stops.
+2. In Claude Code, in the project's repo (see Phase 1.8), run **`/next-task`** (or `/next-task <id>`). It needs the `forge-desk` MCP server enabled and a clean working tree. It picks the highest-priority `todo` item assigned to `claude-code` (then earliest deadline, then lowest id), sets it `in_progress`, implements it on `claude/task-<id>-<slug>` from `main`, runs the repo's verification commands from its CLAUDE.md (here: typecheck / test:db / test:watch / test:mcp / test:queue / build), commits (no push or merge), adds a report note (what was built, branch and commit, how to test, what needs the user), and sets the status to `review`. If the spec is unclear or the checks keep failing, it adds a note and sets the status to `blocked` instead. If nothing is queued, it says so and stops.
 3. Review the branch, then mark the item done (or add a note and set it back to `todo`).
 
 Data/UI: `assignee` field and filter (Tasks page), `review` status, append-only notes in the detail panel; MCP `add_note` / `list_notes` and `assignee` on create/update/list.
@@ -178,6 +186,16 @@ Matt talks only to Claude in chat; Claude queues tasks (assignee `claude-code`, 
 - **Permissions:** a headless/unattended session can't answer prompts, so the session needs these approved: the `forge-desk` MCP tools, `node <Forge_Desk>/scripts/queue.ts …`, the Agent tool, `git` commands in the repos, each repo's test/build commands, and file edits (`--permission-mode acceptEdits`). A task subagent that is denied a tool reports it; the session then stops with `permission denied: …` rather than failing every task.
 - **Desktop shortcuts** (`tools/shortcuts/`, install with `npm run install:shortcuts`): *Forge Workday* and *Forge Weekend* run `launch.ps1 -Mode Workday|Weekend` through `powershell.exe -WindowStyle Hidden`. Both open the Claude desktop app and Forge Desk via their Start-menu AppIDs (`Get-StartApps` by name, `shell:AppsFolder\<id>`), skipping one that's running (the Claude desktop app is told apart from the Claude Code CLI, also `claude.exe`, by its `WindowsApps`/`AnthropicClaude` path). Workday then opens a Windows Terminal tab (`wt -w 0 new-tab -d <WorkDir>`) running `claude --remote-control "Work queue" --permission-mode acceptEdits "/work-queue <Hours>"`, unless `queue.ts status` reports a live runner. Params: `-Hours` (default 8, 1–12), `-WorkDir` (default `E:\Coding`), `-PermissionMode`, `-SessionName`, `-DryRun` (print, launch nothing). Errors go to a message box. Icons: `python scripts/make-shortcut-icons.py build/icon.png tools/shortcuts`.
 - Stops at the time limit, after 3 tasks in a row end blocked, or when Matt says stop. Status is in `queue_state`: shown as the sidebar **queue badge** in the app (waiting / working on #id / paused / stopped / not responding), and readable/controllable from chat with `get_queue_status` / `set_queue_paused`.
+
+### Phase 1.10 — Watch List (done)
+Sidebar **Watch List** page: new videos from followed YouTube channels, kept until marked watched.
+- **Source:** the public channel feed `https://www.youtube.com/feeds/videos.xml?channel_id=UC…` (no API key, no sign-in), fetched with global `fetch` in the main process (`watch-feed.ts`; a fake fetch is passed in tests). A channel is added by URL, `@handle`, `/c/` or `/user/` URL, or `UC…` id; handles are resolved by reading the channel page's canonical link / `externalId` (sent with a `CONSENT` cookie so EU consent pages don't get in the way).
+- **Starts empty:** a video is `unwatched` only if `published_at > channel.added_at`; older ones are stored as `seen` and never listed. Migration 6 seeds **Based Camp with Simone & Malcolm Collins** (`UCKl1rNF6tE8waTadKDiYKmg`, `@SimoneandMalcolm`, Shorts hidden) with `added_at` = migration time.
+- **Rules (`WatchRepository`):** unwatched videos stay until marked watched, even after they drop out of the feed (it only holds the latest 15). Known videos keep their status; their title/description/thumbnail refresh. Shorts of a `hide_shorts` channel are stored but never listed or counted. "Recently watched" = last `WATCH_RECENT_LIMIT` (20) watched, with Undo (`markUnwatched`). Removing a channel deletes its videos.
+- **Checking:** the renderer asks for a check when it loads (app start) and on the browser `online` event; the main process re-checks every `WATCH_CHECK_INTERVAL_MINUTES` (45) and on **Check now**. One check at a time (`checkWatchFeeds()` in `src/main/index.ts`). A failing channel (offline, 404) records `last_error` and keeps its list; the page shows a warning until a check succeeds. The main process sends `db:changed` after each check (its own writes don't bump `data_version`).
+- **UI (`views/WatchView.tsx`):** cards with thumbnail, title, date, description clamped to 3 lines (Show more), **Mark watched** (toast with Undo); collapsible Recently watched with Undo; **Channels** panel to add (URL/handle + Hide Shorts) / remove channels and toggle Hide Shorts. Links open in the default browser through the window-open handler. Sidebar badge = unwatched count. CSP allows `img-src https://*.ytimg.com` for thumbnails.
+- **MCP:** `get_watch_list`, `mark_watched`. The MCP server doesn't fetch feeds; it reads what the app last stored.
+- Patreon is not supported yet. Its per-user private RSS link (Patreon › Membership › "Get RSS link", podcast-style RSS 2.0) could be added later as a second source type with an RSS 2.0 parser; the link is a secret, so it would need to be stored privately.
 
 ### Phase 2 — Kanban + timeline views (planned)
 - Kanban board grouped by status, filterable by vision/project, drag to change status

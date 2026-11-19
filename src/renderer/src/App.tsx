@@ -5,6 +5,7 @@ import { Sidebar, type View } from './components/Sidebar'
 import { TasksView } from './views/TasksView'
 import { TodayView } from './views/TodayView'
 import { CompletedView } from './views/CompletedView'
+import { WatchView } from './views/WatchView'
 import { ancestorIds, countCompleted, indexTree } from './lib'
 import type { AddTarget } from './components/TaskTree'
 
@@ -82,7 +83,8 @@ export default function App(): React.JSX.Element {
           counts={{
             overdue: forge.today?.overdue.length ?? 0,
             today: forge.today?.dueToday.length ?? 0,
-            completed: completedCount
+            completed: completedCount,
+            watch: forge.watch?.unwatched.length ?? 0
           }}
         />
         <main className="content">
@@ -90,6 +92,8 @@ export default function App(): React.JSX.Element {
             <TodayView onOpenTask={openTask} />
           ) : view === 'completed' ? (
             <CompletedView />
+          ) : view === 'watch' ? (
+            <WatchView />
           ) : (
             <TasksView
               today={today}

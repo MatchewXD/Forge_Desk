@@ -11,3 +11,16 @@ export {
   QUEUE_STALE_SECONDS,
   QUEUE_STALE_RUNNING_SECONDS
 } from './repository.ts'
+export { WatchRepository } from './watch-repository.ts'
+export {
+  WatchError,
+  parseChannelInput,
+  parseChannelFeed,
+  channelIdFromPage,
+  fetchChannelFeed,
+  resolveChannel,
+  feedUrl,
+  type FetchLike,
+  type FeedVideo,
+  type ChannelFeed
+} from './watch-feed.ts'

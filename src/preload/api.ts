@@ -9,7 +9,11 @@ import type {
   TaskNode,
   TodayView,
   TreeOptions,
-  UpdateTaskInput
+  UpdateTaskInput,
+  WatchChannel,
+  WatchCheckResult,
+  WatchList,
+  WatchVideo
 } from '../shared/db/model.ts'
 
 export type IpcResult<T> = { ok: true; data: T } | { ok: false; error: string }
@@ -28,6 +32,15 @@ export interface ForgeApi {
   deleteTask(id: number): Promise<void>
   dbPath(): Promise<string>
   getQueueStatus(): Promise<QueueStatus>
+  getWatchList(): Promise<WatchList>
+  markWatched(videoId: string): Promise<WatchVideo>
+  markUnwatched(videoId: string): Promise<WatchVideo>
+  /** Resolve a channel URL / @handle over the network and follow it (current videos count as seen). */
+  addWatchChannel(input: string, hideShorts: boolean): Promise<WatchChannel>
+  removeWatchChannel(channelId: string): Promise<void>
+  setWatchHideShorts(channelId: string, hide: boolean): Promise<WatchChannel>
+  /** Check every channel's feed now (also runs on start and on a timer in the main process). */
+  checkWatchFeeds(): Promise<WatchCheckResult>
   /** Fires when the database is changed by another process (e.g. the MCP server). */
   onExternalChange(cb: () => void): () => void
 }
@@ -46,5 +59,12 @@ export const CHANNELS = {
   deleteTask: 'tasks:delete',
   dbPath: 'app:dbPath',
   getQueueStatus: 'queue:status',
+  getWatchList: 'watch:list',
+  markWatched: 'watch:markWatched',
+  markUnwatched: 'watch:markUnwatched',
+  addWatchChannel: 'watch:addChannel',
+  removeWatchChannel: 'watch:removeChannel',
+  setWatchHideShorts: 'watch:setHideShorts',
+  checkWatchFeeds: 'watch:check',
   dbChanged: 'db:changed'
 } as const

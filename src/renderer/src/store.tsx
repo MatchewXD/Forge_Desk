@@ -7,7 +7,9 @@ import type {
   Task,
   TaskNode,
   TodayView,
-  UpdateTaskInput
+  UpdateTaskInput,
+  WatchList,
+  WatchVideo
 } from '@shared/db/model.ts'
 import { toLocalDateString } from '@shared/db/dates.ts'
 import { longDate } from './lib'
@@ -50,6 +52,17 @@ export interface ForgeData {
   /** Reopen a done item (and its done ancestors) back into the active tree. */
   reopen: (task: Task) => Promise<void>
   deleteTask: (id: number) => Promise<void>
+  /** Watch List: unwatched videos, recently watched, followed channels (null until first load) */
+  watch: WatchList | null
+  /** A feed check is running (started from the UI) */
+  watchChecking: boolean
+  markWatched: (video: WatchVideo) => Promise<void>
+  markUnwatched: (video: WatchVideo) => Promise<void>
+  /** Resolves false if the channel couldn't be added (the error is shown as a notice). */
+  addWatchChannel: (input: string, hideShorts: boolean) => Promise<boolean>
+  removeWatchChannel: (channelId: string) => Promise<void>
+  setWatchHideShorts: (channelId: string, hide: boolean) => Promise<void>
+  checkWatchFeeds: (opts?: { quiet?: boolean }) => Promise<void>
 }
 
 let noticeSeq = 0
@@ -61,6 +74,8 @@ export function useForgeData(): ForgeData {
   const [loaded, setLoaded] = useState(false)
   const [version, setVersion] = useState(0)
   const [queue, setQueue] = useState<QueueStatus | null>(null)
+  const [watch, setWatch] = useState<WatchList | null>(null)
+  const [watchChecking, setWatchChecking] = useState(false)
   const [assigneeFilter, setAssigneeFilterState] = useState<AssigneeFilter>(() => {
     try {
       return (localStorage.getItem('forge:assigneeFilter') as AssigneeFilter | null) ?? 'all'
@@ -91,17 +106,19 @@ export function useForgeData(): ForgeData {
   const refresh = useCallback(async () => {
     const mine = ++seq.current
     try {
-      const [t, c, d, q] = await Promise.all([
+      const [t, c, d, q, w] = await Promise.all([
         api.getTree({ view: 'active', assignee: assigneeFilter === 'all' ? undefined : assigneeFilter }),
         api.getTree({ view: 'completed' }),
         api.getToday(toLocalDateString()),
-        api.getQueueStatus()
+        api.getQueueStatus(),
+        api.getWatchList()
       ])
       if (mine !== seq.current) return // a newer refresh superseded this one
       setTree(t)
       setCompleted(c)
       setToday(d)
       setQueue(q)
+      setWatch(w)
       setLoaded(true)
       setVersion((v) => v + 1)
     } catch (e) {
@@ -168,9 +185,60 @@ export function useForgeData(): ForgeData {
     }
   }
 
+  const markUnwatched = async (video: WatchVideo): Promise<void> => {
+    await run(() => api.markUnwatched(video.videoId))
+  }
+
+  const markWatched = async (video: WatchVideo): Promise<void> => {
+    const out = await run(() => api.markWatched(video.videoId))
+    if (out) {
+      notify({ kind: 'info', text: `Watched “${video.title}”`, action: { label: 'Undo', run: () => void markUnwatched(video) } })
+    }
+  }
+
+  const checkWatchFeeds = async (opts: { quiet?: boolean } = {}): Promise<void> => {
+    setWatchChecking(true)
+    try {
+      const res = await run(() => api.checkWatchFeeds())
+      if (!res || opts.quiet) return
+      if (res.errors.length) {
+        notify({ kind: 'error', text: `Couldn't check ${res.errors.map((e) => e.title).join(', ')}: ${res.errors[0].error}` })
+      } else {
+        notify({
+          kind: 'info',
+          text: res.newVideos ? `${res.newVideos} new video${res.newVideos === 1 ? '' : 's'}` : 'No new videos'
+        })
+      }
+    } finally {
+      setWatchChecking(false)
+    }
+  }
+
+  // Watch List feeds: check on app start and when the network comes back (the main process also
+  // checks on a timer). It signals db:changed when a check finishes, which refreshes the data.
+  useEffect(() => {
+    const check = (): void => void api.checkWatchFeeds().catch(() => undefined)
+    check()
+    const onOnline = check
+    window.addEventListener('online', onOnline)
+    return () => window.removeEventListener('online', onOnline)
+  }, [])
+
   return {
     tree,
     queue,
+    watch,
+    watchChecking,
+    markWatched,
+    markUnwatched,
+    addWatchChannel: async (input, hideShorts) => {
+      const ch = await run(() => api.addWatchChannel(input, hideShorts))
+      if (ch) notify({ kind: 'info', text: `Following ${ch.title}. New videos from now on will show up here.` })
+      return ch !== null
+    },
+    removeWatchChannel: async (channelId) => void (await run(() => api.removeWatchChannel(channelId))),
+    setWatchHideShorts: async (channelId, hide) => void (await run(() => api.setWatchHideShorts(channelId, hide))),
+    checkWatchFeeds,
     assigneeFilter,
     setAssigneeFilter,
     version,

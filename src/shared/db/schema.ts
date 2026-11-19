@@ -99,6 +99,39 @@ const MIGRATIONS: string[] = [
     updated_at       TEXT
   );
   INSERT INTO queue_state (id) VALUES (1);
+  `,
+  // 6: Watch List — followed YouTube channels and the videos seen in their feeds.
+  // Seeds Based Camp (Malcolm & Simone Collins). added_at = now, so its existing videos count as
+  // already seen on the first check and only newer ones show up.
+  `
+  CREATE TABLE watch_channels (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    channel_id       TEXT NOT NULL UNIQUE,
+    title            TEXT NOT NULL,
+    url              TEXT NOT NULL,
+    hide_shorts      INTEGER NOT NULL DEFAULT 1,
+    added_at         TEXT NOT NULL,
+    last_checked_at  TEXT,
+    last_error       TEXT
+  );
+  CREATE TABLE watch_videos (
+    video_id       TEXT PRIMARY KEY,
+    channel_id     TEXT NOT NULL REFERENCES watch_channels(channel_id) ON DELETE CASCADE,
+    title          TEXT NOT NULL,
+    description    TEXT NOT NULL DEFAULT '',
+    url            TEXT NOT NULL,
+    thumbnail_url  TEXT,
+    published_at   TEXT NOT NULL,
+    is_short       INTEGER NOT NULL DEFAULT 0,
+    status         TEXT NOT NULL CHECK (status IN ('seen','unwatched','watched')),
+    first_seen_at  TEXT NOT NULL,
+    watched_at     TEXT
+  );
+  CREATE INDEX idx_watch_videos_status ON watch_videos(status, published_at);
+  CREATE INDEX idx_watch_videos_channel ON watch_videos(channel_id);
+  INSERT INTO watch_channels (channel_id, title, url, hide_shorts, added_at)
+    VALUES ('UCKl1rNF6tE8waTadKDiYKmg', 'Based Camp with Simone & Malcolm Collins',
+            'https://www.youtube.com/@SimoneandMalcolm', 1, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
   `
 ]
 
