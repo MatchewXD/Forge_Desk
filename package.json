@@ -11,6 +11,7 @@
     "preview": "electron-vite preview",
     "typecheck": "tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.web.json",
     "test:db": "node scripts/db-smoke.ts",
+    "test:assets": "node scripts/assets-smoke.ts",
     "mcp": "node src/mcp/server.ts",
     "test:mcp": "node scripts/mcp-smoke.ts",
     "dist": "npm run build && electron-builder --win",

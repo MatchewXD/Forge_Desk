@@ -11,3 +11,5 @@ export {
   QUEUE_STALE_SECONDS,
   QUEUE_STALE_RUNNING_SECONDS
 } from './repository.ts'
+export { AssetRepository, defaultAssetRoots, normalizeTag } from './assets.ts'
+export { scanAssetRoots, readImageSize, pathKey } from './asset-scan.ts'

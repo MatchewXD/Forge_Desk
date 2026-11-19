@@ -283,3 +283,133 @@ export function parentLevel(level: Level): Level | null {
   const i = levelIndex(level)
   return i > 0 ? LEVELS[i - 1] : null
 }
+
+// ---- AI asset library (Phase 3) ----
+
+export const ASSET_KINDS = ['image', 'video', 'audio'] as const
+export type AssetKind = (typeof ASSET_KINDS)[number]
+
+export const ASSET_KIND_LABELS: Record<AssetKind, string> = {
+  image: 'Image',
+  video: 'Video',
+  audio: 'Audio'
+}
+
+/** File extensions (lower case, no dot) indexed by the asset library, by kind. */
+export const ASSET_EXTENSIONS: Record<AssetKind, readonly string[]> = {
+  image: ['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'avif'],
+  video: ['mp4', 'webm', 'mov', 'mkv', 'm4v'],
+  audio: ['mp3', 'wav', 'ogg', 'flac', 'm4a', 'aac', 'opus']
+}
+
+/** Where an asset's prompt/tool came from: typed in Forge Desk, or imported from a sidecar/log. */
+export type AssetMetaSource = 'manual' | 'import'
+
+/** One media file in the library. Metadata lives in Forge Desk's DB, never in the file. */
+export interface Asset {
+  id: number
+  /** Absolute path */
+  path: string
+  /** The scan root it was found under */
+  root: string
+  /** Absolute directory containing the file */
+  dir: string
+  name: string
+  ext: string
+  kind: AssetKind
+  size: number
+  /** File modification time (ISO) */
+  modifiedAt: string
+  width: number | null
+  height: number | null
+  /** Seconds (video/audio), when known */
+  duration: number | null
+  tags: string[]
+  prompt: string
+  tool: string
+  projectId: number | null
+  /** Title of the linked project (null if none) */
+  projectTitle: string | null
+  notes: string
+  /** Where the prompt came from (null = no prompt yet) */
+  promptSource: AssetMetaSource | null
+  /** The sidecar/log file a prompt was imported from */
+  importedFrom: string | null
+  createdAt: string
+  updatedAt: string
+}
+
+export interface AssetRoot {
+  path: string
+  /** Indexed (non-missing) assets under it */
+  count: number
+  /** False if the folder doesn't exist right now */
+  exists: boolean
+}
+
+export type AssetSort = 'newest' | 'oldest' | 'name'
+
+export interface AssetSearch {
+  /** Words matched against name, prompt, tags, notes and tool (all words must match) */
+  text?: string
+  kind?: AssetKind
+  /** Only assets in this directory or below it (absolute path) */
+  folder?: string
+  tag?: string
+  /** Linked project id; null = only assets with no project */
+  projectId?: number | null
+  /** Modified on/after this date (YYYY-MM-DD, local) */
+  from?: string
+  /** Modified on/before this date (YYYY-MM-DD, local) */
+  to?: string
+  sort?: AssetSort
+  limit?: number
+  offset?: number
+}
+
+export interface AssetSearchResult {
+  total: number
+  assets: Asset[]
+}
+
+export interface UpdateAssetInput {
+  /** Replaces all tags */
+  tags?: string[]
+  addTags?: string[]
+  removeTags?: string[]
+  prompt?: string
+  tool?: string
+  /** A project-level item id, or null to unlink */
+  projectId?: number | null
+  notes?: string
+}
+
+export interface AssetFolder {
+  dir: string
+  root: string
+  count: number
+}
+
+export interface AssetScanResult {
+  roots: number
+  files: number
+  added: number
+  updated: number
+  removed: number
+  imported: number
+  ms: number
+}
+
+export function assetKindOf(ext: string): AssetKind | null {
+  const e = ext.toLowerCase().replace(/^\./, '')
+  for (const k of ASSET_KINDS) if (ASSET_EXTENSIONS[k].includes(e)) return k
+  return null
+}
+
+/**
+ * The hard block: any path with a folder (or file) segment named "Explicit" (any case) is never
+ * scanned, listed, thumbnailed or indexed. Pure, so the renderer can use it too.
+ */
+export function isBlockedAssetPath(p: string): boolean {
+  return p.split(/[\\/]+/).some((seg) => seg.toLowerCase() === 'explicit')
+}

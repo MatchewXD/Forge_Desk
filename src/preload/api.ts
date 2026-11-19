@@ -1,7 +1,15 @@
 // The typed API the preload script exposes to the renderer as `window.forge`.
 // Type-only module: shared by preload (implementation) and renderer (consumer).
 import type {
+  Asset,
+  AssetFolder,
+  AssetRoot,
+  AssetScanResult,
+  AssetSearch,
+  AssetSearchResult,
   Assignee,
+  Status,
+  UpdateAssetInput,
   Note,
   QueueStatus,
   CreateTaskInput,
@@ -30,6 +38,29 @@ export interface ForgeApi {
   getQueueStatus(): Promise<QueueStatus>
   /** Fires when the database is changed by another process (e.g. the MCP server). */
   onExternalChange(cb: () => void): () => void
+  assets: AssetsApi
+}
+
+/** AI asset library. Files are shown via forge-asset://file/<id> and forge-asset://thumb/<id>. */
+export interface AssetsApi {
+  search(q?: AssetSearch): Promise<AssetSearchResult>
+  get(id: number): Promise<Asset | null>
+  update(id: number, patch: UpdateAssetInput): Promise<Asset>
+  /** Store dimensions/duration learned by the player */
+  setMediaInfo(id: number, info: { width?: number; height?: number; duration?: number }): Promise<Asset>
+  rescan(): Promise<AssetScanResult>
+  folders(): Promise<AssetFolder[]>
+  tags(): Promise<{ tag: string; count: number }[]>
+  projects(): Promise<{ id: number; title: string; status: Status }[]>
+  roots(): Promise<AssetRoot[]>
+  addRoot(path: string): Promise<AssetRoot[]>
+  removeRoot(path: string): Promise<AssetRoot[]>
+  /** Folder picker; null if cancelled */
+  pickFolder(): Promise<string | null>
+  showInFolder(id: number): Promise<void>
+  hasFfmpeg(): Promise<boolean>
+  /** Fires after a rescan (file watcher / roots change) changed the index. */
+  onChange(cb: () => void): () => void
 }
 
 export const CHANNELS = {
@@ -46,5 +77,20 @@ export const CHANNELS = {
   deleteTask: 'tasks:delete',
   dbPath: 'app:dbPath',
   getQueueStatus: 'queue:status',
-  dbChanged: 'db:changed'
+  dbChanged: 'db:changed',
+  assetsSearch: 'assets:search',
+  assetsGet: 'assets:get',
+  assetsUpdate: 'assets:update',
+  assetsSetMediaInfo: 'assets:setMediaInfo',
+  assetsRescan: 'assets:rescan',
+  assetsFolders: 'assets:folders',
+  assetsTags: 'assets:tags',
+  assetsProjects: 'assets:projects',
+  assetsRoots: 'assets:roots',
+  assetsAddRoot: 'assets:addRoot',
+  assetsRemoveRoot: 'assets:removeRoot',
+  assetsPickFolder: 'assets:pickFolder',
+  assetsShowInFolder: 'assets:showInFolder',
+  assetsFfmpeg: 'assets:ffmpeg',
+  assetsChanged: 'assets:changed'
 } as const

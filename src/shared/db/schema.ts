@@ -105,6 +105,54 @@ const MIGRATIONS: string[] = [
   ALTER TABLE tasks ADD COLUMN daily_minimum INTEGER
     CHECK (daily_minimum IS NULL OR daily_minimum > 0);
   ALTER TABLE tasks ADD COLUMN finish_by TEXT;
+  `,
+  // 7: AI asset library — scan roots, indexed media files, their tags, and small app settings.
+  // Metadata lives here only; the asset files themselves are never written.
+  `
+  CREATE TABLE app_settings (
+    key    TEXT PRIMARY KEY,
+    value  TEXT NOT NULL
+  );
+  CREATE TABLE asset_roots (
+    path        TEXT PRIMARY KEY,
+    created_at  TEXT NOT NULL
+  );
+  CREATE TABLE assets (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    path           TEXT NOT NULL UNIQUE,
+    path_key       TEXT NOT NULL UNIQUE,
+    root           TEXT NOT NULL,
+    dir            TEXT NOT NULL,
+    dir_key        TEXT NOT NULL,
+    name           TEXT NOT NULL,
+    ext            TEXT NOT NULL,
+    kind           TEXT NOT NULL CHECK (kind IN ('image','video','audio')),
+    size           INTEGER NOT NULL,
+    mtime_ms       INTEGER NOT NULL,
+    modified_at    TEXT NOT NULL,
+    modified_date  TEXT NOT NULL,
+    width          INTEGER,
+    height         INTEGER,
+    duration       REAL,
+    prompt         TEXT NOT NULL DEFAULT '',
+    prompt_source  TEXT CHECK (prompt_source IS NULL OR prompt_source IN ('manual','import')),
+    imported_from  TEXT,
+    tool           TEXT NOT NULL DEFAULT '',
+    project_id     INTEGER REFERENCES tasks(id) ON DELETE SET NULL,
+    notes          TEXT NOT NULL DEFAULT '',
+    missing        INTEGER NOT NULL DEFAULT 0,
+    created_at     TEXT NOT NULL,
+    updated_at     TEXT NOT NULL
+  );
+  CREATE INDEX idx_assets_dir      ON assets(dir_key);
+  CREATE INDEX idx_assets_modified ON assets(missing, mtime_ms);
+  CREATE INDEX idx_assets_project  ON assets(project_id) WHERE project_id IS NOT NULL;
+  CREATE TABLE asset_tags (
+    asset_id  INTEGER NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+    tag       TEXT NOT NULL,
+    PRIMARY KEY (asset_id, tag)
+  ) WITHOUT ROWID;
+  CREATE INDEX idx_asset_tags_tag ON asset_tags(tag);
   `
 ]
 

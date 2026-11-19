@@ -1,7 +1,8 @@
 import { app, BrowserWindow, ipcMain, shell } from 'electron'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
 import {
+  AssetRepository,
   TaskRepository,
   type CreateTaskInput,
   type Assignee,
@@ -12,6 +13,7 @@ import {
   openDatabase
 } from '../shared/db/index.ts'
 import { CHANNELS, type IpcResult } from '../preload/api'
+import { registerAssetScheme, setupAssets } from './assets'
 // Multi-size .ico (16-256px) used for the window and taskbar; `?asset` copies it next to the
 // bundled main process so the path works in dev and in a packaged app.
 import appIcon from '../../build/icon.ico?asset'
@@ -20,10 +22,13 @@ let db: DatabaseSync
 let repo: TaskRepository
 let mainWindow: BrowserWindow | null = null
 
-function handle<A extends unknown[], T>(channel: string, fn: (...args: A) => T): void {
-  ipcMain.handle(channel, (_event, ...args): IpcResult<T> => {
+// The forge-asset:// scheme (asset files + thumbnails) must be registered before 'ready'.
+registerAssetScheme()
+
+function handle<A extends unknown[], T>(channel: string, fn: (...args: A) => T | Promise<T>): void {
+  ipcMain.handle(channel, async (_event, ...args): Promise<IpcResult<T>> => {
     try {
-      return { ok: true, data: fn(...(args as A)) }
+      return { ok: true, data: await fn(...(args as A)) }
     } catch (err) {
       return { ok: false, error: err instanceof Error ? err.message : String(err) }
     }
@@ -100,12 +105,23 @@ function createWindow(): void {
   }
 }
 
+function defaultThumbBase(): string {
+  return join(app.getPath('appData'), 'ForgeDesk', 'forge-desk.db')
+}
+
 app.whenReady().then(() => {
   app.setAppUserModelId('com.forgedesk.app')
   const dbPath = defaultDbPath()
   db = openDatabase(dbPath)
   repo = new TaskRepository(db)
   registerIpc(dbPath)
+  setupAssets({
+    assets: new AssetRepository(db),
+    tasks: repo,
+    thumbsDir: join(dirname(dbPath === ':memory:' ? defaultThumbBase() : dbPath), 'thumbs'),
+    getWindow: () => mainWindow,
+    handle
+  })
   watchExternalChanges()
   createWindow()
 

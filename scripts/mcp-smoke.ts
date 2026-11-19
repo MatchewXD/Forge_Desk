@@ -2,7 +2,7 @@
 //   npm run test:mcp
 // Spawns src/mcp/server.ts exactly as Claude would and calls every tool.
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
@@ -10,10 +10,17 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { toLocalDateString } from '../src/shared/db/dates.ts'
 
 const dir = mkdtempSync(join(tmpdir(), 'forge-desk-mcp-'))
+// A throwaway asset folder (never the real Art_Projects defaults), with a blocked subfolder.
+const assetRoot = join(dir, 'art')
+mkdirSync(join(assetRoot, 'Explicit'), { recursive: true })
+writeFileSync(join(assetRoot, 'castle.png'), Buffer.from('89504e470d0a1a0a0000000d49484452000000400000002008060000', 'hex'))
+writeFileSync(join(assetRoot, 'castle.txt'), 'a castle at dusk')
+writeFileSync(join(assetRoot, 'theme.mp3'), 'ID3')
+writeFileSync(join(assetRoot, 'Explicit', 'hidden.png'), 'x')
 const transport = new StdioClientTransport({
   command: process.execPath,
   args: [resolve(import.meta.dirname, '../src/mcp/server.ts')],
-  env: { ...process.env, FORGE_DESK_DB: join(dir, 'test.db'), FORGE_DESK_AGENT: 'claude-code' } as Record<
+  env: { ...process.env, FORGE_DESK_DB: join(dir, 'test.db'), FORGE_DESK_AGENT: 'claude-code', FORGE_DESK_ASSET_ROOTS: assetRoot } as Record<
     string,
     string
   >,
@@ -43,7 +50,9 @@ try {
     'list_notes',
     'list_tasks',
     'move_task',
+    'search_assets',
     'set_queue_paused',
+    'update_asset',
     'update_task'
   ])
 
@@ -166,6 +175,34 @@ try {
   assert.equal(qs.paused, true)
   assert.equal(qs.status, 'stopped') // pausing can't start a stopped runner
   assert.equal((await call('set_queue_paused', { paused: false })).paused, false)
+
+  // AI asset library
+  let found2 = await call('search_assets', {})
+  assert.equal(found2.total, 0) // nothing indexed until a scan
+  found2 = await call('search_assets', { rescan: true })
+  assert.equal(found2.total, 2) // Explicit/hidden.png never indexed
+  assert.ok(found2.assets.every((a: any) => !/explicit/i.test(a.path)))
+  const castle = (await call('search_assets', { text: 'dusk', kind: 'image' })).assets[0]
+  assert.equal(castle.name, 'castle.png')
+  assert.equal(castle.prompt, 'a castle at dusk') // imported from castle.txt
+  assert.equal(castle.width, 64)
+  const tagged = await call('update_asset', {
+    id: castle.id,
+    tags: ['Castle', 'key art'],
+    tool: 'RFAB.ai',
+    project_id: project.id,
+    notes: 'use for the store page'
+  })
+  assert.deepEqual(tagged.tags, ['castle', 'key art'])
+  assert.equal(tagged.projectTitle, 'Project')
+  assert.deepEqual((await call('update_asset', { id: castle.id, add_tags: ['hero'], remove_tags: ['castle'] })).tags, [
+    'hero',
+    'key art'
+  ])
+  assert.equal((await call('search_assets', { tag: 'key art', project_id: project.id })).total, 1)
+  assert.equal((await call('search_assets', { kind: 'audio' })).assets[0].name, 'theme.mp3')
+  await assert.rejects(call('update_asset', { id: castle.id, project_id: ms1.id }), /not a project/)
+  await assert.rejects(call('update_asset', { id: 9999, notes: 'x' }), /not found/)
 
   // Repository rules surface as tool errors
   await assert.rejects(call('create_task', { title: 'Bad', parent_id: vision.id, level: 'task' }), /must be a project/)
