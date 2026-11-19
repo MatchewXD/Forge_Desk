@@ -9,6 +9,8 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { toLocalDateString } from '../src/shared/db/dates.ts'
 import { WatchRepository, openDatabase } from '../src/shared/db/index.ts'
+import { DpapiCredentialStore } from '../src/shared/email/index.ts'
+import { startMockImap } from './imap-mock.ts'
 
 const dir = mkdtempSync(join(tmpdir(), 'forge-desk-mcp-'))
 // A throwaway asset folder (never the real Art_Projects defaults), with a blocked subfolder.
@@ -18,10 +20,41 @@ writeFileSync(join(assetRoot, 'castle.png'), Buffer.from('89504e470d0a1a0a000000
 writeFileSync(join(assetRoot, 'castle.txt'), 'a castle at dusk')
 writeFileSync(join(assetRoot, 'theme.mp3'), 'ID3')
 writeFileSync(join(assetRoot, 'Explicit', 'hidden.png'), 'x')
+// Email: a mock Gmail IMAP server on loopback, and credentials saved (DPAPI) next to the temp DB.
+const mockImap = await startMockImap({
+  user: 'me@gmail.com',
+  pass: 'abcdefghijklmnop',
+  messages: [
+    {
+      uid: 5,
+      msgId: '42',
+      threadId: '42',
+      from: { name: 'Mom', address: 'mom@example.com' },
+      subject: 'Dinner?',
+      date: new Date('2026-11-18T18:00:00Z'),
+      flags: [],
+      labels: ['\\Inbox'],
+      category: 'primary',
+      parts: [{ type: 'text/plain', body: 'Sunday at six?' }]
+    },
+    {
+      uid: 4,
+      msgId: '41',
+      threadId: '41',
+      from: { name: 'Shop', address: 'deals@shop.example' },
+      subject: 'Sale',
+      date: new Date('2026-11-17T18:00:00Z'),
+      flags: ['\\Seen'],
+      labels: ['\\Inbox'],
+      category: 'promotions',
+      parts: [{ type: 'text/html', body: '<p>Big <b>sale</b></p>' }]
+    }
+  ]
+})
 const transport = new StdioClientTransport({
   command: process.execPath,
   args: [resolve(import.meta.dirname, '../src/mcp/server.ts')],
-  env: { ...process.env, FORGE_DESK_DB: join(dir, 'test.db'), FORGE_DESK_AGENT: 'claude-code', FORGE_DESK_ASSET_ROOTS: assetRoot } as Record<
+  env: { ...process.env, FORGE_DESK_DB: join(dir, 'test.db'), FORGE_DESK_AGENT: 'claude-code', FORGE_DESK_ASSET_ROOTS: assetRoot, FORGE_DESK_IMAP_HOST: '127.0.0.1', FORGE_DESK_IMAP_PORT: String(mockImap.port), FORGE_DESK_IMAP_INSECURE: '1' } as Record<
     string,
     string
   >,
@@ -45,11 +78,13 @@ try {
     'add_note',
     'complete_task',
     'create_task',
+    'get_email',
     'get_queue_status',
     'get_task',
     'get_today',
     'get_watch_list',
     'get_website_taskboard',
+    'list_emails',
     'list_notes',
     'list_tasks',
     'mark_watched',
@@ -242,6 +277,31 @@ try {
   assert.equal((await call('mark_watched', { video_ids: ['vid1'], unwatched: true }))[0].status, 'unwatched')
   await assert.rejects(call('mark_watched', { video_ids: ['nope'] }), /not on the watch list/)
 
+  // Email (read-only Gmail): unconfigured until the app saves an app password
+  let mail = await call('list_emails')
+  assert.equal(mail.configured, false)
+  assert.deepEqual(mail.messages, [])
+  if (process.platform === 'win32') {
+    await new DpapiCredentialStore(join(dir, 'gmail-credentials.dpapi')).save({ address: 'me@gmail.com', appPassword: 'abcdefghijklmnop' })
+    mail = await call('list_emails') // never synced: syncs first
+    assert.equal(mail.configured, true)
+    assert.equal(mail.offline, false)
+    assert.deepEqual(mail.messages.map((m: any) => [m.id, m.subject, m.unread]), [['42', 'Dinner?', true]])
+    assert.equal(mail.categories.find((c: any) => c.category === 'primary').unread, 1)
+    mail = await call('list_emails', { category: 'promotions' })
+    assert.deepEqual(mail.messages.map((m: any) => m.subject), ['Sale'])
+    assert.equal((await call('list_emails', { category: 'promotions', unread_only: true })).messages.length, 0)
+    const msg = await call('get_email', { id: '42' })
+    assert.equal(msg.text, 'Sunday at six?')
+    assert.equal(msg.html, undefined)
+    assert.match(msg.gmailUrl, /^https:\/\/mail\.google\.com\//)
+    assert.equal((await call('get_email', { id: '41' })).text, 'Big sale')
+    assert.equal((await call('get_email', { id: '42', max_chars: 100 })).truncated, undefined)
+    await assert.rejects(call('get_email', { id: '7' }), /No email with id/)
+    assert.deepEqual(mockImap.violations, [])
+    assert.deepEqual(mockImap.messages[0].flags, [], 'still unread in Gmail')
+  }
+
   // Repository rules surface as tool errors
   await assert.rejects(call('create_task', { title: 'Bad', parent_id: vision.id, level: 'task' }), /must be a project/)
   await assert.rejects(call('move_task', { id: task.id, new_parent_id: project.id }), /only be moved under a milestone/)
@@ -250,5 +310,6 @@ try {
   console.log('mcp-smoke: all checks passed')
 } finally {
   await client.close()
+  await mockImap.close()
   rmSync(dir, { recursive: true, force: true })
 }

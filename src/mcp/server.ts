@@ -26,6 +26,7 @@ import {
   openDatabase
 } from '../shared/db/index.ts'
 import { WebsiteTaskboardService } from '../shared/website/index.ts'
+import { DpapiCredentialStore, EMAIL_CATEGORIES, EmailService } from '../shared/email/index.ts'
 
 // Who this server speaks for: authors notes when add_note gets no explicit author.
 // Set FORGE_DESK_AGENT=claude-code in Claude Code's config; Claude Desktop uses the default.
@@ -38,6 +39,7 @@ const repo = new TaskRepository(db)
 const assets = new AssetRepository(db)
 const website = new WebsiteTaskboardService()
 const watch = new WatchRepository(db)
+const email = new EmailService(db, { credentials: new DpapiCredentialStore() })
 
 const server = new McpServer({ name: 'forge-desk', version: '0.1.0' })
 
@@ -499,6 +501,52 @@ server.registerTool(
   },
   (a) =>
     run(() => (a.unwatched ? a.video_ids.map((v) => watch.markUnwatched(v)) : watch.markWatched(a.video_ids)))
+)
+
+server.registerTool(
+  'list_emails',
+  {
+    title: 'List emails',
+    description:
+      "The user's Gmail, read-only, sorted like Gmail's tabs: category primary (default) / promotions / social / " +
+      'updates / forums (inbox mail), or starred / important. Newest first: id, sender, subject, short preview, ' +
+      'date, unread, starred, important, hasAttachments, categories. Also returns the unread and total count ' +
+      'per tab. Comes from the local cache of the newest 50 messages per tab; it is refreshed from Gmail first ' +
+      'when older than 5 minutes (or with refresh=true). offline=true means Gmail could not be reached and the ' +
+      'list is the cached copy from lastSyncAt. configured=false means the Gmail app password still needs to be ' +
+      'entered on the Email page in the Forge Desk app. Nothing is ever sent, deleted, moved or marked read.',
+    inputSchema: {
+      category: z.enum(EMAIL_CATEGORIES).optional().describe('Tab (default primary)'),
+      unread_only: z.boolean().optional(),
+      limit: z.number().int().min(1).max(200).optional().describe('Max messages (default 20)'),
+      refresh: z.boolean().optional().describe('Sync with Gmail first even if the cache is fresh')
+    },
+    annotations: { readOnlyHint: true, openWorldHint: true }
+  },
+  (a) =>
+    run(() => email.listEmails({ category: a.category, unreadOnly: a.unread_only, limit: a.limit, refresh: a.refresh }))
+)
+
+server.registerTool(
+  'get_email',
+  {
+    title: 'Get email',
+    description:
+      'One email by id (from list_emails) with its full plain-text body (HTML mail is converted to text), to/cc, ' +
+      'attachment names and an "Open in Gmail" link. Read-only: fetched with BODY.PEEK, so it stays unread in ' +
+      'Gmail. If Gmail cannot be reached, text is the cached preview and bodyError says why.',
+    inputSchema: {
+      id: z.string().regex(/^\d+$/).describe('Email id from list_emails'),
+      max_chars: z.number().int().min(100).max(200000).optional().describe('Truncate the body (default 20000)')
+    },
+    annotations: { readOnlyHint: true, openWorldHint: true }
+  },
+  (a) =>
+    run(async () => {
+      const { html: _html, ...msg } = await email.getMessage(a.id)
+      const max = a.max_chars ?? 20000
+      return msg.text.length > max ? { ...msg, text: `${msg.text.slice(0, max)}…`, truncated: true } : msg
+    })
 )
 
 const shutdown = (): void => {

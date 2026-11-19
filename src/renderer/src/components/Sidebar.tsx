@@ -2,7 +2,7 @@
 import appIcon from '../../../../build/icon.png'
 import { QueueBadge } from './QueueBadge'
 
-export type View = 'today' | 'tasks' | 'board' | 'timeline' | 'completed' | 'assets' | 'website' | 'watch'
+export type View = 'today' | 'tasks' | 'board' | 'timeline' | 'completed' | 'assets' | 'website' | 'watch' | 'email'
 
 interface NavItem {
   id: View
@@ -25,13 +25,14 @@ const NAV: NavItem[] = [
   { id: 'timeline', label: 'Timeline', icon: icon('M4 6h10M8 12h12M4 18h8') },
   { id: 'assets', label: 'AI Assets', icon: icon('M12 3l2.5 5.5L20 11l-5.5 2.5L12 19l-2.5-5.5L4 11l5.5-2.5z') },
   { id: 'website', label: 'Website', icon: icon('M12 21a9 9 0 100-18 9 9 0 000 18zM3.6 9h16.8M3.6 15h16.8M12 3a14 14 0 010 18M12 3a14 14 0 000 18') },
-  { id: 'watch', label: 'Watch List', icon: icon('M4 6h16v12H4zM10 9.5v5l4.5-2.5z') }
+  { id: 'watch', label: 'Watch List', icon: icon('M4 6h16v12H4zM10 9.5v5l4.5-2.5z') },
+  { id: 'email', label: 'Email', icon: icon('M3 6h18v12H3zM3 6l9 7 9-7') }
 ]
 
 export function Sidebar(props: {
   view: View
   onNavigate: (v: View) => void
-  counts: { overdue: number; today: number; completed: number; watch: number }
+  counts: { overdue: number; today: number; completed: number; watch: number; email: number }
 }): React.JSX.Element {
   return (
     <aside className="sidebar">
@@ -65,6 +66,9 @@ export function Sidebar(props: {
               )}
               {item.id === 'watch' && props.counts.watch > 0 && (
                 <span className="nav-badge" title="Unwatched videos">{props.counts.watch}</span>
+              )}
+              {item.id === 'email' && props.counts.email > 0 && (
+                <span className="nav-badge" title="Unread in Primary">{props.counts.email}</span>
               )}
               {item.soon && <span className="nav-soon">{item.soon}</span>}
             </button>

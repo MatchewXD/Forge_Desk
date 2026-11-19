@@ -19,6 +19,7 @@ A personal Windows desktop app for managing all of my projects in one place: lon
 - `npm run test:watch` — Watch List: feed/URL parsing and `WatchRepository` rules against a temp database and a fake fetch (no network)
 - `npm run test:mcp` — end-to-end test of the MCP server over stdio (spawns it, calls every tool) against a temp database
 - `npm run test:website` — tests the read-only website taskboard module (config validation, summary, GET-only requests, cache/offline) with a fake fetch; never contacts the real site
+- `npm run test:email` — Email page: read-only IMAP client (command guard, parser), MIME decoding, HTML sanitizer, `EmailService` sync/cache/offline against a mock Gmail IMAP server (`scripts/imap-mock.ts`), and the DPAPI credential store; never contacts Gmail
 - `npm run mcp` — run the MCP server on stdio (normally launched by Claude, not by hand)
 - `npm run dist` — build the Windows installer: `dist/Forge-Desk-Setup-<version>.exe` (unpacked app in `dist/win-unpacked/`)
 - `npm run test:queue` — end-to-end test of the `/work-queue` runner script against throwaway git repos and a temp database
@@ -49,14 +50,22 @@ src/
     taskboard.ts    Pure: config validation (public key only), PostgREST GET paths, buildTaskboard()
     service.ts      WebsiteTaskboardService: config + cache files, GET-only fetch, rate limit, offline
     index.ts        Public entry point (Node-only: node:fs)
-  mcp/server.ts     MCP server (stdio). Sixteen tools, thin wrappers over TaskRepository / AssetRepository /
-                    WatchRepository / WebsiteTaskboardService
+  shared/email/     Read-only Gmail over IMAP (Email page) — NO Electron or React imports
+    model.ts        Types, tabs (Gmail categories + X-GM-RAW queries), gmailUrl(), filterEmails(). Renderer-safe.
+    sanitize.ts     sanitizeEmailHtml(), emailSrcDoc() (CSP for the sandboxed iframe). Renderer-safe.
+    imap.ts         Minimal IMAP client (node:tls) with a read-only command guard (assertReadOnly)
+    mime.ts         Encoded words, QP/base64, charsets, ENVELOPE / BODYSTRUCTURE, HTML -> text
+    credentials.ts  DpapiCredentialStore (Windows DPAPI via PowerShell) / MemoryCredentialStore (tests)
+    service.ts      EmailService: account test/save/remove, sync into the SQLite cache, getMessage (live)
+    index.ts        Public entry point (Node-only)
+  mcp/server.ts     MCP server (stdio). Eighteen tools, thin wrappers over TaskRepository / AssetRepository /
+                    WatchRepository / WebsiteTaskboardService / EmailService
   main/             Electron main process: window, IPC handlers -> repositories, external-change watcher,
-                    Watch List feed timer; assets.ts = forge-asset:// protocol, thumbnail cache, asset file
+                    Watch List feed timer, email sync timer; assets.ts = forge-asset:// protocol, thumbnail cache, asset file
                     watcher, asset IPC
   preload/          contextBridge exposing a typed `window.forge` API
   renderer/         React UI (sidebar, Tasks tree, Today screen, Board, Timeline, Completed archive, AI Assets,
-                    Website page, Watch List, detail panel)
+                    Website page, Watch List, Email, detail panel)
 scripts/            Node scripts run directly with Node's type stripping: tests (*-smoke.ts), queue.ts
                     (the /work-queue runner), install-commands.ts, make-icon.py
 tools/claude-code/  Source of the user-level /next-task and /work-queue commands (installed to
@@ -75,8 +84,9 @@ electron-builder.yml  Windows installer config (NSIS, per-user) — `npm run dis
 
 - **All business rules live in `TaskRepository`** (assets: `AssetRepository`; Watch List: `WatchRepository`), never in IPC handlers or UI. The app and the MCP server must behave identically, so anything both need goes in `src/shared/db`.
 - `src/shared/db` uses only erasable TypeScript (no enums, no parameter properties, no namespaces) and `.ts` extensions on relative imports, so it runs directly under `node` with type stripping as well as through Vite.
-- The renderer may import **only** `db/model.ts`, `db/dates.ts`, `db/board.ts`, `db/timeline.ts` and `website/model.ts` from shared (types/pure helpers; each must also be listed in `tsconfig.web.json`). Never import an `index.ts`, `repository.ts`, `assets.ts` or `service.ts` into renderer code.
+- The renderer may import **only** `db/model.ts`, `db/dates.ts`, `db/board.ts`, `db/timeline.ts`, `website/model.ts`, `email/model.ts` and `email/sanitize.ts` from shared (types/pure helpers; each must also be listed in `tsconfig.web.json`). Never import an `index.ts`, `repository.ts`, `assets.ts` or `service.ts` into renderer code.
 - `src/shared/website` follows the same erasable-TypeScript / `.ts`-import rules. It is **strictly read-only** towards the site: GET requests to `/rest/v1/` only, `apikey` header only (no Bearer), and only a public anon / `sb_publishable_` key is accepted.
+- `src/shared/email` follows the same rules and is **strictly read-only** towards Gmail: `ImapClient.command()` runs `assertReadOnly()` on every command (only CAPABILITY / LOGIN / LIST / EXAMINE / UID SEARCH / UID FETCH with `BODY.PEEK` / NOOP / LOGOUT; never SELECT, STORE, COPY, MOVE, EXPUNGE, APPEND, CREATE, DELETE, RENAME, CLOSE, non-PEEK `BODY[]` or `RFC822`). The address + app password live only in the DPAPI file, never in the DB, logs, errors or (after saving) the renderer.
 - Deadlines are local calendar dates stored as `YYYY-MM-DD` text. Timestamps (`created_at`, etc.) are ISO strings.
 - Schema changes: append a new migration to `schema.ts`; never edit a shipped one.
 
@@ -98,7 +108,7 @@ Every item has: `title`, `description`, `status` (`todo` / `in_progress` / `bloc
 
 `task_notes` (task_id → tasks, cascade delete; `created_at`, `author` (same values as assignee), `text`) is an **append-only** log per item: `addNote` / `listNotes` only, and triggers reject UPDATE and DELETE except the cascade when the item itself is deleted.
 
-**Migrations:** `migrate()` turns foreign keys off while migrations run (so a migration can rebuild a table — SQLite can't alter a CHECK), runs `foreign_key_check` before each commit, and re-reads `user_version` under the write lock because the app and the MCP server may start at the same time. Migration 3 rebuilds `tasks` this way; migration 4 adds `repo_path`; migration 5 adds `queue_state`; migration 6 adds `daily_minimum` and `finish_by`; migration 7 adds the asset library tables (`app_settings`, `asset_roots`, `assets`, `asset_tags`); migration 8 adds `watch_channels` / `watch_videos` (and seeds the Based Camp channel).
+**Migrations:** `migrate()` turns foreign keys off while migrations run (so a migration can rebuild a table — SQLite can't alter a CHECK), runs `foreign_key_check` before each commit, and re-reads `user_version` under the write lock because the app and the MCP server may start at the same time. Migration 3 rebuilds `tasks` this way; migration 4 adds `repo_path`; migration 5 adds `queue_state`; migration 6 adds `daily_minimum` and `finish_by`; migration 7 adds the asset library tables (`app_settings`, `asset_roots`, `assets`, `asset_tags`); migration 8 adds `watch_channels` / `watch_videos` (and seeds the Based Camp channel); migration 9 adds the email cache (`email_messages`, `email_category_messages`, `email_categories`, `email_sync`; it has a `present` check too).
 
 Migrations 6–8 were each written as "migration 6" on separate review branches and renumbered when they were combined (integration branch, Forge #148). A DB opened with one of those branches has `user_version` 6 but only that branch's schema, so these three carry a `present(db)` check (their tables/columns exist) and `nextMigration()` runs one whenever its schema is missing, **even below `user_version`**, and skips one (just moving `user_version` past it) when its schema is already there. Migrations 1–5 trust `user_version`. `test:db` upgrades a DB with each "migration 6" variant applied. A new migration that is written while other branches are open should get a `present` check too.
 
@@ -159,6 +169,8 @@ Tools (thin wrappers over `TaskRepository` — no logic of their own; tool args 
 - `get_watch_list` — Watch List: unwatched videos (newest first), recently watched, followed channels; `include_descriptions: false` for a short answer
 - `mark_watched` — `video_ids` → watched (`unwatched: true` puts them back)
 - `get_queue_status` — the `/work-queue` runner: status, current task, heartbeat age, `alive`, end time, stop reason
+- `list_emails` — read-only Gmail from the cache: `category` (primary default / promotions / social / updates / forums / starred / important), `unread_only`, `limit` (20), `refresh`; syncs first when the cache is older than 5 min; also per-tab unread/total counts, `configured`, `offline`
+- `get_email` — one message by id (from `list_emails`): plain-text body (`max_chars`, default 20000), to/cc, attachments, Gmail link; fetched with BODY.PEEK so it stays unread
 - `get_website_taskboard` — read-only togetherforge.net taskboard: summary, per-project/category progress, recent activity, open tasks (`refresh`, `recent_limit`, `open_task_limit`); see Phase 1.10
 - `set_queue_paused` — pause/resume the runner (takes effect between tasks; can't start a stopped one)
 - `search_assets` — search the AI asset library (text / kind / folder / tag / project_id / from / to / sort / limit / offset; `rescan: true` refreshes the index from disk first)
@@ -187,7 +199,7 @@ Registration:
 ### Phase 1.7 — Claude Code handoff (done)
 Queue work for Claude Code from the app, have it built on a branch, review the result.
 1. In Forge Desk, create an item, set **Assignee: Claude Code**, write the spec in the description (and notes).
-2. In Claude Code, in the project's repo (see Phase 1.8), run **`/next-task`** (or `/next-task <id>`). It needs the `forge-desk` MCP server enabled and a clean working tree. It picks the highest-priority `todo` item assigned to `claude-code` (then earliest deadline, then lowest id), sets it `in_progress`, implements it on `claude/task-<id>-<slug>` from `main`, runs the repo's verification commands from its CLAUDE.md (here: typecheck / test:db / test:assets / test:watch / test:mcp / test:queue / test:website / build), commits (no push or merge), adds a report note (what was built, branch and commit, how to test, what needs the user), and sets the status to `review`. If the spec is unclear or the checks keep failing, it adds a note and sets the status to `blocked` instead. If nothing is queued, it says so and stops.
+2. In Claude Code, in the project's repo (see Phase 1.8), run **`/next-task`** (or `/next-task <id>`). It needs the `forge-desk` MCP server enabled and a clean working tree. It picks the highest-priority `todo` item assigned to `claude-code` (then earliest deadline, then lowest id), sets it `in_progress`, implements it on `claude/task-<id>-<slug>` from `main`, runs the repo's verification commands from its CLAUDE.md (here: typecheck / test:db / test:assets / test:watch / test:mcp / test:queue / test:website / test:email / build), commits (no push or merge), adds a report note (what was built, branch and commit, how to test, what needs the user), and sets the status to `review`. If the spec is unclear or the checks keep failing, it adds a note and sets the status to `blocked` instead. If nothing is queued, it says so and stops.
 3. Review the branch, then mark the item done (or add a note and set it back to `todo`).
 
 Data/UI: `assignee` field and filter (Tasks page), `review` status, append-only notes in the detail panel; MCP `add_note` / `list_notes` and `assignee` on create/update/list.
@@ -236,6 +248,18 @@ Sidebar **Watch List** page: new videos from followed YouTube channels, kept unt
 - **UI (`views/WatchView.tsx`):** cards with thumbnail, title, date, description clamped to 3 lines (Show more), **Mark watched** (toast with Undo); collapsible Recently watched with Undo; **Channels** panel to add (URL/handle + Hide Shorts) / remove channels and toggle Hide Shorts. Links open in the default browser through the window-open handler. Sidebar badge = unwatched count. CSP allows `img-src https://*.ytimg.com` for thumbnails.
 - **MCP:** `get_watch_list`, `mark_watched`. The MCP server doesn't fetch feeds; it reads what the app last stored.
 - Patreon is not supported yet. Its per-user private RSS link (Patreon › Membership › "Get RSS link", podcast-style RSS 2.0) could be added later as a second source type with an RSS 2.0 parser; the link is a secret, so it would need to be stored privately.
+
+### Phase 1.12 — Email (done)
+Sidebar **Email** page: Matt's Gmail, **read-only**, sorted into Gmail's own tabs.
+- **Connection:** IMAP to `imap.gmail.com:993` (TLS) with a Google **app password** (needs 2-Step Verification; https://myaccount.google.com/apppasswords). Settings form on the page: *Test & save* (logs in and opens All Mail before saving), *Test only*, *Remove* (forgets the credentials and clears the cache). App passwords are accepted with or without Google's spaces.
+- **Credentials:** `DpapiCredentialStore` encrypts `{ address, appPassword }` with Windows DPAPI (CurrentUser) through PowerShell `[ProtectedData]` (secrets go over stdin as base64, never on a command line) into `gmail-credentials.dpapi` next to the DB (`.gitignore`d). The app and the MCP server can both decrypt it (same Windows user); each caches it in memory until the file's mtime changes. The renderer only ever gets the address.
+- **Read-only:** All Mail (found by its `\All` special-use flag, so the account's language doesn't matter) is opened with `EXAMINE`; bodies use `BODY.PEEK`, so opening a message in Forge Desk leaves it unread in Gmail. The mock server in tests records any non-read-only command as a violation and sets `\Seen` on non-PEEK fetches, and the tests assert neither happens.
+- **Tabs** (`EMAIL_CATEGORY_INFO`): Primary / Promotions / Social / Updates / Forums = `X-GM-RAW "in:inbox category:<name>"`, Starred = `is:starred`, Important = `is:important` (those two include archived mail, like Gmail). Unread/total per tab come from Gmail's own search counts (`… is:unread`), not just the cached messages. Sidebar badge = Primary unread.
+- **Cache** (migration 9): `email_messages` (keyed by `X-GM-MSGID`; `uid`, `thread_id` (`X-GM-THRID`), from, subject, ~200-char preview, `date` = INTERNALDATE, unread/starred/important, `has_attachments`), `email_category_messages` (tab membership), `email_categories` (counts), `email_sync` (single row: account hash, mailbox, UIDVALIDITY, last sync/attempt/error). Newest `EMAIL_PER_CATEGORY` (50) per tab; messages under no tab are dropped. A sync re-reads flags for all of them but fetches ENVELOPE/BODYSTRUCTURE and a short `BODY.PEEK[part]<0.n>` preview only for new ones. A new UIDVALIDITY or a different account rebuilds the cache. No bodies are cached.
+- **Syncing:** the renderer asks for a sync at app start and on `online`; the main process syncs every `EMAIL_REFRESH_MINUTES` (5) and on *Refresh*; one sync at a time; `db:changed` after each. Offline: the last cache stays, `offline: true` + error (banner on the page); opening a message offline shows its preview with a note.
+- **Reading:** `getMessage` fetches BODYSTRUCTURE, then only the text/plain and text/html parts (up to 2 MB each, never attachments). HTML is shown with `emailSrcDoc()` in an `<iframe sandbox="allow-popups allow-popups-to-escape-sandbox">` (no scripts, no same-origin) whose own CSP is `default-src 'none'` and `img-src data:`, so remote images (tracking pixels) are blocked until *Load images*. The app CSP allows `img-src https: http:` only so that button can work (a srcdoc frame is also bound by its parent's CSP). `sanitizeEmailHtml()` also strips scripts, frames, forms, meta/base/link, `on*` handlers and `javascript:`/non-image `data:` URLs. Links open in the default browser (the window-open handler now only opens http(s)/mailto). Also *Show as text*, attachment names/sizes, and *Open in Gmail* (`gmailUrl()`: `#all/<thread id in hex>` with `authuser=<address>`).
+- **Search** (`filterEmails`): every word must match sender name/address, subject or preview, across all loaded mail (all tabs); results show their tabs.
+- **MCP:** `list_emails`, `get_email` (read-only; the MCP server syncs itself when its cache is stale, using the same DPAPI file). Tests point `FORGE_DESK_IMAP_HOST` / `_PORT` / `_INSECURE=1` at the mock server; plain TCP is refused for anything but loopback.
 
 ### Phase 2 — Kanban + timeline views
 **Board (done)** — sidebar **Board** page (`src/renderer/src/views/BoardView.tsx`, model in `src/shared/db/board.ts`):

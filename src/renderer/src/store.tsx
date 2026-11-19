@@ -12,6 +12,7 @@ import type {
   WatchVideo
 } from '@shared/db/model.ts'
 import { toLocalDateString } from '@shared/db/dates.ts'
+import type { EmailList } from '@shared/email/model.ts'
 import { loadPref, longDate, savePref } from './lib'
 
 const api = window.forge
@@ -66,6 +67,8 @@ export interface ForgeData {
   removeWatchChannel: (channelId: string) => Promise<void>
   setWatchHideShorts: (channelId: string, hide: boolean) => Promise<void>
   checkWatchFeeds: (opts?: { quiet?: boolean }) => Promise<void>
+  /** Email page: cached Gmail headers + per-tab unread counts (null until first load) */
+  email: EmailList | null
 }
 
 let noticeSeq = 0
@@ -79,6 +82,7 @@ export function useForgeData(): ForgeData {
   const [queue, setQueue] = useState<QueueStatus | null>(null)
   const [watch, setWatch] = useState<WatchList | null>(null)
   const [watchChecking, setWatchChecking] = useState(false)
+  const [email, setEmail] = useState<EmailList | null>(null)
   const [assigneeFilter, setAssigneeFilterState] = useState<AssigneeFilter>(() => {
     try {
       return (localStorage.getItem('forge:assigneeFilter') as AssigneeFilter | null) ?? 'all'
@@ -116,12 +120,13 @@ export function useForgeData(): ForgeData {
   const refresh = useCallback(async () => {
     const mine = ++seq.current
     try {
-      const [t, c, d, q, w] = await Promise.all([
+      const [t, c, d, q, w, m] = await Promise.all([
         api.getTree({ view: 'active', assignee: assigneeFilter === 'all' ? undefined : assigneeFilter }),
         api.getTree({ view: 'completed' }),
         api.getToday(toLocalDateString()),
         api.getQueueStatus(),
-        api.getWatchList()
+        api.getWatchList(),
+        api.email.list()
       ])
       if (mine !== seq.current) return // a newer refresh superseded this one
       setTree(t)
@@ -129,6 +134,7 @@ export function useForgeData(): ForgeData {
       setToday(d)
       setQueue(q)
       setWatch(w)
+      setEmail(m)
       setLoaded(true)
       setVersion((v) => v + 1)
     } catch (e) {
@@ -227,7 +233,11 @@ export function useForgeData(): ForgeData {
   // Watch List feeds: check on app start and when the network comes back (the main process also
   // checks on a timer). It signals db:changed when a check finishes, which refreshes the data.
   useEffect(() => {
-    const check = (): void => void api.checkWatchFeeds().catch(() => undefined)
+    const check = (): void => {
+      void api.checkWatchFeeds().catch(() => undefined)
+      // Email: sync on app start / reconnect (the main process also syncs every 5 minutes).
+      void api.email.sync().catch(() => undefined)
+    }
     check()
     const onOnline = check
     window.addEventListener('online', onOnline)
@@ -238,6 +248,7 @@ export function useForgeData(): ForgeData {
     tree,
     queue,
     watch,
+    email,
     watchChecking,
     markWatched,
     markUnwatched,

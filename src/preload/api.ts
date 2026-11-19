@@ -24,6 +24,7 @@ import type {
   WatchVideo
 } from '../shared/db/model.ts'
 import type { WebsiteConfig, WebsiteTaskboard } from '../shared/website/model.ts'
+import type { EmailAccountInput, EmailList, EmailMessage, EmailSyncResult } from '../shared/email/model.ts'
 
 export type IpcResult<T> = { ok: true; data: T } | { ok: false; error: string }
 
@@ -56,9 +57,26 @@ export interface ForgeApi {
   setWatchHideShorts(channelId: string, hide: boolean): Promise<WatchChannel>
   /** Check every channel's feed now (also runs on start and on a timer in the main process). */
   checkWatchFeeds(): Promise<WatchCheckResult>
+  email: EmailApi
   /** Fires when the database is changed by another process (e.g. the MCP server). */
   onExternalChange(cb: () => void): () => void
   assets: AssetsApi
+}
+
+/** Read-only Gmail. The app password never reaches the renderer after it is saved. */
+export interface EmailApi {
+  /** Cached headers + per-tab counts (no network) */
+  list(): Promise<EmailList>
+  /** One message with its body, fetched live with BODY.PEEK (stays unread in Gmail) */
+  get(id: string): Promise<EmailMessage>
+  /** Sync now (also on start and every 5 minutes) */
+  sync(): Promise<EmailSyncResult>
+  /** Log in with these details without saving them */
+  testAccount(input: EmailAccountInput): Promise<{ ok: true; address: string; mailbox: string }>
+  /** Test, then save (DPAPI-encrypted) and sync */
+  saveAccount(input: EmailAccountInput): Promise<{ address: string }>
+  /** Forget the address + app password and the cached mail */
+  removeAccount(): Promise<void>
 }
 
 /** AI asset library. Files are shown via forge-asset://file/<id> and forge-asset://thumb/<id>. */
@@ -108,6 +126,12 @@ export const CHANNELS = {
   setWatchHideShorts: 'watch:setHideShorts',
   checkWatchFeeds: 'watch:check',
   dbChanged: 'db:changed',
+  emailList: 'email:list',
+  emailGet: 'email:get',
+  emailSync: 'email:sync',
+  emailTestAccount: 'email:testAccount',
+  emailSaveAccount: 'email:saveAccount',
+  emailRemoveAccount: 'email:removeAccount',
   assetsSearch: 'assets:search',
   assetsGet: 'assets:get',
   assetsUpdate: 'assets:update',

@@ -8,3 +8,5 @@ dist/
 *.db-wal
 website-config.json
 website-cache.json
+gmail-credentials.dpapi
+gmail-credentials.dpapi.tmp

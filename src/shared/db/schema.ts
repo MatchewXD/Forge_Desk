@@ -216,6 +216,49 @@ const MIGRATIONS: (string | Migration)[] = [
     VALUES ('UCKl1rNF6tE8waTadKDiYKmg', 'Based Camp with Simone & Malcolm Collins',
             'https://www.youtube.com/@SimoneandMalcolm', 1, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
   `
+  },
+  // 9: Email page — local cache of recent Gmail headers (no bodies, no credentials).
+  {
+    present: (db) => hasTable(db, 'email_messages') && hasTable(db, 'email_sync'),
+    sql: `
+  CREATE TABLE email_messages (
+    msg_id           TEXT PRIMARY KEY,
+    uid              INTEGER NOT NULL,
+    thread_id        TEXT NOT NULL,
+    from_name        TEXT NOT NULL DEFAULT '',
+    from_address     TEXT NOT NULL DEFAULT '',
+    subject          TEXT NOT NULL DEFAULT '',
+    preview          TEXT NOT NULL DEFAULT '',
+    date             TEXT NOT NULL,
+    unread           INTEGER NOT NULL DEFAULT 0,
+    starred          INTEGER NOT NULL DEFAULT 0,
+    important        INTEGER NOT NULL DEFAULT 0,
+    has_attachments  INTEGER NOT NULL DEFAULT 0,
+    fetched_at       TEXT NOT NULL
+  );
+  CREATE INDEX idx_email_messages_date ON email_messages(date);
+  CREATE TABLE email_category_messages (
+    category  TEXT NOT NULL,
+    msg_id    TEXT NOT NULL REFERENCES email_messages(msg_id) ON DELETE CASCADE,
+    PRIMARY KEY (category, msg_id)
+  ) WITHOUT ROWID;
+  CREATE INDEX idx_email_category_messages_msg ON email_category_messages(msg_id);
+  CREATE TABLE email_categories (
+    category   TEXT PRIMARY KEY,
+    unread     INTEGER NOT NULL DEFAULT 0,
+    total      INTEGER NOT NULL DEFAULT 0
+  );
+  CREATE TABLE email_sync (
+    id               INTEGER PRIMARY KEY CHECK (id = 1),
+    account_key      TEXT,
+    mailbox          TEXT,
+    uid_validity     TEXT,
+    last_sync_at     TEXT,
+    last_attempt_at  TEXT,
+    last_error       TEXT
+  );
+  INSERT INTO email_sync (id) VALUES (1);
+  `
   }
 ]
 
