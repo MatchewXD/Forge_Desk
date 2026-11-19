@@ -12,7 +12,9 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js'
 import { z } from 'zod'
 import {
+  ASSET_KINDS,
   ASSIGNEES,
+  AssetRepository,
   LEVELS,
   PRIORITIES,
   RECURRENCES,
@@ -30,13 +32,14 @@ const AGENT = (ASSIGNEES as readonly string[]).includes(agentEnv ?? '') ? (agent
 const dbPath = defaultDbPath()
 const db = openDatabase(dbPath)
 const repo = new TaskRepository(db)
+const assets = new AssetRepository(db)
 
 const server = new McpServer({ name: 'forge-desk', version: '0.1.0' })
 
 /** Run a repository call and return its result as JSON (or a tool error). */
-function run(fn: () => unknown): CallToolResult {
+async function run(fn: () => unknown): Promise<CallToolResult> {
   try {
-    const result = fn()
+    const result = await fn()
     return { content: [{ type: 'text', text: JSON.stringify(result ?? { ok: true }, null, 2) }] }
   } catch (err) {
     return { isError: true, content: [{ type: 'text', text: err instanceof Error ? err.message : String(err) }] }
@@ -300,6 +303,84 @@ server.registerTool(
     annotations: { readOnlyHint: true }
   },
   (a) => run(() => repo.getToday(a.today, a.days))
+)
+
+server.registerTool(
+  'search_assets',
+  {
+    title: 'Search AI assets',
+    description:
+      "Search Forge Desk's AI asset library: the images, videos and audio files under the scan folders " +
+      '(by default E:\Coding\Art_Projects\generated and E:\Coding\Art_Projects\Together_Forge). ' +
+      'Each result has id, path, kind, size, dimensions/duration, tags, prompt, tool, linked project and ' +
+      'notes. text matches the file name, folder, prompt, tags, notes and tool (every word must match). ' +
+      'Results are newest first unless sort says otherwise; total is the number of matches. The app keeps the ' +
+      'index current; pass rescan=true to refresh it from disk first. Folders named "Explicit" are never indexed.',
+    inputSchema: {
+      text: z.string().optional(),
+      kind: z.enum(ASSET_KINDS).optional(),
+      folder: z.string().optional().describe('Absolute folder path: only assets in it or below it'),
+      tag: z.string().optional(),
+      project_id: id.nullable().optional().describe('Linked project id; null = assets with no project'),
+      from: date.optional().describe('Modified on or after this date'),
+      to: date.optional().describe('Modified on or before this date'),
+      sort: z.enum(['newest', 'oldest', 'name']).optional(),
+      limit: z.number().int().min(1).max(500).optional().describe('Default 50'),
+      offset: z.number().int().min(0).optional(),
+      rescan: z.boolean().optional().describe('Re-read the scan folders before searching (read-only)')
+    },
+    annotations: { readOnlyHint: true }
+  },
+  (a) =>
+    run(async () => {
+      if (a.rescan) await assets.rescan()
+      return assets.search({
+        text: a.text,
+        kind: a.kind,
+        folder: a.folder,
+        tag: a.tag,
+        projectId: a.project_id,
+        from: a.from,
+        to: a.to,
+        sort: a.sort,
+        limit: a.limit ?? 50,
+        offset: a.offset
+      })
+    })
+)
+
+server.registerTool(
+  'update_asset',
+  {
+    title: 'Update AI asset',
+    description:
+      "Organize an asset from search_assets. Metadata is stored in Forge Desk's database only; the file " +
+      'itself is never changed, moved or renamed. Only the fields you pass change. tags replaces all tags; ' +
+      'add_tags / remove_tags edit them (tags are lower-cased). project_id must be a project-level item ' +
+      '(null unlinks). Setting prompt marks it as entered by hand, so auto-import never overwrites it.',
+    inputSchema: {
+      id,
+      tags: z.array(z.string()).optional(),
+      add_tags: z.array(z.string()).optional(),
+      remove_tags: z.array(z.string()).optional(),
+      prompt: z.string().optional(),
+      tool: z.string().optional().describe('The AI tool that made it, e.g. RFAB.ai'),
+      project_id: id.nullable().optional(),
+      notes: z.string().optional()
+    }
+  },
+  (a) =>
+    run(() =>
+      assets.updateAsset(a.id, {
+        tags: a.tags,
+        addTags: a.add_tags,
+        removeTags: a.remove_tags,
+        prompt: a.prompt,
+        tool: a.tool,
+        projectId: a.project_id,
+        notes: a.notes
+      })
+    )
 )
 
 const shutdown = (): void => {

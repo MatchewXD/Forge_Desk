@@ -25,6 +25,27 @@ const api: ForgeApi = {
     const listener = (): void => cb()
     ipcRenderer.on(CHANNELS.dbChanged, listener)
     return () => ipcRenderer.removeListener(CHANNELS.dbChanged, listener)
+  },
+  assets: {
+    search: (q) => call(CHANNELS.assetsSearch, q),
+    get: (id) => call(CHANNELS.assetsGet, id),
+    update: (id, patch) => call(CHANNELS.assetsUpdate, id, patch),
+    setMediaInfo: (id, info) => call(CHANNELS.assetsSetMediaInfo, id, info),
+    rescan: () => call(CHANNELS.assetsRescan),
+    folders: () => call(CHANNELS.assetsFolders),
+    tags: () => call(CHANNELS.assetsTags),
+    projects: () => call(CHANNELS.assetsProjects),
+    roots: () => call(CHANNELS.assetsRoots),
+    addRoot: (path) => call(CHANNELS.assetsAddRoot, path),
+    removeRoot: (path) => call(CHANNELS.assetsRemoveRoot, path),
+    pickFolder: () => call(CHANNELS.assetsPickFolder),
+    showInFolder: (id) => call(CHANNELS.assetsShowInFolder, id),
+    hasFfmpeg: () => call(CHANNELS.assetsFfmpeg),
+    onChange: (cb) => {
+      const listener = (): void => cb()
+      ipcRenderer.on(CHANNELS.assetsChanged, listener)
+      return () => ipcRenderer.removeListener(CHANNELS.assetsChanged, listener)
+    }
   }
 }
 

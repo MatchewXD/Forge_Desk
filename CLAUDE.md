@@ -15,6 +15,7 @@ A personal Windows desktop app for managing all of my projects in one place: lon
 - `npm run build` — production bundle into `out/`
 - `npm run typecheck` — type-check main/preload/shared and renderer
 - `npm run test:db` — smoke-test the shared DB layer in plain Node against a temp database
+- `npm run test:assets` — AI asset library test (scanner, the "Explicit" hard block, prompt import, search, metadata, read-only check) in plain Node against a temp database and a temp folder tree
 - `npm run test:mcp` — end-to-end test of the MCP server over stdio (spawns it, calls every tool) against a temp database
 - `npm run mcp` — run the MCP server on stdio (normally launched by Claude, not by hand)
 - `npm run dist` — build the Windows installer: `dist/Forge-Desk-Setup-<version>.exe` (unpacked app in `dist/win-unpacked/`)
@@ -33,11 +34,15 @@ src/
     schema.ts       Migrations, keyed off PRAGMA user_version
     connection.ts   openDatabase(), defaultDbPath() (WAL + busy_timeout for multi-process use)
     repository.ts   TaskRepository: all reads/writes and business rules
+    assets.ts       AssetRepository: AI asset library roots, index, search, metadata (Phase 3)
+    asset-scan.ts   Read-only folder walker + image header reader; enforces the "Explicit" block
+    asset-import.ts Prompt auto-import from sidecars/logs (shots_log.jsonl, *_job.json, <stem>.txt)
     index.ts        Public entry point (Node-only: pulls in node:sqlite)
-  mcp/server.ts     MCP server (stdio). Eleven tools, each a thin wrapper over TaskRepository
-  main/             Electron main process: window, IPC handlers -> TaskRepository, external-change watcher
+  mcp/server.ts     MCP server (stdio). Thirteen tools, each a thin wrapper over TaskRepository / AssetRepository
+  main/             Electron main process: window, IPC handlers -> TaskRepository, external-change watcher;
+                    assets.ts = forge-asset:// protocol, thumbnail cache, asset file watcher, asset IPC
   preload/          contextBridge exposing a typed `window.forge` API
-  renderer/         React UI (sidebar, Tasks tree, Today screen, Completed archive, detail panel)
+  renderer/         React UI (sidebar, Tasks tree, Today screen, Completed archive, AI Assets, detail panel)
 scripts/            Node scripts run directly with Node's type stripping: tests (*-smoke.ts), queue.ts
                     (the /work-queue runner), install-commands.ts, make-icon.py
 tools/claude-code/  Source of the user-level /next-task and /work-queue commands (installed to
@@ -54,7 +59,7 @@ electron-builder.yml  Windows installer config (NSIS, per-user) — `npm run dis
 
 ## Conventions
 
-- **All business rules live in `TaskRepository`**, never in IPC handlers or UI. The app and the MCP server must behave identically, so anything both need goes in `src/shared/db`.
+- **All business rules live in `TaskRepository`** (assets: `AssetRepository`), never in IPC handlers or UI. The app and the MCP server must behave identically, so anything both need goes in `src/shared/db`.
 - `src/shared/db` uses only erasable TypeScript (no enums, no parameter properties, no namespaces) and `.ts` extensions on relative imports, so it runs directly under `node` with type stripping as well as through Vite.
 - The renderer may import **only** `model.ts` and `dates.ts` from shared (types/pure helpers). Never import `index.ts`/`repository.ts` into renderer code.
 - Deadlines are local calendar dates stored as `YYYY-MM-DD` text. Timestamps (`created_at`, etc.) are ISO strings.
@@ -78,7 +83,7 @@ Every item has: `title`, `description`, `status` (`todo` / `in_progress` / `bloc
 
 `task_notes` (task_id → tasks, cascade delete; `created_at`, `author` (same values as assignee), `text`) is an **append-only** log per item: `addNote` / `listNotes` only, and triggers reject UPDATE and DELETE except the cascade when the item itself is deleted.
 
-**Migrations:** `migrate()` turns foreign keys off while migrations run (so a migration can rebuild a table — SQLite can't alter a CHECK), runs `foreign_key_check` before each commit, and re-reads `user_version` under the write lock because the app and the MCP server may start at the same time. Migration 3 rebuilds `tasks` this way; migration 4 adds `repo_path`; migration 5 adds `queue_state`.
+**Migrations:** `migrate()` turns foreign keys off while migrations run (so a migration can rebuild a table — SQLite can't alter a CHECK), runs `foreign_key_check` before each commit, and re-reads `user_version` under the write lock because the app and the MCP server may start at the same time. Migration 3 rebuilds `tasks` this way; migration 4 adds `repo_path`; migration 5 adds `queue_state`; migration 6 adds the asset library tables (`app_settings`, `asset_roots`, `assets`, `asset_tags`).
 
 `queue_state` is a single row (id 1) for the `/work-queue` runner: `status` (`running` = on a task, `idle` = waiting, `paused`, `stopped`), `paused` (pause requested; takes effect between tasks), `current_task_id`, `started_at`, `ends_at`, `heartbeat_at`, `stopped_reason`, `blocked_streak`. `getQueueStatus()` derives `alive`: not stopped and a heartbeat within `QUEUE_STALE_SECONDS` (150s) while waiting/paused, or `QUEUE_STALE_RUNNING_SECONDS` (4h) while on a task (a subagent is working and can't heartbeat).
 
@@ -123,6 +128,8 @@ Tools (thin wrappers over `TaskRepository` — no logic of their own; tool args 
 - `get_today` — overdue / due today / next N days (same query as the Today screen)
 - `get_queue_status` — the `/work-queue` runner: status, current task, heartbeat age, `alive`, end time, stop reason
 - `set_queue_paused` — pause/resume the runner (takes effect between tasks; can't start a stopped one)
+- `search_assets` — search the AI asset library (text / kind / folder / tag / project_id / from / to / sort / limit / offset; `rescan: true` refreshes the index from disk first)
+- `update_asset` — set tags (or add_tags / remove_tags), prompt, tool, project_id (a project-level item; null unlinks), notes
 
 How it fits together:
 - Runs as TypeScript directly (`node src/mcp/server.ts`, Node >= 22.18 type stripping) — no build step. `src/mcp/package.json` marks it ESM.
@@ -147,7 +154,7 @@ Registration:
 ### Phase 1.7 — Claude Code handoff (done)
 Queue work for Claude Code from the app, have it built on a branch, review the result.
 1. In Forge Desk, create an item, set **Assignee: Claude Code**, write the spec in the description (and notes).
-2. In Claude Code, in the project's repo (see Phase 1.8), run **`/next-task`** (or `/next-task <id>`). It needs the `forge-desk` MCP server enabled and a clean working tree. It picks the highest-priority `todo` item assigned to `claude-code` (then earliest deadline, then lowest id), sets it `in_progress`, implements it on `claude/task-<id>-<slug>` from `main`, runs the repo's verification commands from its CLAUDE.md (here: typecheck / test:db / test:mcp / test:queue / build), commits (no push or merge), adds a report note (what was built, branch and commit, how to test, what needs the user), and sets the status to `review`. If the spec is unclear or the checks keep failing, it adds a note and sets the status to `blocked` instead. If nothing is queued, it says so and stops.
+2. In Claude Code, in the project's repo (see Phase 1.8), run **`/next-task`** (or `/next-task <id>`). It needs the `forge-desk` MCP server enabled and a clean working tree. It picks the highest-priority `todo` item assigned to `claude-code` (then earliest deadline, then lowest id), sets it `in_progress`, implements it on `claude/task-<id>-<slug>` from `main`, runs the repo's verification commands from its CLAUDE.md (here: typecheck / test:db / test:assets / test:mcp / test:queue / build), commits (no push or merge), adds a report note (what was built, branch and commit, how to test, what needs the user), and sets the status to `review`. If the spec is unclear or the checks keep failing, it adds a note and sets the status to `blocked` instead. If nothing is queued, it says so and stops.
 3. Review the branch, then mark the item done (or add a note and set it back to `todo`).
 
 Data/UI: `assignee` field and filter (Tasks page), `review` status, append-only notes in the detail panel; MCP `add_note` / `list_notes` and `assignee` on create/update/list.
@@ -183,5 +190,12 @@ Matt talks only to Claude in chat; Claude queues tasks (assignee `claude-code`, 
 - Kanban board grouped by status, filterable by vision/project, drag to change status
 - Timeline (Gantt-style) view of deadlines across milestones and tasks
 
-### Phase 3 — AI asset library (planned)
-- Library of AI-related assets (prompts, generated images, model outputs, reference files) linked to projects/tasks, with tagging and search
+### Phase 3 — AI asset library (done)
+Sidebar **AI Assets** page: browse, search and organize the AI-generated images, video and audio under the scan folders.
+- **Scan roots** (`asset_roots`): default `E:\Coding\Art_Projects\generated` and `E:\Coding\Art_Projects\Together_Forge`, seeded once (flag in `app_settings`); edit them with **Scan folders** on the page. `FORGE_DESK_ASSET_ROOTS` (`;`-separated) overrides the defaults before seeding (tests use it). Types: `ASSET_EXTENSIONS` in `model.ts`.
+- **Hard block:** any path with a segment named `Explicit` (any case) is never scanned, listed, thumbnailed or indexed (`isBlockedAssetPath()` in `model.ts`). Enforced in layers: `addRoot` rejects it; `scanAssetRoots` skips blocked roots (also by realpath) and never descends into, stats or returns a blocked entry, and never follows links; `applyScan` purges any blocked row; `getAsset`/`search`/`listFolders` filter them; the main process re-checks before serving a file, thumbnail or "Show in Explorer", and the watcher ignores events under them. Prompt imports only fill rows already in the index. `test:assets` covers all of this. Never open `E:\Coding\Art_Projects\Explicit` when building or testing.
+- **Read-only on asset files:** nothing writes to the scan folders. Metadata (tags, prompt, tool, project, notes) is only in the DB. "Show in Explorer" only selects the file.
+- **Index** (`assets`): one row per file (`path_key` = lower-cased forward-slash path for identity), size/mtime, `modified_date` (local date, for filtering), width/height (from the image header at scan time; video/audio dims and duration are filled in by the player via `setMediaInfo`), `prompt` + `prompt_source` (`manual`/`import`) + `imported_from`, `tool`, `project_id` (→ tasks, `ON DELETE SET NULL`, must be a project), `notes`, `missing`. Tags in `asset_tags` (lower-cased). Files that disappear (or whose root is removed) are kept with `missing = 1` so their metadata comes back if the file does; a file under nested roots belongs to the deepest root.
+- **Scanning** is async `readdir`/`stat` plus one transaction; only new/changed images get a header read. ~1,700 files: ~0.4 s first scan, ~40 ms rescan. Hidden folders, `node_modules` and `__pycache__` are skipped. The app scans at start and whenever the Assets page opens, and `fs.watch` (recursive, per root) triggers a debounced rescan; the renderer reloads on `assets:changed` and on external DB changes (MCP edits).
+- **Prompt auto-import** (`asset-import.ts`): the RFAB scripts in Art_Projects log every generation to `Together_Forge/tools/shots_log.jsonl` (`file` relative to Together_Forge, `prompt`, `model`); job files like `drafts/F01/F01_kling_v1_job.json` hold one; `<stem>.txt` next to `<stem>.png` counts too. `scripts/generate_image.py` saves no prompt. Imports fill `prompt` (tool `RFAB.ai (<model>)`) and never overwrite a prompt edited in Forge Desk (`prompt_source = 'manual'`). Sidecars are cached by size+mtime.
+- **Files and thumbnails** go through the privileged `forge-asset://` scheme (`src/main/assets.ts`): `forge-asset://file/<id>` (with HTTP Range, for seeking) and `forge-asset://thumb/<id>`. Thumbnails are cached in `%APPDATA%\ForgeDesk	humbs` (next to the DB file), keyed by path+size+mtime: ffmpeg (`FFMPEG_PATH` or on PATH) for images and video frames, else Electron's `nativeImage` for images, else the original image; video without ffmpeg (and audio) shows a placeholder. The renderer CSP allows `img-src`/`media-src forge-asset:`.
