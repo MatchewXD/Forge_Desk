@@ -61,6 +61,8 @@ think between waits. Read its JSON:
 > - Nobody is watching: never ask questions or wait for answers. Wherever /next-task says to stop and
 >   report, do what it says on the task (note + status) and finish.
 > - Never push and never merge.
+> - A task whose title starts with `[setup]` may run in a repo with no CLAUDE.md: its job is to create
+>   one. Follow the brief's [setup] rules (discover commands, read-only checks only, commit only CLAUDE.md).
 >
 > - If a tool or command you need is denied, don't work around it: note it on the task (if you can) and
 >   say exactly which tool/command was denied in your final paragraph.

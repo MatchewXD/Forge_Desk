@@ -56,7 +56,22 @@ Arguments: `$ARGUMENTS`
 - `get_task` for the chosen id. The **description plus all notes (oldest first)** are the spec. Later
   notes override earlier ones. Use the `ancestors` for context and the children (micro-tasks) as a
   checklist. Done children are already finished.
-- Read `<repo root>/CLAUDE.md`.
+- **`[setup]` tasks:** if the item's title starts with `[setup]` (case-insensitive), its job is to
+  create the repo's CLAUDE.md, so a missing CLAUDE.md does **not** block it. Skip the CLAUDE.md
+  checks below and follow the **[setup] rules** instead, in every step after this one:
+  - Don't guess build/test commands. Discover them from what the repo already has: `package.json`
+    scripts, `README*`, `AGENTS.md`, `CONTRIBUTING*`, Makefile/justfile, CI workflows, lockfiles,
+    `pyproject.toml`/`Cargo.toml`/`go.mod`, etc. Only write down a command the repo itself defines or
+    documents; if you can't find any, say so in CLAUDE.md rather than inventing one.
+  - Run only **read-only** checks (listing and reading files, `git status`/`git log`, `--version`,
+    `--help`). Don't install dependencies, build, run tests, start the app or change any file other
+    than CLAUDE.md.
+  - Write `<repo root>/CLAUDE.md` (what the project is, stack, layout, conventions, and the
+    commands you found, marking which ones are the verification commands), and commit **only that
+    file** on the new branch (step 5). Step 7 is the read-only checks above, not CLAUDE.md commands.
+  - If the repo already has a CLAUDE.md, follow the spec (it may ask you to improve it); still commit
+    only CLAUDE.md.
+- Read `<repo root>/CLAUDE.md` (not for `[setup]` tasks, see above).
   - **If it doesn't exist:** `add_note` "Blocked: this repo (`<repo root>`) has no CLAUDE.md, so I
     don't know its build and test commands and won't guess. Add a CLAUDE.md (stack, conventions,
     build/test commands), then set this back to todo." Then `update_task` status `blocked`, tell the
@@ -75,7 +90,8 @@ Arguments: `$ARGUMENTS`
 
 ## 6. Implement
 
-- Build what the spec asks for, no more, following CLAUDE.md's stack and conventions.
+- Build what the spec asks for, no more, following CLAUDE.md's stack and conventions. (`[setup]`
+  task: write CLAUDE.md per the [setup] rules in step 4, and nothing else.)
 - Add or extend tests where the change has logic, in the style the repo already uses.
 - Update CLAUDE.md if you change the architecture, data model, tools, or commands.
 - If the item has micro-task children, complete each one you finish with `complete_task`.
@@ -85,11 +101,13 @@ Arguments: `$ARGUMENTS`
 Run **every verification command from CLAUDE.md** and make them pass. If something still fails after
 a genuine attempt to fix it, commit the work in progress anyway (step 8), then in step 9 set the status
 to `blocked` instead of `review`, and put the failing command and the relevant output in the note.
+For a `[setup]` task, run none of them: only the read-only checks from step 4. In the report, list the
+commands you found and where each came from, marked "not run (setup task)".
 
 ## 8. Commit
 
-- `git add` only the files you changed (never `.env`, local settings, databases or build output), then
-  commit on the task branch with a message like `Forge #<id>: <title>` plus a short body.
+- `git add` only the files you changed (for a `[setup]` task: only `CLAUDE.md`; never `.env`, local
+  settings, databases or build output), then commit on the task branch with a message like `Forge #<id>: <title>` plus a short body.
 - Don't push and don't merge. The user reviews first.
 - Record the short commit hash (`git rev-parse --short HEAD`).
 

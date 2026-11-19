@@ -2,10 +2,11 @@
 // session drives it, against throwaway git repos and a temp DB:
 //   npm run test:queue
 // Covers: empty queue, a task queued while waiting, priority across two projects, a dirty repo,
-// a repo outside the session folder, pause/resume, 3 blocked in a row, and the time limit.
+// a repo outside the session folder, the /next-task brief (incl. the [setup] rule), pause/resume,
+// 3 blocked in a row, and the time limit.
 import assert from 'node:assert/strict'
 import { execFile, execFileSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { promisify } from 'node:util'
@@ -121,6 +122,23 @@ try {
   const { stdout: brief } = await run(process.execPath, [QUEUE, 'brief'], { cwd: session, env })
   assert.match(brief, /^---\r?\ndescription: Pick up the top Forge Desk item/)
   assert.match(brief, /# \/next-task/)
+  // ...including the [setup] exception: a repo with no CLAUDE.md blocks normal tasks, but a task
+  // titled "[setup] ..." runs there to create it (discover commands, read-only checks, commit only CLAUDE.md)
+  assert.match(brief, /title starts with `\[setup\]`/)
+  assert.match(brief, /missing CLAUDE\.md does \*\*not\*\* block it/)
+  assert.match(brief, /Don't guess build\/test commands/)
+  assert.match(brief, /only \*\*read-only\*\* checks/)
+  assert.match(brief, /commit \*\*only that\s+file\*\*/)
+  assert.match(brief, /has no CLAUDE\.md, so I\s+don't know its build and test commands/) // normal rule kept
+  const workQueueCmd = readFileSync(resolve(import.meta.dirname, '../tools/claude-code/work-queue.md'), 'utf8')
+  assert.match(workQueueCmd, /title starts with `\[setup\]` may run in a repo with no CLAUDE\.md/)
+  // and the runner hands a [setup] task out in a repo that has no CLAUDE.md (alpha has none)
+  assert.ok(!existsSync(join(repoA, 'CLAUDE.md')))
+  const setupTask = todo(mA.id, '[setup] Write CLAUDE.md', 'urgent')
+  w = await q('wait', '--max-seconds', '5')
+  assert.deepEqual([w.event, w.taskId, w.skipped.length], ['task', setupTask.id, 0])
+  repo.updateTask(setupTask.id, { status: 'review' })
+  assert.equal((await q('done', String(setupTask.id))).blockedStreak, 0)
 
   // Pause: a ready task is NOT picked up while paused; resume picks it up
   repo.setQueuePaused(true)
