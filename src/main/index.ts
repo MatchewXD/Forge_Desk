@@ -11,6 +11,7 @@ import {
   defaultDbPath,
   openDatabase
 } from '../shared/db/index.ts'
+import { WebsiteTaskboardService, type WebsiteConfig } from '../shared/website/index.ts'
 import { CHANNELS, type IpcResult } from '../preload/api'
 // Multi-size .ico (16-256px) used for the window and taskbar; `?asset` copies it next to the
 // bundled main process so the path works in dev and in a packaged app.
@@ -19,11 +20,22 @@ import appIcon from '../../build/icon.ico?asset'
 let db: DatabaseSync
 let repo: TaskRepository
 let mainWindow: BrowserWindow | null = null
+let website: WebsiteTaskboardService
 
 function handle<A extends unknown[], T>(channel: string, fn: (...args: A) => T): void {
   ipcMain.handle(channel, (_event, ...args): IpcResult<T> => {
     try {
       return { ok: true, data: fn(...(args as A)) }
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) }
+    }
+  })
+}
+
+function handleAsync<A extends unknown[], T>(channel: string, fn: (...args: A) => Promise<T>): void {
+  ipcMain.handle(channel, async (_event, ...args): Promise<IpcResult<T>> => {
+    try {
+      return { ok: true, data: await fn(...(args as A)) }
     } catch (err) {
       return { ok: false, error: err instanceof Error ? err.message : String(err) }
     }
@@ -50,6 +62,10 @@ function registerIpc(dbPath: string): void {
   handle(CHANNELS.deleteTask, (id: number) => repo.deleteTask(id))
   handle(CHANNELS.dbPath, () => dbPath)
   handle(CHANNELS.getQueueStatus, () => repo.getQueueStatus())
+  // Website taskboard (read-only, from Supabase): the main process does the fetching and caching.
+  handle(CHANNELS.getWebsiteConfig, () => website.getConfig())
+  handle(CHANNELS.saveWebsiteConfig, (input: WebsiteConfig) => website.saveConfig(input))
+  handleAsync(CHANNELS.getWebsiteTaskboard, (refresh?: boolean) => website.getTaskboard({ refresh }))
 }
 
 /**
@@ -105,6 +121,7 @@ app.whenReady().then(() => {
   const dbPath = defaultDbPath()
   db = openDatabase(dbPath)
   repo = new TaskRepository(db)
+  website = new WebsiteTaskboardService()
   registerIpc(dbPath)
   watchExternalChanges()
   createWindow()

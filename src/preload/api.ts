@@ -11,6 +11,7 @@ import type {
   TreeOptions,
   UpdateTaskInput
 } from '../shared/db/model.ts'
+import type { WebsiteConfig, WebsiteTaskboard } from '../shared/website/model.ts'
 
 export type IpcResult<T> = { ok: true; data: T } | { ok: false; error: string }
 
@@ -28,6 +29,12 @@ export interface ForgeApi {
   deleteTask(id: number): Promise<void>
   dbPath(): Promise<string>
   getQueueStatus(): Promise<QueueStatus>
+  /** Saved Supabase URL + public anon key for the website taskboard, or null */
+  getWebsiteConfig(): Promise<WebsiteConfig | null>
+  /** Validate and save it (rejects service-role / secret keys) */
+  saveWebsiteConfig(config: WebsiteConfig): Promise<WebsiteConfig>
+  /** Read-only website taskboard; cached, contacts the site at most every 5 min (1 min with refresh) */
+  getWebsiteTaskboard(refresh?: boolean): Promise<WebsiteTaskboard>
   /** Fires when the database is changed by another process (e.g. the MCP server). */
   onExternalChange(cb: () => void): () => void
 }
@@ -46,5 +53,8 @@ export const CHANNELS = {
   deleteTask: 'tasks:delete',
   dbPath: 'app:dbPath',
   getQueueStatus: 'queue:status',
+  getWebsiteConfig: 'website:getConfig',
+  saveWebsiteConfig: 'website:saveConfig',
+  getWebsiteTaskboard: 'website:getTaskboard',
   dbChanged: 'db:changed'
 } as const

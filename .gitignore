@@ -6,3 +6,5 @@ dist/
 *.db
 *.db-shm
 *.db-wal
+website-config.json
+website-cache.json

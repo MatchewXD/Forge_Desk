@@ -40,6 +40,7 @@ try {
     'get_queue_status',
     'get_task',
     'get_today',
+    'get_website_taskboard',
     'list_notes',
     'list_tasks',
     'move_task',
@@ -147,6 +148,12 @@ try {
   assert.equal(qs.paused, true)
   assert.equal(qs.status, 'stopped') // pausing can't start a stopped runner
   assert.equal((await call('set_queue_paused', { paused: false })).paused, false)
+
+  // Website taskboard: read-only; with no config saved next to the temp DB it reports unconfigured
+  // (and never contacts the network)
+  const site = await call('get_website_taskboard')
+  assert.equal(site.state, 'unconfigured')
+  assert.equal(site.summary, undefined)
 
   // Repository rules surface as tool errors
   await assert.rejects(call('create_task', { title: 'Bad', parent_id: vision.id, level: 'task' }), /must be a project/)
