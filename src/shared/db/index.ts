@@ -13,7 +13,22 @@ export {
 } from './repository.ts'
 export { AssetRepository, defaultAssetRoots, normalizeTag } from './assets.ts'
 export { scanAssetRoots, readImageSize, pathKey } from './asset-scan.ts'
-export { WatchRepository } from './watch-repository.ts'
+export { WatchRepository, type WatchRepositoryOptions } from './watch-repository.ts'
+export {
+  parsePatreonFeed,
+  fetchPatreonFeed,
+  validatePatreonFeedUrl,
+  htmlToText,
+  type PatreonEpisode,
+  type PatreonFeed
+} from './watch-patreon.ts'
+export { matchEpisodes, normalizeTitle, titleSimilarity, scorePair, type EpisodeMatch } from './watch-match.ts'
+export {
+  FileWatchSecrets,
+  MemoryWatchSecrets,
+  defaultSecretsDir,
+  type WatchSecretStore
+} from './watch-secrets.ts'
 export {
   WatchError,
   parseChannelInput,

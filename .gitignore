@@ -8,3 +8,5 @@ dist/
 *.db-wal
 website-config.json
 website-cache.json
+watch-secrets.json
+watch-secrets.json.tmp

@@ -436,6 +436,27 @@ export interface WatchChannel {
   lastError: string | null
   /** Unwatched videos from this channel (Shorts excluded when hideShorts) */
   unwatchedCount: number
+  /** A Patreon feed is linked (the private RSS link itself never leaves the main process) */
+  hasPatreon: boolean
+  /** When the Patreon feed was first linked ("starts empty" for Patreon episodes) */
+  patreonAddedAt: string | null
+  patreonLastCheckedAt: string | null
+  patreonLastError: string | null
+}
+
+/** Where an episode comes from. YouTube is preferred; Patreon is for Patreon-only shows. */
+export const WATCH_SOURCES = ['youtube', 'patreon'] as const
+export type WatchSource = (typeof WATCH_SOURCES)[number]
+
+/**
+ * The same episode, possibly, on the other source. Only set when the match is unsure (when it's
+ * sure, the Patreon copy is hidden) and the other copy is on the list too.
+ */
+export interface WatchTwin {
+  videoId: string
+  source: WatchSource
+  title: string
+  url: string
 }
 
 /** 'seen' = already out when the channel was added (never listed). */
@@ -443,8 +464,13 @@ export const WATCH_VIDEO_STATUSES = ['seen', 'unwatched', 'watched'] as const
 export type WatchVideoStatus = (typeof WATCH_VIDEO_STATUSES)[number]
 
 export interface WatchVideo {
-  /** YouTube video id */
+  /** YouTube video id, or `patreon:<guid>` for a Patreon episode */
   videoId: string
+  source: WatchSource
+  /** Patreon: what the feed item carries ('video' / 'audio'), null if no media or YouTube */
+  media: string | null
+  /** Unsure match on the other source (both are listed); see WatchTwin */
+  twin: WatchTwin | null
   channelId: string
   channelTitle: string
   title: string

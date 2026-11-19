@@ -5,6 +5,7 @@ import {
   AssetRepository,
   TaskRepository,
   WatchRepository,
+  FileWatchSecrets,
   WATCH_CHECK_INTERVAL_MINUTES,
   type WatchCheckResult,
   type CreateTaskInput,
@@ -97,6 +98,9 @@ function registerIpc(dbPath: string): void {
     watch.addChannelFromInput(input, { hideShorts })
   )
   handle(CHANNELS.checkWatchFeeds, () => checkWatchFeeds())
+  // The link only travels renderer -> main; it is never sent back or logged.
+  handle(CHANNELS.setWatchPatreon, (channelId: string, url: string) => watch.setPatreonFeed(channelId, url))
+  handle(CHANNELS.removeWatchPatreon, (channelId: string) => watch.removePatreonFeed(channelId))
 }
 
 /**
@@ -157,7 +161,8 @@ app.whenReady().then(() => {
   db = openDatabase(dbPath)
   repo = new TaskRepository(db)
   website = new WebsiteTaskboardService()
-  watch = new WatchRepository(db)
+  // The Patreon RSS link is a secret: kept in watch-secrets.json next to the DB, never in the DB.
+  watch = new WatchRepository(db, { secrets: new FileWatchSecrets(dirname(dbPath === ':memory:' ? defaultThumbBase() : dbPath)) })
   registerIpc(dbPath)
   setupAssets({
     assets: new AssetRepository(db),

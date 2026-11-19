@@ -216,6 +216,22 @@ const MIGRATIONS: (string | Migration)[] = [
     VALUES ('UCKl1rNF6tE8waTadKDiYKmg', 'Based Camp with Simone & Malcolm Collins',
             'https://www.youtube.com/@SimoneandMalcolm', 1, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
   `
+  },
+  // 9: Watch List — a Patreon feed per channel (the private RSS link itself is NOT stored here, only
+  // in watch-secrets.json next to the DB) and Patreon episodes, matched to their YouTube versions.
+  // Has a present() check because other review branches may also add a migration 9.
+  {
+    present: (db) => hasColumn(db, 'watch_channels', 'patreon_added_at') && hasColumn(db, 'watch_videos', 'source'),
+    sql: `
+  ALTER TABLE watch_channels ADD COLUMN patreon_added_at TEXT;
+  ALTER TABLE watch_channels ADD COLUMN patreon_last_checked_at TEXT;
+  ALTER TABLE watch_channels ADD COLUMN patreon_last_error TEXT;
+  ALTER TABLE watch_videos ADD COLUMN source TEXT NOT NULL DEFAULT 'youtube'
+    CHECK (source IN ('youtube','patreon'));
+  ALTER TABLE watch_videos ADD COLUMN media TEXT;
+  ALTER TABLE watch_videos ADD COLUMN match_video_id TEXT;
+  ALTER TABLE watch_videos ADD COLUMN match_sure INTEGER NOT NULL DEFAULT 0;
+  `
   }
 ]
 
@@ -247,7 +263,7 @@ function nextMigration(db: DatabaseSync, version: number): { index: number; skip
  * Runs pending migrations, each in its own transaction. Foreign keys are switched off while
  * they run (the PRAGMA is a no-op inside a transaction, so it's set outside) so a migration can
  * rebuild a table, and each one must pass foreign_key_check before it commits. Which migrations are
- * pending is decided by nextMigration(): user_version, plus a schema check for migrations 6-8.
+ * pending is decided by nextMigration(): user_version, plus a schema check for migrations 6-9.
  */
 export function migrate(db: DatabaseSync): void {
   const userVersion = (): number =>

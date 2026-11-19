@@ -476,7 +476,7 @@ try {
   // migration 6, then renumbered 6 / 7 / 8. A real DB may have been opened with any one of those
   // branches (user_version 6, only that branch's schema); every shape must upgrade to the full schema.
   {
-    assert.equal(SCHEMA_VERSION, 8)
+    assert.equal(SCHEMA_VERSION, 9)
     const tableExists = (d: DatabaseSync, name: string): boolean =>
       d.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name) !== undefined
     const columnExists = (d: DatabaseSync, table: string, col: string): boolean =>
@@ -504,8 +504,9 @@ try {
         const d = openDatabase(p)
         try {
           const ver = (d.prepare('PRAGMA user_version').get() as { user_version: number }).user_version
-          assert.equal(ver, 8, v.name)
+          assert.equal(ver, 9, v.name)
           assert.ok(columnExists(d, 'tasks', 'daily_minimum') && columnExists(d, 'tasks', 'finish_by'), v.name)
+          assert.ok(columnExists(d, 'watch_channels', 'patreon_added_at') && columnExists(d, 'watch_videos', 'source'), v.name)
           for (const t of ['app_settings', 'asset_roots', 'assets', 'asset_tags', 'watch_channels', 'watch_videos']) {
             assert.ok(tableExists(d, t), `${v.name}: ${t}`)
           }

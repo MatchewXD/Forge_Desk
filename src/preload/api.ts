@@ -56,6 +56,13 @@ export interface ForgeApi {
   setWatchHideShorts(channelId: string, hide: boolean): Promise<WatchChannel>
   /** Check every channel's feed now (also runs on start and on a timer in the main process). */
   checkWatchFeeds(): Promise<WatchCheckResult>
+  /**
+   * Link the member's private Patreon RSS link to a channel (fetched first; stored only in
+   * watch-secrets.json in the app's data folder, never returned).
+   */
+  setWatchPatreon(channelId: string, url: string): Promise<WatchChannel>
+  /** Unlink the Patreon feed (forgets the link and the Patreon episodes) */
+  removeWatchPatreon(channelId: string): Promise<WatchChannel>
   /** Fires when the database is changed by another process (e.g. the MCP server). */
   onExternalChange(cb: () => void): () => void
   assets: AssetsApi
@@ -107,6 +114,8 @@ export const CHANNELS = {
   removeWatchChannel: 'watch:removeChannel',
   setWatchHideShorts: 'watch:setHideShorts',
   checkWatchFeeds: 'watch:check',
+  setWatchPatreon: 'watch:setPatreon',
+  removeWatchPatreon: 'watch:removePatreon',
   dbChanged: 'db:changed',
   assetsSearch: 'assets:search',
   assetsGet: 'assets:get',
