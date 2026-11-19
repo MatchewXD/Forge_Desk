@@ -18,7 +18,8 @@
     "queue": "node scripts/queue.ts",
     "queue:wait": "node scripts/queue.ts wait",
     "install:commands": "node scripts/install-commands.ts",
-    "test:queue": "node scripts/queue-smoke.ts"
+    "test:queue": "node scripts/queue-smoke.ts",
+    "install:shortcuts": "powershell -NoProfile -ExecutionPolicy Bypass -File tools/shortcuts/install-shortcuts.ps1"
   },
   "devDependencies": {
     "@types/node": "^26.6.6",

@@ -20,6 +20,7 @@ A personal Windows desktop app for managing all of my projects in one place: lon
 - `npm run dist` — build the Windows installer: `dist/Forge-Desk-Setup-<version>.exe` (unpacked app in `dist/win-unpacked/`)
 - `npm run test:queue` — end-to-end test of the `/work-queue` runner script against throwaway git repos and a temp database
 - `npm run install:commands` — install/refresh the user-level Claude Code commands (`/next-task`, `/work-queue`) from `tools/claude-code/` into `~/.claude/commands/` (`install:next-task` is an alias)
+- `npm run install:shortcuts [-- -Hours N]` — create/refresh the **Forge Workday** / **Forge Weekend** desktop shortcuts (see Phase 1.9). Windows PowerShell 5.1, no build step
 - `npm run queue -- <start|wait|done|stop|status>` — the `/work-queue` runner (`scripts/queue.ts`); `npm run queue:wait` = `queue wait`. Normally called by the `/work-queue` session, not by hand
 
 ## Layout
@@ -42,6 +43,8 @@ scripts/            Node scripts run directly with Node's type stripping: tests 
 tools/claude-code/  Source of the user-level /next-task and /work-queue commands (installed to
                     ~/.claude/commands by `npm run install:commands`, which also fills in {{FORGE_DESK}}
                     with this repo's path; there are deliberately no project-level copies)
+tools/shortcuts/    Workday/Weekend desktop shortcuts: launch.ps1 (the launcher), install-shortcuts.ps1,
+                    workday.ico / weekend.ico (made by scripts/make-shortcut-icons.py from build/icon.png)
 build/              App icon: icon-source.png (original art), icon.png (1024, transparent corners),
                     icon.ico (16/24/32/48/64/128/256). Also electron-builder's buildResources dir.
 electron-builder.yml  Windows installer config (NSIS, per-user) — `npm run dist`
@@ -173,6 +176,7 @@ Matt talks only to Claude in chat; Claude queues tasks (assignee `claude-code`, 
 - Before handing out a task, `wait` checks its repo: it must exist, be the git root, sit inside the session's folder, and be clean. Otherwise it blocks the task with a note ("Blocked by /work-queue: …") and moves on.
 - **The session is only a dispatcher.** Each task runs in a fresh `general-purpose` subagent that follows the installed `/next-task` procedure for that task id and repo (`git -C`, `cd <repo> && …`), so the session's context stays small. One task at a time; never push or merge.
 - **Permissions:** a headless/unattended session can't answer prompts, so the session needs these approved: the `forge-desk` MCP tools, `node <Forge_Desk>/scripts/queue.ts …`, the Agent tool, `git` commands in the repos, each repo's test/build commands, and file edits (`--permission-mode acceptEdits`). A task subagent that is denied a tool reports it; the session then stops with `permission denied: …` rather than failing every task.
+- **Desktop shortcuts** (`tools/shortcuts/`, install with `npm run install:shortcuts`): *Forge Workday* and *Forge Weekend* run `launch.ps1 -Mode Workday|Weekend` through `powershell.exe -WindowStyle Hidden`. Both open the Claude desktop app and Forge Desk via their Start-menu AppIDs (`Get-StartApps` by name, `shell:AppsFolder\<id>`), skipping one that's running (the Claude desktop app is told apart from the Claude Code CLI, also `claude.exe`, by its `WindowsApps`/`AnthropicClaude` path). Workday then opens a Windows Terminal tab (`wt -w 0 new-tab -d <WorkDir>`) running `claude --remote-control "Work queue" --permission-mode acceptEdits "/work-queue <Hours>"`, unless `queue.ts status` reports a live runner. Params: `-Hours` (default 8, 1–12), `-WorkDir` (default `E:\Coding`), `-PermissionMode`, `-SessionName`, `-DryRun` (print, launch nothing). Errors go to a message box. Icons: `python scripts/make-shortcut-icons.py build/icon.png tools/shortcuts`.
 - Stops at the time limit, after 3 tasks in a row end blocked, or when Matt says stop. Status is in `queue_state`: shown as the sidebar **queue badge** in the app (waiting / working on #id / paused / stopped / not responding), and readable/controllable from chat with `get_queue_status` / `set_queue_paused`.
 
 ### Phase 2 — Kanban + timeline views (planned)
