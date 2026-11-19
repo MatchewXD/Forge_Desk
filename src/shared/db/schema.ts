@@ -285,3 +285,10 @@ export function migrate(db: DatabaseSync): void {
 }
 
 export const SCHEMA_VERSION = MIGRATIONS.length
+
+/** SQL of migration n (1-based). For tests that build old database shapes. */
+export function migrationSql(n: number): string {
+  const m = MIGRATIONS[n - 1]
+  if (!m) throw new Error(`No migration ${n}`)
+  return sqlOf(m)
+}

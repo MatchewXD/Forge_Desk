@@ -16,8 +16,11 @@ import {
   parseLocalDate,
   normalizeRepoPath,
   QUEUE_STALE_SECONDS,
+  SCHEMA_VERSION,
+  WatchRepository,
   type TaskNode
 } from '../src/shared/db/index.ts'
+import { migrationSql } from '../src/shared/db/schema.ts'
 import { buildBoard, compareBoardCards, listBoardProjects } from '../src/shared/db/board.ts'
 import { buildTimeline, startOfWeek } from '../src/shared/db/timeline.ts'
 
@@ -467,6 +470,67 @@ try {
   mrepo.deleteTask(1) // cascades still work after the rebuild
   assert.equal(mrepo.listCompletions().length, 0)
   migrated.close()
+
+  // ---------- the three "migration 6" variants from parallel review branches ----------
+  // Daily minimums (#142), AI asset library (#63) and Watch List (#144) were each written as
+  // migration 6, then renumbered 6 / 7 / 8. A real DB may have been opened with any one of those
+  // branches (user_version 6, only that branch's schema); every shape must upgrade to the full schema.
+  {
+    assert.equal(SCHEMA_VERSION, 8)
+    const tableExists = (d: DatabaseSync, name: string): boolean =>
+      d.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name) !== undefined
+    const columnExists = (d: DatabaseSync, table: string, col: string): boolean =>
+      d.prepare('SELECT 1 FROM pragma_table_info(?) WHERE name = ?').get(table, col) !== undefined
+    const variants: { name: string; version: number; apply: number[] }[] = [
+      { name: 'v5 (main before the merge)', version: 5, apply: [] },
+      { name: 'v6 daily minimums (#142)', version: 6, apply: [6] },
+      { name: 'v6 AI asset library (#63)', version: 6, apply: [7] },
+      { name: 'v6 Watch List (#144)', version: 6, apply: [8] },
+      { name: 'v7 daily minimums + assets', version: 7, apply: [6, 7] }
+    ]
+    for (const v of variants) {
+      const p = join(dir, `variant-${v.version}-${v.apply.join('')}.db`)
+      const raw = new DatabaseSync(p)
+      for (let n = 1; n <= 5; n++) raw.exec(migrationSql(n))
+      for (const n of v.apply) raw.exec(migrationSql(n))
+      raw.exec(`PRAGMA user_version = ${v.version}`)
+      raw.exec(`INSERT INTO tasks (id, level, title, created_at, updated_at) VALUES (1, 'vision', 'Kept', 'x', 'x')`)
+      if (v.apply.includes(6)) raw.exec('UPDATE tasks SET daily_minimum = 3 WHERE id = 1')
+      if (v.apply.includes(8)) raw.exec("UPDATE watch_channels SET title = 'Renamed by user'")
+      raw.close()
+
+      for (let open = 0; open < 2; open++) {
+        // second open: nothing left to do, nothing re-run
+        const d = openDatabase(p)
+        try {
+          const ver = (d.prepare('PRAGMA user_version').get() as { user_version: number }).user_version
+          assert.equal(ver, 8, v.name)
+          assert.ok(columnExists(d, 'tasks', 'daily_minimum') && columnExists(d, 'tasks', 'finish_by'), v.name)
+          for (const t of ['app_settings', 'asset_roots', 'assets', 'asset_tags', 'watch_channels', 'watch_videos']) {
+            assert.ok(tableExists(d, t), `${v.name}: ${t}`)
+          }
+          const task = d.prepare('SELECT title, daily_minimum FROM tasks WHERE id = 1').get() as {
+            title: string
+            daily_minimum: number | null
+          }
+          assert.deepEqual([task.title, task.daily_minimum], [open === 0 ? 'Kept' : 'Still kept', v.apply.includes(6) ? 3 : null], v.name)
+          const channels = d.prepare('SELECT title FROM watch_channels').all() as { title: string }[]
+          assert.deepEqual(
+            channels.map((c) => c.title),
+            [v.apply.includes(8) ? 'Renamed by user' : 'Based Camp with Simone & Malcolm Collins'],
+            `${v.name}: seeded exactly once, existing row untouched`
+          )
+          assert.equal(d.prepare('PRAGMA foreign_keys').get()!.foreign_keys, 1)
+          // every feature's repository works on the upgraded DB
+          const r = new TaskRepository(d)
+          assert.equal(r.updateTask(1, { title: 'Still kept' }).title, 'Still kept')
+          assert.equal(new WatchRepository(d).getWatchList().channels.length, 1)
+        } finally {
+          d.close()
+        }
+      }
+    }
+  }
 
   // Kanban board grouping (src/shared/db/board.ts) over a real active tree
   {
