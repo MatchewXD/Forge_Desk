@@ -35,6 +35,7 @@ src/
     dates.ts        Local-date helpers (YYYY-MM-DD). Renderer-safe.
     board.ts        Kanban board model: columns, card grouping/sorting over an active tree. Renderer-safe.
     timeline.ts     Timeline model: dated items grouped by week, plus "no deadline". Renderer-safe.
+    nav.ts          Sidebar model: pinned pages vs the "More" menu, saved pin order. Renderer-safe.
     schema.ts       Migrations, keyed off PRAGMA user_version
     connection.ts   openDatabase(), defaultDbPath() (WAL + busy_timeout for multi-process use)
     repository.ts   TaskRepository: all reads/writes and business rules
@@ -55,7 +56,7 @@ src/
                     Watch List feed timer; assets.ts = forge-asset:// protocol, thumbnail cache, asset file
                     watcher, asset IPC
   preload/          contextBridge exposing a typed `window.forge` API
-  renderer/         React UI (sidebar, Tasks tree, Today screen, Board, Timeline, Completed archive, AI Assets,
+  renderer/         React UI (sidebar with pinned pages + More, Tasks tree, Today screen, Board, Timeline, Completed archive, AI Assets,
                     Website page, Watch List, detail panel)
 scripts/            Node scripts run directly with Node's type stripping: tests (*-smoke.ts), queue.ts
                     (the /work-queue runner), install-commands.ts, make-icon.py
@@ -75,7 +76,7 @@ electron-builder.yml  Windows installer config (NSIS, per-user) — `npm run dis
 
 - **All business rules live in `TaskRepository`** (assets: `AssetRepository`; Watch List: `WatchRepository`), never in IPC handlers or UI. The app and the MCP server must behave identically, so anything both need goes in `src/shared/db`.
 - `src/shared/db` uses only erasable TypeScript (no enums, no parameter properties, no namespaces) and `.ts` extensions on relative imports, so it runs directly under `node` with type stripping as well as through Vite.
-- The renderer may import **only** `db/model.ts`, `db/dates.ts`, `db/board.ts`, `db/timeline.ts` and `website/model.ts` from shared (types/pure helpers; each must also be listed in `tsconfig.web.json`). Never import an `index.ts`, `repository.ts`, `assets.ts` or `service.ts` into renderer code.
+- The renderer may import **only** `db/model.ts`, `db/dates.ts`, `db/board.ts`, `db/timeline.ts`, `db/nav.ts` and `website/model.ts` from shared (types/pure helpers; each must also be listed in `tsconfig.web.json`). Never import an `index.ts`, `repository.ts`, `assets.ts` or `service.ts` into renderer code.
 - `src/shared/website` follows the same erasable-TypeScript / `.ts`-import rules. It is **strictly read-only** towards the site: GET requests to `/rest/v1/` only, `apikey` header only (no Bearer), and only a public anon / `sb_publishable_` key is accepted.
 - Deadlines are local calendar dates stored as `YYYY-MM-DD` text. Timestamps (`created_at`, etc.) are ISO strings.
 - Schema changes: append a new migration to `schema.ts`; never edit a shipped one.
@@ -236,6 +237,13 @@ Sidebar **Watch List** page: new videos from followed YouTube channels, kept unt
 - **UI (`views/WatchView.tsx`):** cards with thumbnail, title, date, description clamped to 3 lines (Show more), **Mark watched** (toast with Undo); collapsible Recently watched with Undo; **Channels** panel to add (URL/handle + Hide Shorts) / remove channels and toggle Hide Shorts. Links open in the default browser through the window-open handler. Sidebar badge = unwatched count. CSP allows `img-src https://*.ytimg.com` for thumbnails.
 - **MCP:** `get_watch_list`, `mark_watched`. The MCP server doesn't fetch feeds; it reads what the app last stored.
 - Patreon is not supported yet. Its per-user private RSS link (Patreon › Membership › "Get RSS link", podcast-style RSS 2.0) could be added later as a second source type with an RSS 2.0 parser; the link is a secret, so it would need to be stored privately.
+
+### Sidebar: pinned pages + "More" (done)
+The sidebar shows only **pinned** pages; the rest sit in a collapsible **More** section below them (`components/Sidebar.tsx`, model in `src/shared/db/nav.ts`, covered in `test:db`).
+- **Adding a page:** add it to `NAV` in `Sidebar.tsx`. It goes under More unless it has `pinned: true` (or `pinned: { unlessPage: 'x' }` = pinned until page `x` exists). Defaults today: Today (yields to a future `brief` page), Tasks, Board. When Brief / Review pages are added, give them `pinned: true`.
+- **Pin / unpin:** hover pin icon on any row, or right-click › Pin / Unpin (pinned rows also get Move up / Move down). **Reorder:** drag pinned rows; dragging a More row into the pinned list pins it there, dragging a pinned row onto More unpins it.
+- **Saved** in localStorage as `forge:nav` = `{ pinned: [ids in order], known: [every page id at save time] }` (only written once the user changes something; until then defaults apply). `resolveNav()` keeps the saved order, drops ids of removed pages, and gives pages not in `known` their default (default-pinned ones are appended). More's open/closed state is `forge:navMoreOpen`.
+- **Badges** are passed from `App.tsx` as `badges: { [view]: NavBadge[] }` (`count`, `title`, `tone`, `alert`) and show on rows in either section. The More button shows a dot while collapsed if any page under More has a badge with `alert` and a count > 0 (`moreHasAlert()`); the Completed count is not an alert. If the open page is under More and More is collapsed, the More button is highlighted.
 
 ### Phase 2 — Kanban + timeline views
 **Board (done)** — sidebar **Board** page (`src/renderer/src/views/BoardView.tsx`, model in `src/shared/db/board.ts`):
