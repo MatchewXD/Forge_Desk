@@ -24,6 +24,7 @@ import { migrationSql } from '../src/shared/db/schema.ts'
 import { buildBoard, compareBoardCards, listBoardProjects } from '../src/shared/db/board.ts'
 import { buildTimeline, startOfWeek } from '../src/shared/db/timeline.ts'
 import { moreHasAlert, movePinned, parseNavPrefs, resolveNav, setPinned, type NavPageDef } from '../src/shared/db/nav.ts'
+import { recapDayLabel, recapToMarkdown, recapWeekLabel } from '../src/shared/db/recap.ts'
 
 const dir = mkdtempSync(join(tmpdir(), 'forge-desk-'))
 const dbPath = join(dir, 'test.db')
@@ -719,6 +720,109 @@ try {
     assert.equal(moreHasAlert(layout, { watch: true }), true)
   }
 
+
+  // Weekly recap (src/shared/db/recap.ts via TaskRepository.getWeeklyRecap), fixed "today"
+  {
+    const T = '2026-11-19' // Thursday; week Mon 16 – Sun 22
+    assert.equal(recapWeekLabel('2026-11-16'), '16–22 Nov 2026')
+    assert.equal(recapWeekLabel('2026-11-30'), '30 Nov – 6 Dec 2026')
+    assert.equal(recapWeekLabel('2025-12-29'), '29 Dec 2025 – 4 Jan 2026')
+    assert.equal(recapDayLabel('2026-11-18'), 'Wed 18 Nov')
+
+    const rdb = openDatabase(join(dir, 'recap.db'))
+    try {
+      const r = new TaskRepository(rdb)
+      const v = r.createTask({ title: 'Studio' })
+      const game = r.createTask({ parentId: v.id, title: 'Game' })
+      const proto = r.createTask({ parentId: game.id, title: 'Prototype' })
+      const move = r.createTask({ parentId: proto.id, title: 'Movement' })
+      const jump = r.createTask({ parentId: proto.id, title: 'Jump' })
+      const coyote = r.createTask({ parentId: jump.id, title: 'Coyote time' })
+      const art = r.createTask({ parentId: game.id, title: 'Art', dailyMinimum: 2 })
+      const arts = ['A1', 'A2', 'A3', 'A4', 'A5'].map((title) => r.createTask({ parentId: art.id, title }))
+      const sketch = r.createTask({ parentId: art.id, title: 'Sketch', recurrence: 'daily' })
+      const tools = r.createTask({ parentId: v.id, title: 'Tools' })
+      const old = r.createTask({ parentId: tools.id, title: 'Old' })
+      const prev = r.createTask({ parentId: old.id, title: 'Prev week' })
+      const undone = r.createTask({ parentId: old.id, title: 'Undone' })
+
+      const at = (day: string, hour = 12): string => {
+        const d = parseLocalDate(day)
+        d.setHours(hour)
+        return d.toISOString()
+      }
+      rdb.prepare('UPDATE tasks SET created_at = ?').run(at('2026-11-01'))
+      const doneOn = (id: number, day: string, hour?: number): void => {
+        r.completeTask(id)
+        rdb.prepare('UPDATE tasks SET completed_at = ? WHERE id = ?').run(at(day, hour), id)
+      }
+      doneOn(move.id, '2026-11-16')
+      doneOn(coyote.id, '2026-11-17')
+      doneOn(jump.id, '2026-11-18', 10)
+      doneOn(proto.id, '2026-11-18', 11)
+      doneOn(arts[0].id, '2026-11-17')
+      doneOn(arts[1].id, '2026-11-17')
+      doneOn(arts[2].id, '2026-11-18')
+      doneOn(arts[3].id, '2026-11-18')
+      doneOn(prev.id, '2026-11-12')
+      doneOn(undone.id, '2026-11-17')
+      r.reopenTask(undone.id) // reopening drops it from the recap
+      r.completeTask(sketch.id) // recurring: logs an occurrence, stays open
+      rdb.prepare('UPDATE task_completions SET completed_at = ? WHERE task_id = ?').run(at(T, 9), sketch.id)
+
+      const w = r.getWeeklyRecap(undefined, T)
+      assert.equal(w.weekStart, '2026-11-16')
+      assert.equal(w.weekEnd, '2026-11-22')
+      assert.equal(w.isCurrentWeek, true)
+      assert.equal(w.total, 9)
+      assert.equal(w.recurring, 1)
+      assert.deepEqual(w.byLevel, { vision: 0, project: 0, milestone: 1, task: 7, microtask: 1 })
+      assert.deepEqual(w.days.map((d) => d.count), [1, 3, 4, 1, 0, 0, 0])
+      assert.deepEqual(w.projects.map((p) => [p.title, p.vision, p.count, p.finished]), [['Game', 'Studio', 9, false]])
+      const [msProto, msArt] = w.projects[0].milestones
+      assert.equal(msProto.finished, true)
+      assert.deepEqual(msProto.items.map((i) => [i.title, i.path, i.day]), [
+        ['Movement', [], '2026-11-16'],
+        ['Coyote time', ['Jump'], '2026-11-17'],
+        ['Jump', [], '2026-11-18']
+      ])
+      assert.equal(msArt.finished, false)
+      assert.deepEqual(msArt.items.map((i) => [i.title, i.recurring]), [
+        ['A1', false], ['A2', false], ['A3', false], ['A4', false], ['Sketch', true]
+      ])
+      assert.deepEqual(w.highlights.map((h) => [h.title, h.level, h.day, h.path]), [['Prototype', 'milestone', '2026-11-18', ['Game']]])
+      assert.equal(w.streaks.length, 1)
+      const st = w.streaks[0]
+      assert.equal(st.goalId, art.id)
+      assert.deepEqual(st.days.map((d) => d.done), [0, 2, 2, 0]) // Mon–Thu; later days not yet
+      assert.equal(st.daysMet, 2)
+      assert.equal(st.doneThisWeek, 4) // the recurring Sketch never counts toward a goal
+      assert.equal(st.streak, 2) // today isn't over, so Tue + Wed still count
+
+      // Any day of the week gives the same week; another week is independent
+      assert.equal(r.getWeeklyRecap('2026-11-22', T).total, 9)
+      const last = r.getWeeklyRecap('2026-11-12', T)
+      assert.equal(last.weekStart, '2026-11-09')
+      assert.equal(last.isCurrentWeek, false)
+      assert.equal(last.total, 1)
+      assert.deepEqual(last.projects.map((p) => p.milestones.map((m) => m.items.map((i) => i.title))), [[['Prev week']]])
+      assert.deepEqual(last.streaks.map((s) => [s.title, s.daysMet, s.days.length, s.streak]), [['Art', 0, 7, 0]])
+      // A goal created later isn't listed for an earlier week
+      assert.equal(r.getWeeklyRecap('2026-10-20', T).streaks.length, 0)
+      assert.throws(() => r.getWeeklyRecap('2026-02-30', T), /Invalid date/)
+
+      const md = recapToMarkdown(w)
+      assert.ok(md.startsWith('# Week of 16–22 Nov 2026\n'))
+      assert.ok(md.includes('**9 items completed** (7 tasks, 1 micro-task, 1 milestone), including 1 recurring check-in.'))
+      assert.ok(md.includes('- Finished milestone **Prototype** (Game) on Wed 18 Nov'))
+      assert.ok(md.includes('- **Art** (2/day): met 2 of 4 days, 4 done, streak 2 days'))
+      assert.ok(md.includes('## Game\n\n### Prototype (finished)\n\n- Movement\n- Jump › Coyote time\n- Jump\n'))
+      assert.ok(md.includes('- Sketch (recurring)'))
+      assert.equal(recapToMarkdown(r.getWeeklyRecap('2026-10-20', T)), '# Week of 19–25 Oct 2026\n\nNothing completed this week.\n')
+    } finally {
+      rdb.close()
+    }
+  }
   console.log('db-smoke: all checks passed')
 } finally {
   rmSync(dir, { recursive: true, force: true })

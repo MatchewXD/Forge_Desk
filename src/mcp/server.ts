@@ -24,6 +24,7 @@ import {
   WatchRepository,
   addDays,
   defaultDbPath,
+  recapToMarkdown,
   openDatabase,
   toLocalDateString
 } from '../shared/db/index.ts'
@@ -344,6 +345,31 @@ server.registerTool(
     annotations: { readOnlyHint: true }
   },
   (a) => run(() => repo.getToday(a.today, a.days))
+)
+
+server.registerTool(
+  'get_weekly_recap',
+  {
+    title: 'Get weekly recap',
+    description:
+      'Everything completed in one week (Monday to Sunday, local dates): the week containing `date` ' +
+      '(default: this week; pass any day of an earlier week to look back). Returns total, byLevel, ' +
+      'recurring (logged occurrences of recurring tasks, included in total), days (count per day), ' +
+      'projects (tree order) > milestones > items (tasks/micro-tasks, oldest first, with path below the ' +
+      'milestone), finished flags, highlights (visions/projects/milestones finished that week), streaks ' +
+      '(daily-minimum goals: per-day done/met, daysMet, doneThisWeek, streak as of the week end or today) ' +
+      'and `markdown`: the same recap as Markdown (what the app\'s "Copy as text" button copies), ' +
+      'handy for a devlog.',
+    inputSchema: {
+      date: date.optional().describe('Any day in the wanted week (YYYY-MM-DD); default today')
+    },
+    annotations: { readOnlyHint: true }
+  },
+  (a) =>
+    run(() => {
+      const recap = repo.getWeeklyRecap(a.date)
+      return { ...recap, markdown: recapToMarkdown(recap) }
+    })
 )
 
 server.registerTool(

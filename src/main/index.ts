@@ -188,6 +188,7 @@ function registerIpc(dbPath: string): void {
   handle(CHANNELS.getTree, (opts?: TreeOptions) => repo.getTree(opts))
   handle(CHANNELS.getToday, (today?: string) => repo.getToday(today))
   handle(CHANNELS.getAncestors, (id: number) => repo.getAncestors(id))
+  handle(CHANNELS.getWeeklyRecap, (date?: string) => repo.getWeeklyRecap(date))
   handle(CHANNELS.createTask, (input: CreateTaskInput) => repo.createTask(input))
   handle(CHANNELS.updateTask, (id: number, patch: UpdateTaskInput) => repo.updateTask(id, patch))
   handle(CHANNELS.moveTask, (id: number, parentId: number | null, index?: number) =>

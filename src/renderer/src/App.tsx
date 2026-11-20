@@ -16,6 +16,7 @@ import { MoneyView } from './views/MoneyView'
 import { useMoneyCheck } from './money'
 import { ReviewView } from './views/ReviewView'
 import { BriefView } from './views/BriefView'
+import { RecapView } from './views/RecapView'
 import { ancestorIds, countCompleted, indexTree, loadPref, savePref } from './lib'
 import type { AddTarget } from './components/TaskTree'
 
@@ -145,6 +146,8 @@ export default function App(): React.JSX.Element {
             <MoneyView />
           ) : view === 'review' ? (
             <ReviewView onOpenTask={openTask} />
+          ) : view === 'recap' ? (
+            <RecapView />
           ) : (
             <TasksView
               today={today}

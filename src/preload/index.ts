@@ -11,6 +11,7 @@ const api: ForgeApi = {
   getTree: (opts) => call(CHANNELS.getTree, opts),
   getToday: (today) => call(CHANNELS.getToday, today),
   getAncestors: (id) => call(CHANNELS.getAncestors, id),
+  getWeeklyRecap: (date) => call(CHANNELS.getWeeklyRecap, date),
   createTask: (input) => call(CHANNELS.createTask, input),
   updateTask: (id, patch) => call(CHANNELS.updateTask, id, patch),
   moveTask: (id, newParentId, index) => call(CHANNELS.moveTask, id, newParentId, index),

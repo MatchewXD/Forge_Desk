@@ -32,6 +32,7 @@ import {
   type UpdateTaskInput
 } from './model.ts'
 import { addDays, daysBetween, firstOccurrence, isValidDate, nextOccurrence, toLocalDateString } from './dates.ts'
+import { buildWeeklyRecap, type WeeklyRecap } from './recap.ts'
 
 interface TaskRow {
   id: number
@@ -343,6 +344,17 @@ export class TaskRepository {
   /** Today's state of every open daily-minimum goal, in tree order (same as TodayView.goals). */
   getGoals(today: string = toLocalDateString()): GoalStatus[] {
     return this.getToday(today).goals
+  }
+
+  /**
+   * Weekly recap (Monday to Sunday) for the week containing `date` (default: this week):
+   * everything completed in it grouped by project › milestone, counts, daily-minimum streaks and
+   * highlights (finished milestones/projects). Rules in recap.ts (`buildWeeklyRecap`).
+   */
+  getWeeklyRecap(date?: string, today: string = toLocalDateString()): WeeklyRecap {
+    if (date != null && !isValidDate(date)) throw new TaskError(`Invalid date: ${date} (expected YYYY-MM-DD)`)
+    if (!isValidDate(today)) throw new TaskError(`Invalid date: ${today} (expected YYYY-MM-DD)`)
+    return buildWeeklyRecap(this.getTree(), this.listCompletions(), date ?? today, today)
   }
 
   /**

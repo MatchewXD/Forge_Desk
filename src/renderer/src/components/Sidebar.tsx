@@ -5,7 +5,7 @@ import appIcon from '../../../../build/icon.png'
 import { QueueBadge } from './QueueBadge'
 import { loadPref, savePref } from '../lib'
 
-export const VIEWS = ['brief', 'today', 'tasks', 'review', 'board', 'timeline', 'completed', 'assets', 'website', 'watch', 'settings', 'email', 'money'] as const
+export const VIEWS = ['brief', 'today', 'tasks', 'review', 'board', 'timeline', 'completed', 'assets', 'website', 'watch', 'settings', 'email', 'money', 'recap'] as const
 export type View = (typeof VIEWS)[number]
 
 interface NavItem extends NavPageDef {
@@ -42,6 +42,7 @@ const NAV: NavItem[] = [
   { id: 'review', label: 'Review', pinned: true, icon: icon('M6 3v12M6 15a3 3 0 100 6 3 3 0 000-6zM18 9a3 3 0 100-6 3 3 0 000 6zM18 9c0 6-12 3-12 9') },
   { id: 'board', label: 'Board', pinned: true, icon: icon('M4 4h4v16H4zM10 4h4v10h-4zM16 4h4v13h-4z') },
   { id: 'completed', label: 'Completed', icon: icon('M20 12a8 8 0 11-16 0 8 8 0 0116 0zM8.5 12.5l2.4 2.3 4.6-5') },
+  { id: 'recap', label: 'Recap', icon: icon('M5 4h14v16H5zM8 9h8M8 13h8M8 17h5') },
   { id: 'timeline', label: 'Timeline', icon: icon('M4 6h10M8 12h12M4 18h8') },
   { id: 'assets', label: 'AI Assets', icon: icon('M12 3l2.5 5.5L20 11l-5.5 2.5L12 19l-2.5-5.5L4 11l5.5-2.5z') },
   { id: 'website', label: 'Website', icon: icon('M12 21a9 9 0 100-18 9 9 0 000 18zM3.6 9h16.8M3.6 15h16.8M12 3a14 14 0 010 18M12 3a14 14 0 000 18') },

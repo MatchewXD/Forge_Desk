@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
-import { toLocalDateString } from '../src/shared/db/dates.ts'
+import { addDays, toLocalDateString } from '../src/shared/db/dates.ts'
 import { WatchRepository, openDatabase } from '../src/shared/db/index.ts'
 import { CalendarService } from '../src/shared/calendar/index.ts'
 import { DpapiCredentialStore } from '../src/shared/email/index.ts'
@@ -112,6 +112,7 @@ try {
     'get_today',
     'get_watch_list',
     'get_website_taskboard',
+    'get_weekly_recap',
     'list_emails',
     'list_notes',
     'list_tasks',
@@ -194,6 +195,23 @@ try {
   const cleared = await call('update_task', { id: goalMs.id, daily_minimum: null, finish_by: null })
   assert.equal(cleared.dailyMinimum, null)
   assert.equal((await call('get_today')).goals.length, 0)
+
+  // Weekly recap: 'Task' (under M2) and one 'Daily review' occurrence (under M1) were completed today
+  const recap = await call('get_weekly_recap')
+  assert.equal(recap.total, 2)
+  assert.equal(recap.recurring, 1)
+  assert.equal(recap.isCurrentWeek, true)
+  assert.equal(recap.days.length, 7)
+  assert.deepEqual(
+    recap.projects[0].milestones.map((m: any) => [m.title, m.items.map((i: any) => i.title)]),
+    [['M1', ['Daily review']], ['M2', ['Task']]]
+  )
+  assert.match(recap.markdown, /^# Week of /)
+  assert.match(recap.markdown, /- Daily review \(recurring\)/)
+  const lastWeek = await call('get_weekly_recap', { date: addDays(today, -7) })
+  assert.equal(lastWeek.total, 0)
+  assert.equal(lastWeek.isCurrentWeek, false)
+  await assert.rejects(call('get_weekly_recap', { date: '2026-02-30' }), /Invalid date|YYYY-MM-DD/)
 
   // Assignee + review + notes (the Claude Code handoff loop)
   const handoff = await call('create_task', {
