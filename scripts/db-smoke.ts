@@ -20,6 +20,9 @@ import {
   WatchRepository,
   TimeRepository,
   UpNextRepository,
+  NowRepository,
+  nowSummaryText,
+  sessionActiveSeconds,
   type TaskNode
 } from '../src/shared/db/index.ts'
 import { migrationSql } from '../src/shared/db/schema.ts'
@@ -844,6 +847,14 @@ try {
       pinned: ['tasks', 'completed', 'board', 'review'],
       more: ['today', 'money']
     })
+    // A new default-pinned page marked `top` goes to the top of saved prefs instead (the Now page)
+    assert.deepEqual(resolveNav([{ id: 'now', pinned: true, top: true }, ...grown], saved).pinned, [
+      'now',
+      'tasks',
+      'completed',
+      'board',
+      'review'
+    ])
     // Once seen (saved again), a default-pinned page the user unpins stays unpinned
     const unpinnedReview = setPinned(grown, saved, 'review', false)
     assert.deepEqual(resolveNav(grown, unpinnedReview).pinned, ['tasks', 'completed', 'board'])
@@ -1290,6 +1301,148 @@ try {
       assert.ok(screen.nodes.length < 60, 'only what fits on screen is drawn')
     } finally {
       mdb.close()
+    }
+  }
+
+  // Now page (Forge #181): Done → Next, Skip, Back, sessions, the timer following Now, summaries
+  {
+    const ndb = openDatabase(join(dir, 'now.db'))
+    try {
+      const r = new TaskRepository(ndb)
+      const u = new UpNextRepository(ndb)
+      const n = new NowRepository(ndb)
+      const tm = new TimeRepository(ndb)
+      const v = r.createTask({ title: 'V' })
+      const p = r.createTask({ parentId: v.id, title: 'P' })
+      const m = r.createTask({ parentId: p.id, title: 'M' })
+      const a = r.createTask({ parentId: m.id, title: 'A' })
+      const b = r.createTask({ parentId: m.id, title: 'B' })
+      const c = r.createTask({ parentId: m.id, title: 'C' })
+      const t0 = Date.now() - 3 * 3600_000
+      const at = (min: number): Date => new Date(t0 + min * 60_000)
+      const runningId = (): number | null => tm.getRunning()?.entry.taskId ?? null
+
+      // Empty: nothing is Now; the actions explain why
+      let s = n.state()
+      assert.deepEqual([s.current, s.next, s.remaining, s.session, s.autoTimer, s.undo, s.summary], [null, null, 0, null, true, null, null])
+      assert.throws(() => n.completeCurrent(), /Nothing is planned/)
+      assert.throws(() => n.start(), /Nothing is planned/)
+      assert.throws(() => n.pause(), /No session/)
+      assert.throws(() => n.back(), /Nothing to undo/)
+
+      // Plan mode (no session): Done → Next works but starts no timer
+      u.set([a.id, b.id, c.id])
+      s = n.state()
+      assert.deepEqual([s.current?.id, s.next?.id, s.remaining], [a.id, b.id, 3])
+      assert.deepEqual(s.current?.path, ['V', 'P', 'M'])
+      let res = n.completeCurrent({}, at(0))
+      assert.equal(res.completed.status, 'done')
+      assert.deepEqual([res.state.current?.id, res.state.next?.id, res.state.undo], [b.id, c.id, { kind: 'done', id: a.id, title: 'A' }])
+      assert.equal(runningId(), null, 'no timer without a session')
+      // Back reopens it and makes it Now again
+      s = n.back(at(1))
+      assert.equal(r.getTask(a.id)!.status, 'todo')
+      assert.deepEqual([s.current?.id, s.remaining, s.undo], [a.id, 3, null])
+      // Skip moves Now to the end; Back moves it back
+      s = n.skip(at(2))
+      assert.deepEqual(u.get().items.map((i) => i.id), [b.id, c.id, a.id])
+      assert.equal(s.undo?.kind, 'skip')
+      s = n.back(at(3))
+      assert.deepEqual(u.get().items.map((i) => i.id), [a.id, b.id, c.id])
+
+      // Work session: Get started starts Now's timer; Done stops it and starts the next one's
+      s = n.start(at(10))
+      assert.equal(s.session?.paused, false)
+      assert.equal(runningId(), a.id)
+      assert.throws(() => n.start(), /already running/)
+      res = n.completeCurrent({}, at(30))
+      assert.equal(runningId(), b.id, 'the next item timer starts')
+      assert.deepEqual(res.state.session?.done.map((d) => d.title), ['A'])
+      const aEntries = tm.listEntries({ taskId: a.id })
+      assert.equal(aEntries.length, 1)
+      assert.equal(aEntries[0].endedAt, at(30).toISOString(), 'Done stopped its timer')
+      // Pause stops the timer and keeps the place; resume starts it again; paused time doesn't count
+      s = n.pause(at(40))
+      assert.deepEqual([s.session?.paused, runningId(), s.current?.id], [true, null, b.id])
+      assert.equal(s.session?.activeSeconds, 30 * 60)
+      s = n.resume(at(60))
+      assert.deepEqual([s.session?.paused, runningId()], [false, b.id])
+      // Skip in a session: the timer follows the new Now
+      s = n.skip(at(65))
+      assert.deepEqual([s.current?.id, runningId()], [c.id, c.id])
+      // Back after Skip: b is Now again with the timer
+      s = n.back(at(66))
+      assert.deepEqual([s.current?.id, runningId()], [b.id, b.id])
+      // Back after Done in a session: reopens, takes it off the done list, timer on it
+      n.completeCurrent({}, at(70))
+      s = n.back(at(71))
+      assert.deepEqual([s.current?.id, runningId(), s.session?.done.length, r.getTask(b.id)!.status], [b.id, b.id, 1, 'todo'])
+
+      // Changes made elsewhere: the tree's checkbox completes Now -> sync counts it and moves the timer
+      r.completeTask(b.id)
+      s = n.sync(at(80))
+      assert.deepEqual([s.current?.id, runningId()], [c.id, c.id])
+      assert.deepEqual(s.session?.done.map((d) => d.title), ['A', 'B'])
+      assert.equal(n.sync(at(81)).session?.done.length, 2, 'sync is idempotent')
+      // A timer Matt started on something else is left alone when Now changes elsewhere
+      const d = r.createTask({ parentId: m.id, title: 'D' })
+      tm.startTimer(p.id, { now: at(82) })
+      u.set([d.id, c.id])
+      n.sync(at(83))
+      assert.equal(runningId(), p.id)
+      tm.startTimer(d.id, { now: at(84) })
+
+      // Auto-timer off: no timer starts on the next one
+      n.setAutoTimer(false)
+      assert.equal(n.state().autoTimer, false)
+      n.completeCurrent({}, at(90)) // d done
+      assert.equal(runningId(), null, 'Done stopped it and nothing started')
+      n.setAutoTimer(true)
+
+      // The list runs out -> session ends with a summary; Back right after reopens it into the session
+      s = n.completeCurrent({}, at(100)).state // c done
+      assert.equal(s.session, null)
+      assert.equal(s.summary?.reason, 'finished')
+      assert.deepEqual(s.summary?.done.map((x) => x.title), ['A', 'B', 'D', 'C'])
+      assert.equal(s.summary?.seconds, (100 - 10 - 20) * 60, 'active time leaves out the pause')
+      assert.equal(nowSummaryText(s.summary!), 'You finished 4 tasks in 1h 10m')
+      assert.equal(runningId(), null)
+      s = n.back(at(105))
+      assert.deepEqual([s.summary, s.current?.id, s.session?.done.length, runningId()], [null, c.id, 3, c.id])
+      assert.equal(s.session?.activeSeconds, 70 * 60, 'the gap after it ended counts as a pause')
+      // Stop session: unfinished items stay in Up Next, summary kept until dismissed
+      s = n.stop(at(120))
+      assert.deepEqual([s.session, s.summary?.reason, s.current?.id, runningId()], [null, 'stopped', c.id, null])
+      s = n.dismissSummary()
+      assert.equal(s.summary, null)
+      assert.throws(() => n.stop(), /No session/)
+
+      // Skip with nothing after it is refused; a recurring Now leaves the list (it stays open)
+      assert.throws(() => n.skip(), /nothing to skip to/)
+      const rec = r.createTask({ parentId: m.id, title: 'Daily', recurrence: 'daily' })
+      u.set([rec.id, c.id])
+      res = n.completeCurrent()
+      assert.deepEqual([res.completed.status, res.state.current?.id], ['todo', c.id])
+      s = n.back()
+      assert.equal(s.current?.id, rec.id, 'Back puts a recurring item back as Now')
+
+      // Visions can be Now but can't be timed
+      u.set([v.id])
+      n.start(at(130))
+      assert.equal(runningId(), null)
+      n.stop(at(131))
+
+      // The pure helpers
+      assert.equal(
+        sessionActiveSeconds(
+          { startedAt: at(0).toISOString(), pausedAt: at(50).toISOString(), pausedSeconds: 600, currentId: null, done: [] },
+          at(70).toISOString()
+        ),
+        40 * 60
+      )
+      assert.equal(nowSummaryText({ done: [], seconds: 59 }), 'You finished no tasks in 59s')
+    } finally {
+      ndb.close()
     }
   }
 

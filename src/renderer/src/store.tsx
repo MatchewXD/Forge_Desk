@@ -23,6 +23,7 @@ import type { ReviewItem } from '@shared/review/model.ts'
 import type { CountdownStatus, CreateCountdownInput, UpdateCountdownInput } from '@shared/db/countdown.ts'
 import { formatDuration } from '@shared/db/model.ts'
 import type { UpNextItem } from '@shared/db/up-next.ts'
+import type { NowState } from '@shared/db/now.ts'
 import type { WatchSummarizerStatus } from '../../preload/api'
 import { loadPref, longDate, savePref } from './lib'
 
@@ -130,7 +131,13 @@ export interface ForgeData {
   removeFromUpNext: (task: { id: number; title: string }) => Promise<void>
   /** Replace the order (drag reorder, planning helper) */
   setUpNext: (ids: number[]) => Promise<void>
+  /** The Now page (Forge #181): current card, session, undo, summary (null until first load) */
+  now: NowState | null
+  /** Run a Now-page action (Done → Next, Skip, Back, Get started, …) and refresh; false if it failed */
+  nowAction: (fn: (a: ForgeApiNow) => Promise<NowState>) => Promise<boolean>
 }
+
+type ForgeApiNow = typeof window.forge.now
 
 let noticeSeq = 0
 
@@ -151,6 +158,7 @@ export function useForgeData(): ForgeData {
   const [weekTime, setWeekTime] = useState<WeekTime | null>(null)
   const [summarizer, setSummarizer] = useState<WatchSummarizerStatus | null>(null)
   const [upNext, setUpNextState] = useState<UpNextItem[]>([])
+  const [nowState, setNowState] = useState<NowState | null>(null)
   const [assigneeFilter, setAssigneeFilterState] = useState<AssigneeFilter>(() => {
     try {
       return (localStorage.getItem('forge:assigneeFilter') as AssigneeFilter | null) ?? 'all'
@@ -191,7 +199,10 @@ export function useForgeData(): ForgeData {
     const mine = ++seq.current
     try {
       const day = toLocalDateString()
-      const [t, c, d, q, w, m, r, cd, ic, tm, wk, un] = await Promise.all([
+      // now.get() goes first: it catches a running session up (and may move the timer) before the
+      // timer and the list are read.
+      const [nw, t, c, d, q, w, m, r, cd, ic, tm, wk, un] = await Promise.all([
+        api.now.get(),
         api.getTree({ view: 'active', assignee: assigneeFilter === 'all' ? undefined : assigneeFilter }),
         api.getTree({ view: 'completed' }),
         api.getToday(day),
@@ -218,6 +229,7 @@ export function useForgeData(): ForgeData {
       setTimer(tm)
       setWeekTime(wk)
       setUpNextState(un.items)
+      setNowState(nw)
       setLoaded(true)
       setVersion((v) => v + 1)
     } catch (e) {
@@ -401,6 +413,8 @@ export function useForgeData(): ForgeData {
 
   return {
     tree,
+    now: nowState,
+    nowAction: async (fn) => (await run(() => fn(api.now))) !== null,
     upNext,
     upNextIds,
     addToUpNext: async (task, position) => {

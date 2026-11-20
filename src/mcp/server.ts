@@ -30,6 +30,8 @@ import {
   VideoRepository,
   describeCorrelation,
   UpNextRepository,
+  NowRepository,
+  nowSummaryText,
   WatchRepository,
   formatDuration,
   formatHours,
@@ -65,6 +67,7 @@ const ideas = new IdeaRepository(db)
 const time = new TimeRepository(db)
 const videos = new VideoRepository(db)
 const upNext = new UpNextRepository(db)
+const nowPage = new NowRepository(db)
 // get_brief shows the same cards as the app, except Money: only when Matt turned on "Let Claude read
 // money summaries" (checked on every call, like get_money_summary).
 let briefMoney: MoneyService | null = null
@@ -809,10 +812,41 @@ server.registerTool(
 )
 
 // ---- Up Next (Forge #176) ----
+const upNextItem = (t: ReturnType<typeof upNext.get>['items'][number]) => ({
+  id: t.id,
+  title: t.title,
+  level: t.level,
+  status: t.status,
+  priority: t.priority,
+  deadline: t.deadline,
+  path: t.path,
+  description: t.description
+})
+/** The Now page's session (Forge #181), or null in plan mode, plus the last summary while it is shown. */
+const nowSessionView = (): object => {
+  const s = nowPage.state()
+  return {
+    session: s.session
+      ? {
+          startedAt: s.session.startedAt,
+          paused: s.session.paused,
+          activeSeconds: s.session.activeSeconds,
+          active: formatDuration(s.session.activeSeconds),
+          doneCount: s.session.done.length,
+          done: s.session.done.map((d) => d.title)
+        }
+      : null,
+    lastSessionSummary: s.summary ? { ...s.summary, text: nowSummaryText(s.summary) } : null,
+    autoTimer: s.autoTimer
+  }
+}
 const upNextView = (): object => {
   const { items } = upNext.get()
   return {
-    now: items[0] ?? null,
+    now: items[0] ? upNextItem(items[0]) : null,
+    next: items[1] ? upNextItem(items[1]) : null,
+    remaining: items.length,
+    ...nowSessionView(),
     items: items.map((t) => ({
       position: t.position,
       id: t.id,
@@ -833,7 +867,9 @@ server.registerTool(
   {
     title: 'Get Up Next',
     description:
-      "Matt's Up Next list: a short, ordered list of items he picked to work on next. items[0] is \"Now\". " +
+      "Matt's Up Next list: a short, ordered list of items he picked to work on next. `now` (= items[0]) is the " +
+      'current task shown on the Now page, `next` the one after it, and `session` the running work session ' +
+      '(null when none: Matt is planning). When Matt says he is done with the current task, use complete_current. ' +
       'Completing an item removes it, so the next one becomes Now. With include_suggestions: true, also returns ' +
       'planning candidates (in progress, overdue, due today, today’s daily-minimum items, due soon, Claude Code ' +
       'items waiting in review) that are not in the list yet, each with its reasons. Suggestions are only ' +
@@ -911,6 +947,28 @@ server.registerTool(
     run(() => {
       upNext.remove(a.id)
       return upNextView()
+    })
+)
+
+server.registerTool(
+  'complete_current',
+  {
+    title: 'Complete current (Done → Next)',
+    description:
+      "Matt finished the current task (Now, the first item of Up Next): mark it done, stop its timer, and return " +
+      "the new Now. Same as the big Done → Next button on the Now page: in a running session the next item's " +
+      'timer starts (if auto-timer is on) and the session ends with a summary when the list runs out. Use this ' +
+      "to answer \"I'm done, what's next?\" in one step. Refused when Up Next is empty. cascade: also complete " +
+      'its open sub-items.',
+    inputSchema: {
+      cascade: z.boolean().optional().describe('Also mark its open sub-items done (default false)')
+    }
+  },
+  (a) =>
+    run(() => {
+      nowPage.sync()
+      const { completed } = nowPage.completeCurrent({ cascade: a.cascade })
+      return { completed: { id: completed.id, title: completed.title, status: completed.status, deadline: completed.deadline }, ...upNextView() }
     })
 )
 
