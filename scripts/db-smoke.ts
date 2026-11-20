@@ -18,11 +18,13 @@ import {
   QUEUE_STALE_SECONDS,
   SCHEMA_VERSION,
   WatchRepository,
+  TimeRepository,
   type TaskNode
 } from '../src/shared/db/index.ts'
 import { migrationSql } from '../src/shared/db/schema.ts'
 import { buildBoard, compareBoardCards, listBoardProjects } from '../src/shared/db/board.ts'
-import { buildTimeline, startOfWeek } from '../src/shared/db/timeline.ts'
+import { buildTimeline, startOfWeek, timelineEventRange, type TimelineEntry } from '../src/shared/db/timeline.ts'
+import type { CalendarEvent } from '../src/shared/db/model.ts'
 import { moreHasAlert, movePinned, parseNavPrefs, resolveNav, setPinned, type NavPageDef } from '../src/shared/db/nav.ts'
 import { recapDayLabel, recapToMarkdown, recapWeekLabel } from '../src/shared/db/recap.ts'
 
@@ -697,6 +699,62 @@ try {
       const cc = buildTimeline(r.getTree({ view: 'active', assignee: 'claude-code' }), T)
       assert.deepEqual(cc.groups.flatMap((g) => g.items.map((i) => i.node.id)), [late.id])
       assert.equal(cc.noDeadline.length, 0)
+
+      // Calendar events alongside deadlines (T = Thu 2026-11-19)
+      const ev = (id: string, startDate: string, endDate = startDate, startTime: string | null = null): CalendarEvent => ({
+        id,
+        calendarId: 'c1',
+        calendarName: 'Personal',
+        title: id,
+        location: null,
+        description: null,
+        allDay: startTime == null,
+        startDate,
+        endDate,
+        startTime,
+        endTime: startTime,
+        start: startTime == null ? startDate : `${startDate}T${startTime}:00.000Z`,
+        end: startTime == null ? addDays(endDate, 1) : `${endDate}T${startTime}:00.000Z`,
+        recurring: false
+      })
+      const events = [
+        ev('Past', '2026-11-17'), // ended before today: left out
+        ev('Trip', '2026-11-18', '2026-11-20'), // still on: listed today
+        ev('Dentist', T, T, '15:00'),
+        ev('Lunch', T, T, '12:00'),
+        ev('Sat gig', '2026-11-21', '2026-11-21', '19:00'),
+        ev('Quiet week', '2026-11-30')
+      ]
+      const withEv = buildTimeline(r.getTree({ view: 'active' }), T, { events })
+      assert.equal(withEv.eventCount, 5)
+      const label = (e: TimelineEntry): string => (e.kind === 'item' ? e.item.node.title : `@${e.event.event.title}`)
+      assert.deepEqual(
+        withEv.groups.map((g) => [g.kind, g.weekStart, g.entries.map(label)]),
+        [
+          ['overdue', null, ['Late']], // no events in Overdue
+          // same day: events first (all-day, then by time), then that day's items
+          ['this_week', '2026-11-16', ['@Trip', '@Lunch', '@Dentist', 'Today high', 'Today low', '@Sat gig', 'MS B', 'Sunday']],
+          ['next_week', '2026-11-23', ['Next Monday']],
+          ['later', '2026-11-30', ['@Quiet week']], // a week with only an event is a group too
+          ['later', '2026-12-07', ['Far', 'Weekly']], // (Weekly rolled forward above)
+          ['later', '2026-12-28', ['Alpha']]
+        ]
+      )
+      const tw = withEv.groups[1]
+      assert.deepEqual(tw.items.map((i) => i.node.title), ['Today high', 'Today low', 'MS B', 'Sunday']) // items unchanged
+      assert.deepEqual(tw.events.map((e) => [e.event.title, e.date]), [['Trip', T], ['Lunch', T], ['Dentist', T], ['Sat gig', '2026-11-21']])
+      // A week with only events becomes its own group
+      const onlyEvents = buildTimeline([], T, { events: [ev('Far trip', '2027-01-06')] })
+      assert.deepEqual(onlyEvents.groups.map((g) => [g.kind, g.weekStart, g.items.length, g.events.length]), [['later', '2027-01-04', 0, 1]])
+      // A project filter hides events (they belong to no project)
+      const filtered = buildTimeline(r.getTree({ view: 'active' }), T, { projectId: pB.id, events })
+      assert.equal(filtered.eventCount, 0)
+      assert.ok(filtered.groups.every((g) => g.events.length === 0))
+      // Range: today → Sunday of the latest deadline's week, at least 4 weeks after this one, at most 365 days
+      assert.deepEqual(timelineEventRange(r.getTree({ view: 'active' }), T), { from: T, to: '2027-01-03' }) // Alpha, 2026-12-31
+      assert.deepEqual(timelineEventRange([], T), { from: T, to: '2026-12-20' }) // week of Mon 14 Dec
+      r.updateTask(pA.id, { deadline: '2028-06-01' })
+      assert.deepEqual(timelineEventRange(r.getTree({ view: 'active' }), T), { from: T, to: addDays(T, 365) })
     } finally {
       tdb.close()
     }
@@ -858,6 +916,56 @@ try {
       assert.ok(md.includes('## Game\n\n### Prototype (finished)\n\n- Movement\n- Jump › Coyote time\n- Jump\n'))
       assert.ok(md.includes('- Sketch (recurring)'))
       assert.equal(recapToMarkdown(r.getWeeklyRecap('2026-10-20', T)), '# Week of 19–25 Oct 2026\n\nNothing completed this week.\n')
+      assert.deepEqual(w.time, { totalSeconds: 0, entryCount: 0, projects: [] }) // no time tracked yet
+      assert.ok(!md.includes('## Time tracked'))
+
+      // Tracked time: total, per project, per milestone (micro-task time counts for its milestone,
+      // time on the project itself is its own row, Clockify / deleted-item time has no project)
+      const time = new TimeRepository(rdb)
+      const now = new Date(at('2026-11-22', 23))
+      const log = (taskId: number, day: string, hour: number, minutes: number): void => {
+        const start = new Date(at(day, hour))
+        time.addEntry({ taskId, startedAt: start.toISOString(), endedAt: new Date(start.getTime() + minutes * 60_000).toISOString() }, now)
+      }
+      log(move.id, '2026-11-16', 9, 60) // Game › Prototype
+      log(coyote.id, '2026-11-17', 9, 30) // Game › Prototype › Jump › Coyote time
+      log(art.id, '2026-11-18', 9, 45) // Game › Art (on the milestone itself)
+      log(game.id, '2026-11-19', 9, 15) // Game (on the project itself)
+      log(prev.id, '2026-11-20', 9, 20) // Tools › Old
+      log(prev.id, '2026-11-12', 9, 120) // last week: not counted this week
+      rdb
+        .prepare(
+          `INSERT INTO time_entries (task_id, started_at, ended_at, note, source, import_project, created_at, updated_at)
+           VALUES (NULL, ?, ?, '', 'clockify', 'Freelance', ?, ?)`
+        )
+        .run(at('2026-11-21', 9), at('2026-11-21', 10), at('2026-11-21', 10), at('2026-11-21', 10))
+      const wt = r.getWeeklyRecap(undefined, T, now).time
+      assert.equal(wt.totalSeconds, (60 + 30 + 45 + 15 + 20 + 60) * 60)
+      assert.equal(wt.entryCount, 6)
+      assert.deepEqual(
+        wt.projects.map((p) => [p.title, p.projectId, p.seconds / 60, p.milestones.map((m) => [m.title, m.milestoneId, m.seconds / 60])]),
+        [
+          ['Game', game.id, 150, [['Prototype', proto.id, 90], ['Art', art.id, 45], ['(project itself)', null, 15]]],
+          ['Clockify: Freelance', null, 60, []],
+          ['Tools', tools.id, 20, [['Old', old.id, 20]]]
+        ]
+      )
+      assert.equal(r.getWeeklyRecap('2026-11-12', T, now).time.totalSeconds, 120 * 60)
+      const tmd = recapToMarkdown(r.getWeeklyRecap(undefined, T, now))
+      assert.ok(
+        tmd.includes(
+          '## Time tracked\n\n**3h 50m** in total.\n\n- **Game**: 2h 30m\n  - Prototype: 1h 30m\n  - Art: 45m\n' +
+            '  - (project itself): 15m\n- **Clockify: Freelance**: 1h 00m\n- **Tools**: 20m\n  - Old: 20m\n\n## Game\n'
+        )
+      )
+      // A week with time but nothing completed still shows the time
+      const lastMd = recapToMarkdown(r.getWeeklyRecap('2026-11-02', T, now))
+      assert.equal(lastMd, '# Week of 2–8 Nov 2026\n\nNothing completed this week.\n')
+      log(prev.id, '2026-11-03', 9, 10)
+      assert.equal(
+        recapToMarkdown(r.getWeeklyRecap('2026-11-02', T, now)),
+        '# Week of 2–8 Nov 2026\n\nNothing completed this week.\n\n## Time tracked\n\n**10m** in total.\n\n- **Tools**: 10m\n  - Old: 10m\n'
+      )
     } finally {
       rdb.close()
     }

@@ -1533,6 +1533,18 @@ input[type='date']::-webkit-calendar-picker-indicator {
 .timeline-nodeadline {
   margin-top: 34px;
 }
+/* Calendar events on the Timeline reuse the Today screen's .event-row (dashed blue, no checkbox). */
+.timeline-event-row .timeline-event-date {
+  color: var(--info);
+  /* line up with task rows' dates, which sit after a checkbox */
+  margin-left: 30px;
+}
+.timeline-event-row .event-time {
+  width: 130px;
+}
+.timeline-event-count {
+  color: var(--info);
+}
 
 /* ---------- AI assets ---------- */
 
@@ -3340,6 +3352,52 @@ a.brief-line-link:hover {
   font-size: 12px;
   color: var(--muted);
   margin-left: 10px;
+}
+.recap-time-project {
+  margin-bottom: 10px;
+}
+.recap-time-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 3px 14px 3px 28px;
+  font-size: 12.5px;
+  color: var(--text-2);
+}
+.recap-time-row.project {
+  padding-left: 14px;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+.recap-time-title {
+  flex: none;
+  width: 260px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.recap-time-bar {
+  flex: 1;
+  max-width: 420px;
+  height: 6px;
+  border-radius: 3px;
+  background: var(--surface-2);
+  overflow: hidden;
+}
+.recap-time-fill {
+  height: 100%;
+  background: var(--info);
+  opacity: 0.6;
+}
+.recap-time-row.project .recap-time-fill {
+  opacity: 1;
+}
+.recap-time-value {
+  flex: none;
+  width: 70px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
 }
 
 /* ---------- countdowns (Today card + Countdown page) ---------- */

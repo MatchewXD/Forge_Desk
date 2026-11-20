@@ -386,8 +386,9 @@ server.registerTool(
       'recurring (logged occurrences of recurring tasks, included in total), days (count per day), ' +
       'projects (tree order) > milestones > items (tasks/micro-tasks, oldest first, with path below the ' +
       'milestone), finished flags, highlights (visions/projects/milestones finished that week), streaks ' +
-      '(daily-minimum goals: per-day done/met, daysMet, doneThisWeek, streak as of the week end or today) ' +
-      'and `markdown`: the same recap as Markdown (what the app\'s "Copy as text" button copies), ' +
+      '(daily-minimum goals: per-day done/met, daysMet, doneThisWeek, streak as of the week end or today), ' +
+      'time (time tracked that week: totalSeconds, entryCount, projects > milestones with seconds, most first; ' +
+      'milestoneId null = time on the project itself) and `markdown`: the same recap as Markdown (what the app\'s "Copy as text" button copies), ' +
       'handy for a devlog.',
     inputSchema: {
       date: date.optional().describe('Any day in the wanted week (YYYY-MM-DD); default today')

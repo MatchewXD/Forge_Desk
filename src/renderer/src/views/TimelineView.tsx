@@ -1,9 +1,15 @@
-import { useMemo, useState } from 'react'
-import { ASSIGNEE_LABELS, PRIORITY_LABELS } from '@shared/db/model.ts'
+import { useEffect, useMemo, useState } from 'react'
+import { ASSIGNEE_LABELS, PRIORITY_LABELS, type CalendarEvent } from '@shared/db/model.ts'
 import { addDays, parseLocalDate } from '@shared/db/dates.ts'
-import { buildTimeline, type TimelineGroup, type TimelineItem } from '@shared/db/timeline.ts'
+import {
+  buildTimeline,
+  timelineEventRange,
+  type TimelineEvent,
+  type TimelineGroup,
+  type TimelineItem
+} from '@shared/db/timeline.ts'
 import { useForge } from '../store'
-import { indexTree, loadPref, savePref } from '../lib'
+import { eventTimeLabel, indexTree, loadPref, savePref } from '../lib'
 import { DetailPanel } from '../components/DetailPanel'
 import { AssigneeFilterToggle, ProjectFilter } from '../components/ViewFilters'
 import { CheckButton, LevelTag, PriorityDot, RecurrenceTag, StatusPill } from '../components/Badges'
@@ -29,12 +35,33 @@ function groupTitle(g: TimelineGroup): string {
 
 export function TimelineView(p: Props): React.JSX.Element {
   const forge = useForge()
-  const { tree, projectFilter } = forge
+  const { tree, projectFilter, calendars, events: todayEvents } = forge
   const index = useMemo(() => indexTree(tree), [tree])
   const selected = p.selectedId != null ? (index.get(p.selectedId)?.node ?? null) : null
+
+  // Calendar events for every week the deadlines reach (at least a month ahead), read from the main
+  // process's cache. The store's today/tomorrow events change whenever the feeds are re-read, so they
+  // double as the "calendar changed" signal.
+  const range = useMemo(() => timelineEventRange(tree, p.today), [tree, p.today])
+  const [events, setEvents] = useState<CalendarEvent[]>([])
+  useEffect(() => {
+    if (calendars.length === 0) {
+      setEvents([])
+      return
+    }
+    let live = true
+    window.forge
+      .getCalendarEvents(range.from, range.to)
+      .then((e) => live && setEvents(e))
+      .catch((e: unknown) => console.error('timeline calendar load failed', e))
+    return () => {
+      live = false
+    }
+  }, [range.from, range.to, calendars, todayEvents])
+
   const timeline = useMemo(
-    () => buildTimeline(tree, p.today, { projectId: projectFilter }),
-    [tree, p.today, projectFilter]
+    () => buildTimeline(tree, p.today, { projectId: projectFilter, events }),
+    [tree, p.today, projectFilter, events]
   )
   const dated = timeline.groups.reduce((s, g) => s + g.items.length, 0)
 
@@ -74,6 +101,13 @@ export function TimelineView(p: Props): React.JSX.Element {
             <h1>Timeline</h1>
             <p className="muted">
               {dated} open item{dated === 1 ? '' : 's'} with a deadline · {timeline.noDeadline.length} without
+              {timeline.eventCount > 0 && (
+                <>
+                  {' '}
+                  · {timeline.eventCount} calendar event{timeline.eventCount === 1 ? '' : 's'}
+                </>
+              )}
+              {projectFilter != null && calendars.length > 0 && ' · calendar events show for All projects'}
             </p>
           </div>
           <div className="toolbar board-toolbar">
@@ -83,7 +117,7 @@ export function TimelineView(p: Props): React.JSX.Element {
         </header>
 
         <div className="today-scroll">
-          {dated === 0 && (
+          {dated === 0 && timeline.eventCount === 0 && (
             <div className="empty">
               <h2>No deadlines</h2>
               <p className="muted">Open items with a deadline show up here, grouped by week.</p>
@@ -96,13 +130,20 @@ export function TimelineView(p: Props): React.JSX.Element {
             >
               <h2 className="section-title">
                 {groupTitle(g)} <span className="count">{g.items.length}</span>
+                {g.events.length > 0 && (
+                  <span className="count timeline-event-count" title="Calendar events">
+                    {g.events.length} event{g.events.length === 1 ? '' : 's'}
+                  </span>
+                )}
                 {g.weekStart && g.kind !== 'later' && (
                   <span className="timeline-week-range">
                     {shortDate(g.weekStart)} – {shortDate(addDays(g.weekStart, 6))}
                   </span>
                 )}
               </h2>
-              {g.items.map(row)}
+              {g.entries.map((e) =>
+                e.kind === 'item' ? row(e.item) : <TimelineEventRow key={`ev:${e.event.event.id}`} entry={e.event} today={p.today} />
+              )}
             </section>
           ))}
 
@@ -187,6 +228,30 @@ function TimelineRow(props: {
       <span className={`assignee-tag assignee-${n.assignee}`} title={`Assigned to ${ASSIGNEE_LABELS[n.assignee]}`}>
         {ASSIGNEE_LABELS[n.assignee]}
       </span>
+    </div>
+  )
+}
+
+/** A calendar event: read-only, styled like the Today screen's event rows (dashed blue, no checkbox). */
+function TimelineEventRow(props: { entry: TimelineEvent; today: string }): React.JSX.Element {
+  const { event: e, date } = props.entry
+  const sameYear = date.slice(0, 4) === props.today.slice(0, 4)
+  const multiDay = e.endDate > e.startDate
+  return (
+    <div className={`event-row timeline-event-row${e.allDay ? ' all-day' : ''}`} title={e.description ?? undefined}>
+      <span className="timeline-date timeline-event-date">
+        {shortDate(date, { weekday: 'short', ...(sameYear ? {} : { year: 'numeric' }) })}
+      </span>
+      <span className="event-time">{eventTimeLabel(e, date)}</span>
+      <div className="today-main">
+        <div className="today-title">{e.title}</div>
+        {(e.location || multiDay) && (
+          <div className="today-path">
+            {[multiDay ? `until ${shortDate(e.endDate, { weekday: 'short' })}` : null, e.location].filter(Boolean).join(' · ')}
+          </div>
+        )}
+      </div>
+      <span className="event-cal">{e.calendarName}</span>
     </div>
   )
 }
