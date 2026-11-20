@@ -57,6 +57,12 @@ import type {
   ReviewItem
 } from '../shared/review/model.ts'
 import type { Brief } from '../shared/brief/model.ts'
+import type {
+  Countdown,
+  CountdownStatus,
+  CreateCountdownInput,
+  UpdateCountdownInput
+} from '../shared/db/countdown.ts'
 
 export type IpcResult<T> = { ok: true; data: T } | { ok: false; error: string }
 
@@ -117,6 +123,11 @@ export interface ForgeApi {
   getBrief(lastSeenAt?: string | null): Promise<Brief>
   /** Record a visit now (opening the Brief, or "Mark all seen"); returns the stored time. */
   markBriefSeen(): Promise<string>
+  /** Every countdown with readiness, per-part breakdown, next items and days left */
+  getCountdowns(today?: string): Promise<CountdownStatus[]>
+  createCountdown(input: CreateCountdownInput): Promise<Countdown>
+  updateCountdown(id: number, patch: UpdateCountdownInput): Promise<Countdown>
+  deleteCountdown(id: number): Promise<void>
   /** Fires when the database is changed by another process (e.g. the MCP server). */
   onExternalChange(cb: () => void): () => void
   assets: AssetsApi
@@ -247,6 +258,10 @@ export const CHANNELS = {
   removeWatchPatreon: 'watch:removePatreon',
   getBrief: 'brief:get',
   markBriefSeen: 'brief:markSeen',
+  getCountdowns: 'countdowns:list',
+  createCountdown: 'countdowns:create',
+  updateCountdown: 'countdowns:update',
+  deleteCountdown: 'countdowns:delete',
   dbChanged: 'db:changed',
   emailList: 'email:list',
   emailGet: 'email:get',

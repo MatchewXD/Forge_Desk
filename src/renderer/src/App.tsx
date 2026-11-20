@@ -17,6 +17,7 @@ import { useMoneyCheck } from './money'
 import { ReviewView } from './views/ReviewView'
 import { BriefView } from './views/BriefView'
 import { RecapView } from './views/RecapView'
+import { CountdownView } from './views/CountdownView'
 import { ancestorIds, countCompleted, indexTree, loadPref, savePref } from './lib'
 import type { AddTarget } from './components/TaskTree'
 
@@ -125,6 +126,7 @@ export default function App(): React.JSX.Element {
               onOpenSettings={() => navigate('settings')}
               moneyCheck={moneyCheck}
               onOpenMoney={() => navigate('money')}
+              onOpenCountdown={() => navigate('countdown')}
             />
           ) : view === 'completed' ? (
             <CompletedView />
@@ -148,6 +150,8 @@ export default function App(): React.JSX.Element {
             <ReviewView onOpenTask={openTask} />
           ) : view === 'recap' ? (
             <RecapView />
+          ) : view === 'countdown' ? (
+            <CountdownView today={today} onOpenTask={openTask} />
           ) : (
             <TasksView
               today={today}

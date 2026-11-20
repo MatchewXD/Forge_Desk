@@ -4,6 +4,7 @@ import { dirname, join } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
 import {
   AssetRepository,
+  CountdownRepository,
   TaskRepository,
   WatchRepository,
   FileWatchSecrets,
@@ -13,6 +14,8 @@ import {
   type Assignee,
   type TreeOptions,
   type UpdateTaskInput,
+  type CreateCountdownInput,
+  type UpdateCountdownInput,
   dataVersion,
   defaultDbPath,
   openDatabase
@@ -50,6 +53,7 @@ let db: DatabaseSync
 let repo: TaskRepository
 let watch: WatchRepository
 let calendars: CalendarService
+let countdowns: CountdownRepository
 let mainWindow: BrowserWindow | null = null
 let website: WebsiteTaskboardService
 let email: EmailService
@@ -218,6 +222,10 @@ function registerIpc(dbPath: string): void {
     watch.addChannelFromInput(input, { hideShorts })
   )
   handle(CHANNELS.checkWatchFeeds, () => checkWatchFeeds())
+  handle(CHANNELS.getCountdowns, (today?: string) => countdowns.getStatuses(today))
+  handle(CHANNELS.createCountdown, (input: CreateCountdownInput) => countdowns.create(input))
+  handle(CHANNELS.updateCountdown, (id: number, patch: UpdateCountdownInput) => countdowns.update(id, patch))
+  handle(CHANNELS.deleteCountdown, (id: number) => countdowns.delete(id))
   // Brief ("Since you were last here"): cards built in src/shared/brief, last visit kept in app_settings.
   handle(CHANNELS.getBrief, (lastSeenAt?: string | null) => brief.getBrief({ lastSeenAt }))
   handle(CHANNELS.markBriefSeen, () => brief.markSeen())
@@ -356,6 +364,7 @@ app.whenReady().then(() => {
   email = new EmailService(db, { credentials: new DpapiCredentialStore() })
   review = new ReviewService(repo)
   brief = new BriefService(db, { tasks: repo, watch, website })
+  countdowns = new CountdownRepository(db, repo)
   registerIpc(dbPath)
   registerMoneyIpc()
   setupAssets({

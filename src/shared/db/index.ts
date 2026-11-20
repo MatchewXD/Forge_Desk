@@ -30,6 +30,8 @@ export {
   defaultSecretsDir,
   type WatchSecretStore
 } from './watch-secrets.ts'
+export * from './countdown.ts'
+export { CountdownRepository } from './countdown-repository.ts'
 export {
   WatchError,
   parseChannelInput,

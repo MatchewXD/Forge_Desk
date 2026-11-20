@@ -4,6 +4,7 @@ import type { MoneyCheck } from '@shared/money/model.ts'
 import { Amount, useHideAmounts } from '../money'
 import { useForge } from '../store'
 import { eventTimeLabel, eventsOn, longDate } from '../lib'
+import { CountdownCard } from '../components/CountdownCard'
 import { AssigneeTag, CheckButton, DeadlineChip, LevelTag, PriorityDot, RecurrenceTag } from '../components/Badges'
 
 export function TodayView(props: {
@@ -11,8 +12,9 @@ export function TodayView(props: {
   moneyCheck?: MoneyCheck | null
   onOpenMoney?: () => void
   onOpenSettings: () => void
+  onOpenCountdown: () => void
 }): React.JSX.Element {
-  const { today: view, tree, events, calendars } = useForge()
+  const { today: view, tree, events, calendars, countdowns } = useForge()
   if (!view) return <div className="view" />
 
   const total = view.overdue.length + view.dueToday.length + view.upcoming.length + view.goals.length
@@ -48,6 +50,16 @@ export function TodayView(props: {
             onOpenSettings={props.onOpenSettings}
           />
           {props.moneyCheck?.available && props.onOpenMoney && <MoneyCheckCard check={props.moneyCheck} onOpen={props.onOpenMoney} />}
+          {countdowns.map((c) => (
+            <CountdownCard
+              key={c.id}
+              status={c}
+              today={view.today}
+              onOpenTask={props.onOpenTask}
+              onOpenPage={props.onOpenCountdown}
+              nextLimit={3}
+            />
+          ))}
           {total === 0 ? (
             <div className="empty">
               <h2>{tree.length === 0 ? 'Nothing here yet' : 'All clear'}</h2>

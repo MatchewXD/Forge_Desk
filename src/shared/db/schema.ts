@@ -275,6 +275,27 @@ const MIGRATIONS: (string | Migration)[] = [
   ALTER TABLE watch_videos ADD COLUMN match_video_id TEXT;
   ALTER TABLE watch_videos ADD COLUMN match_sure INTEGER NOT NULL DEFAULT 0;
   `
+  },
+  // 11: Countdowns — launch trackers over one item of the tree, with an optional target date.
+  // Seeds one for the "Go Public" project if there is one. Written while other branches are open,
+  // so it carries a present() check too.
+  {
+    present: (db) => hasTable(db, 'countdowns'),
+    sql: `
+  CREATE TABLE countdowns (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    title        TEXT NOT NULL,
+    root_id      INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    target_date  TEXT,
+    sort_order   INTEGER NOT NULL DEFAULT 0,
+    created_at   TEXT NOT NULL,
+    updated_at   TEXT NOT NULL
+  );
+  CREATE INDEX idx_countdowns_root ON countdowns(root_id);
+  INSERT INTO countdowns (title, root_id, target_date, sort_order, created_at, updated_at)
+    SELECT 'Go Public', id, NULL, 0, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+    FROM tasks WHERE level = 'project' AND lower(title) = 'go public' ORDER BY id LIMIT 1;
+  `
   }
 ]
 

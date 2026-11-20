@@ -18,6 +18,7 @@ A personal Windows desktop app for managing all of my projects in one place: lon
 - `npm run test:assets` — AI asset library test (scanner, the "Explicit" hard block, prompt import, search, metadata, read-only check) in plain Node against a temp database and a temp folder tree
 - `npm run test:watch` — Watch List: feed/URL parsing, Patreon RSS parsing and YouTube/Patreon matching, and `WatchRepository` rules against a temp database and a fake fetch (no network)
 - `npm run test:brief` — Brief: every card's rules, last-visit bookkeeping, the website timeout and error isolation, against a temp database and a fake website source (no network)
+- `npm run test:countdown` — countdowns: migration 11 + Go Public seed, `CountdownRepository` rules, readiness / per-milestone breakdown / next items / days left, and the celebration rule, against temp databases
 - `npm run test:mcp` — end-to-end test of the MCP server over stdio (spawns it, calls every tool) against a temp database
 - `npm run test:website` — tests the read-only website taskboard module (config validation, summary, GET-only requests, cache/offline) with a fake fetch; never contacts the real site
 - `npm run test:calendar` — tests the calendar module (iCal parsing, recurrence, time zones, feed cache/offline, secret handling) in plain Node; no network
@@ -44,6 +45,8 @@ src/
     timeline.ts     Timeline model: dated items grouped by week, plus "no deadline". Renderer-safe.
     nav.ts          Sidebar model: pinned pages vs the "More" menu, saved pin order. Renderer-safe.
     recap.ts        Weekly recap model: completions in a week by project › milestone, streaks, Markdown. Renderer-safe.
+    countdown.ts    Countdown types, status from a subtree (readiness, parts, next items, days left), celebration rule. Renderer-safe.
+    countdown-repository.ts  CountdownRepository: countdowns table reads/writes and rules, statuses from the full tree
     schema.ts       Migrations, keyed off PRAGMA user_version
     connection.ts   openDatabase(), defaultDbPath() (WAL + busy_timeout for multi-process use)
     repository.ts   TaskRepository: all reads/writes and business rules
@@ -101,7 +104,7 @@ src/
                     forge-asset:// protocol, thumbnail cache, asset file watcher, asset IPC
   preload/          contextBridge exposing a typed `window.forge` API
   renderer/         React UI (sidebar with pinned pages + More, Brief (landing page), Tasks tree, Today screen, Board, Timeline, Completed archive, AI Assets,
-                    Website page, Watch List, Email, Money, Review page, Recap, Settings (calendars), detail panel)
+                    Website page, Watch List, Email, Money, Review page, Recap, Countdown, Settings (calendars), detail panel)
 scripts/            Node scripts run directly with Node's type stripping: tests (*-smoke.ts), queue.ts
                     (the /work-queue runner), install-commands.ts, make-icon.py
 tools/claude-code/  Source of the user-level /next-task and /work-queue commands (installed to
@@ -118,9 +121,9 @@ electron-builder.yml  Windows installer config (NSIS, per-user) — `npm run dis
 
 ## Conventions
 
-- **All business rules live in `TaskRepository`** (assets: `AssetRepository`; Watch List: `WatchRepository`), never in IPC handlers or UI. The app and the MCP server must behave identically, so anything both need goes in `src/shared/db`.
+- **All business rules live in `TaskRepository`** (assets: `AssetRepository`; Watch List: `WatchRepository`; countdowns: `CountdownRepository`), never in IPC handlers or UI. The app and the MCP server must behave identically, so anything both need goes in `src/shared/db`.
 - `src/shared/db` uses only erasable TypeScript (no enums, no parameter properties, no namespaces) and `.ts` extensions on relative imports, so it runs directly under `node` with type stripping as well as through Vite.
-- The renderer may import **only** `db/model.ts`, `db/dates.ts`, `db/board.ts`, `db/timeline.ts`, `db/nav.ts`, `db/recap.ts`, `website/model.ts`, `email/model.ts`, `email/sanitize.ts`, `money/model.ts`, `review/model.ts` and `brief/model.ts` from shared (types/pure helpers; each must also be listed in `tsconfig.web.json`). Never import an `index.ts`, `repository.ts`, `assets.ts` or `service.ts`, or anything in `shared/calendar`, into renderer code.
+- The renderer may import **only** `db/model.ts`, `db/dates.ts`, `db/board.ts`, `db/timeline.ts`, `db/nav.ts`, `db/recap.ts`, `db/countdown.ts`, `website/model.ts`, `email/model.ts`, `email/sanitize.ts`, `money/model.ts`, `review/model.ts` and `brief/model.ts` from shared (types/pure helpers; each must also be listed in `tsconfig.web.json`). Never import an `index.ts`, `repository.ts`, `assets.ts` or `service.ts`, or anything in `shared/calendar`, into renderer code.
 - Calendar rules live in `CalendarService` (`src/shared/calendar`), the calendar counterpart of `TaskRepository`; the main process and the MCP server only wrap it.
 - `src/shared/website` and `src/shared/brief` follow the same erasable-TypeScript / `.ts`-import rules. The website module is **strictly read-only** towards the site: GET requests to `/rest/v1/` only, `apikey` header only (no Bearer), and only a public anon / `sb_publishable_` key is accepted.
 - `src/shared/email` follows the same rules and is **strictly read-only** towards Gmail: `ImapClient.command()` runs `assertReadOnly()` on every command (only CAPABILITY / LOGIN / LIST / EXAMINE / UID SEARCH / UID FETCH with `BODY.PEEK` / NOOP / LOGOUT; never SELECT, STORE, COPY, MOVE, EXPUNGE, APPEND, CREATE, DELETE, RENAME, CLOSE, non-PEEK `BODY[]` or `RFC822`). The address + app password live only in the DPAPI file, never in the DB, logs, errors or (after saving) the renderer.
@@ -148,7 +151,7 @@ Every item has: `title`, `description`, `status` (`todo` / `in_progress` / `bloc
 
 **Migrations:** `migrate()` turns foreign keys off while migrations run (so a migration can rebuild a table — SQLite can't alter a CHECK), runs `foreign_key_check` before each commit, and re-reads `user_version` under the write lock because the app and the MCP server may start at the same time. Migration 3 rebuilds `tasks` this way; migration 4 adds `repo_path`; migration 5 adds `queue_state`; migration 6 adds `daily_minimum` and `finish_by`; migration 7 adds the asset library tables (`app_settings`, `asset_roots`, `assets`, `asset_tags`); migration 8 adds `watch_channels` / `watch_videos` (and seeds the Based Camp channel); migration 9 adds the email cache (`email_messages`, `email_category_messages`, `email_categories`, `email_sync`; it has a `present` check too).
 
-Migrations 6–8 were each written as "migration 6" on separate review branches and renumbered when they were combined (integration branch, Forge #148). A DB opened with one of those branches has `user_version` 6 but only that branch's schema, so these three carry a `present(db)` check (their tables/columns exist) and `nextMigration()` runs one whenever its schema is missing, **even below `user_version`**, and skips one (just moving `user_version` past it) when its schema is already there. Migrations 1–5 trust `user_version`. `test:db` upgrades a DB with each "migration 6" variant applied. A new migration that is written while other branches are open should get a `present` check too.
+Migrations 6–8 were each written as "migration 6" on separate review branches and renumbered when they were combined (integration branch, Forge #148). A DB opened with one of those branches has `user_version` 6 but only that branch's schema, so these three carry a `present(db)` check (their tables/columns exist) and `nextMigration()` runs one whenever its schema is missing, **even below `user_version`**, and skips one (just moving `user_version` past it) when its schema is already there. Migrations 1–5 trust `user_version`. `test:db` upgrades a DB with each "migration 6" variant applied. A new migration that is written while other branches are open should get a `present` check too (migration 9 has one).
 
 `queue_state` is a single row (id 1) for the `/work-queue` runner: `status` (`running` = on a task, `idle` = waiting, `paused`, `stopped`), `paused` (pause requested; takes effect between tasks), `current_task_id`, `started_at`, `ends_at`, `heartbeat_at`, `stopped_reason`, `blocked_streak`. `getQueueStatus()` derives `alive`: not stopped and a heartbeat within `QUEUE_STALE_SECONDS` (150s) while waiting/paused, or `QUEUE_STALE_RUNNING_SECONDS` (4h) while on a task (a subagent is working and can't heartbeat).
 
@@ -176,6 +179,8 @@ Migrations 6–8 were each written as "migration 6" on separate review branches 
 - Items under a goal (any depth, except recurring ones) are left out of overdue / due today / upcoming, so nothing shows twice.
 
 `watch_channels` (`channel_id` = YouTube `UC…` id, unique; `title`, `url`, `hide_shorts` (default 1), `added_at`, `last_checked_at` (last *successful* check), `last_error`) and `watch_videos` (`video_id` = YouTube id, primary key; `channel_id` → watch_channels.channel_id, cascade delete; `title`, `description`, `url`, `thumbnail_url`, `published_at` (ISO, normalized with `toISOString`), `is_short` (feed link is `/shorts/`), `status` `seen` / `unwatched` / `watched`, `first_seen_at`, `watched_at`). Migration 9 adds `watch_channels.patreon_added_at` (non-null = a Patreon feed is linked; "starts empty" for Patreon), `patreon_last_checked_at`, `patreon_last_error`, and `watch_videos.source` (`youtube` / `patreon`; Patreon ids are `patreon:<guid>`), `media` (Patreon enclosure kind: `audio` / `video`), `match_video_id` + `match_sure` (a Patreon episode's YouTube twin). The Patreon RSS link itself is **never** in the DB. See Phase 1.11.
+
+`countdowns` (`title`, `root_id` → tasks, cascade delete: the tracked item, any level but micro-task; `target_date` nullable date; `sort_order`, `created_at`, `updated_at`). See **Countdowns** below.
 
 **Database location:** `%APPDATA%\ForgeDesk\forge-desk.db` by default; override with the `FORGE_DESK_DB` environment variable (use this for tests and for pointing the MCP server at the same file).
 
@@ -208,6 +213,8 @@ Tools (thin wrappers over `TaskRepository` — no logic of their own; tool args 
 - `get_watch_list` — Watch List: unwatched videos (newest first), recently watched, followed channels; `include_descriptions: false` for a short answer
 - `mark_watched` — `video_ids` → watched (`unwatched: true` puts them back)
 - `get_calendar_events` — Matt's calendar occurrences between `from` and `to` (default today + 6 days), see "Calendar" below
+- `get_countdowns` — every countdown with readiness %, per-part breakdown, next items, target date and `daysLeft`
+- `set_countdown` — with `id`: update title / target_date (null clears) / root_id, or `delete: true`; without `id`: create one tracking `root_id`
 - `get_queue_status` — the `/work-queue` runner: status, current task, heartbeat age, `alive`, end time, stop reason
 - `list_emails` — read-only Gmail from the cache: `category` (primary default / promotions / social / updates / forums / starred / important), `unread_only`, `limit` (20), `refresh`; syncs first when the cache is older than 5 min; also per-tab unread/total counts, `configured`, `offline`
 - `get_email` — one message by id (from `list_emails`): plain-text body (`max_chars`, default 20000), to/cc, attachments, Gmail link; fetched with BODY.PEEK so it stays unread
@@ -373,6 +380,13 @@ Sidebar **Brief** page, the landing page (the app always opens on it): a one-scr
   - Calendar, Email, Money and the Go Public countdown are in the spec but those features aren't on this branch yet; each becomes one more provider.
 - **Adding a card:** write a `BriefCardProvider` (`id`, `title`, `build(ctx)` → card or null; read only), add any new data source to `BriefContext` / `BriefService.getBrief()`, list it in `BRIEF_CARDS`, test it in `scripts/brief-smoke.ts`. The page renders every card generically; `page` must be a sidebar view id (`VIEWS` in `Sidebar.tsx`). A provider that throws shows as an error card instead of breaking the Brief. Cards with amounts the user may want hidden set `sensitive` (for the Money card's blur setting).
 - **UI** (`views/BriefView.tsx`): responsive card grid, each card collapsible (remembered in localStorage `forge:briefCollapsed`); reloads on every data change.
+
+### Countdowns (done)
+A launch tracker, built for Together Forge going public and reusable for other countdowns (e.g. a Tether demo).
+- **Model:** a countdown tracks one item (`root_id`: vision, project, milestone or task) and has an optional `target_date`. Status is computed in `buildCountdownStatus()` (`countdown.ts`) from the item's subtree in the **full** tree (`CountdownRepository.getStatuses()`), so the numbers match the Tasks tree: `progress` = rolled-up progress; `percent` = floor, and 100 only when complete (`root` done or progress 1); `parts` = the item's direct children (for a project, its milestones), a part counts as done when its status is done or all its items are; `nextItems` = up to 5 open leaves, in progress first, then priority, then deadline (none last), then tree order; `daysLeft` = days from today to the target date (negative once passed, null = "No date yet").
+- **UI:** `components/CountdownCard.tsx` is the card: title, x of y items / milestones done, days left (or "No date yet"), big %, progress bar, milestone rows with mini bars, "Next up". Today shows a compact card per countdown at the top (3 next items, "Open countdown ›"). Sidebar **Countdown** page (`views/CountdownView.tsx`): full cards with launch date (set / clear), name, Remove, and **New countdown** (pick an item from the active tree). The card is self-contained, so it can be dropped on the Brief page (Forge #161, on its own branch) as `<CountdownCard status today onOpenTask onOpenPage nextLimit={3} />`.
+- **Celebrations** (`celebrationsFor()`): the card remembers, per countdown and per machine (localStorage `forge:countdownSeen:<id>`), which parts were done and whether it was complete. When a part becomes done it glows for a few seconds with a "Milestone done" line; reaching 100% sets off a CSS confetti burst and "<title> is 100% ready!". The first time a countdown is shown nothing is celebrated. Animations are off with `prefers-reduced-motion`.
+- **MCP:** `get_countdowns`, `set_countdown` (so the launch date can be set from chat).
 
 ### Phase 2 — Kanban + timeline views
 **Board (done)** — sidebar **Board** page (`src/renderer/src/views/BoardView.tsx`, model in `src/shared/db/board.ts`):
