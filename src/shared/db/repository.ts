@@ -610,6 +610,7 @@ export class TaskRepository {
     return this.tx(() => {
       this.db.prepare(`UPDATE tasks SET ${sets.join(', ')} WHERE id = ?`).run(...params)
       if (reopening) this.reopenDoneAncestors(id, now)
+      if (patch.status === 'done') this.pruneUpNext()
       return this.requireTask(id)
     })
   }
@@ -646,6 +647,8 @@ export class TaskRepository {
              WHERE id IN sub AND status = 'done'`
           )
           .run(id, now)
+        // Up Next: this occurrence is done, so it leaves the list (the next item becomes Now).
+        this.db.prepare('DELETE FROM up_next WHERE task_id = ?').run(id)
         return this.requireTask(id)
       })
     }
@@ -668,6 +671,7 @@ export class TaskRepository {
           )
           .run(now, now, id)
       }
+      this.pruneUpNext()
     })
     return this.requireTask(id)
   }
@@ -862,6 +866,19 @@ export class TaskRepository {
   }
 
   // ---------- helpers ----------
+
+  /**
+   * Up Next auto-advance (Forge #176): done items leave the Up Next list, so the next one becomes
+   * Now. Called inside the completing transaction. List rules are in UpNextRepository.
+   */
+  private pruneUpNext(): void {
+    this.db.exec("DELETE FROM up_next WHERE task_id IN (SELECT id FROM tasks WHERE status = 'done')")
+    const ids = (this.db.prepare('SELECT task_id FROM up_next ORDER BY position, added_at').all() as { task_id: number }[]).map(
+      (r) => r.task_id
+    )
+    const upd = this.db.prepare('UPDATE up_next SET position = ? WHERE task_id = ?')
+    ids.forEach((tid, i) => upd.run(i, tid))
+  }
 
   private reopenDoneAncestors(id: number, now: string): void {
     this.db

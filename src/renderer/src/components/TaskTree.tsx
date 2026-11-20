@@ -11,6 +11,7 @@ import {
   RecurrenceTag
 } from './Badges'
 import { TimerButton } from './Timer'
+import { UpNextToggle } from './UpNext'
 import { formatDuration } from '@shared/db/model.ts'
 
 export type AddTarget = number | 'root' | null
@@ -143,6 +144,7 @@ function TreeRow(props: Props & { node: TaskNode; depth: number; open: boolean }
             </>
           ) : null}
         </span>
+        {!n.isContext && !done ? <UpNextToggle task={n} /> : <span className="upnext-btn placeholder" />}
         {!n.isContext ? <TimerButton task={n} /> : <span className="timer-btn placeholder" />}
         {canHaveChildren ? (
           <button

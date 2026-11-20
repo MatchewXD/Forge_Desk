@@ -19,6 +19,7 @@ import {
   SCHEMA_VERSION,
   WatchRepository,
   TimeRepository,
+  UpNextRepository,
   type TaskNode
 } from '../src/shared/db/index.ts'
 import { migrationSql } from '../src/shared/db/schema.ts'
@@ -26,6 +27,7 @@ import { buildBoard, compareBoardCards, listBoardProjects } from '../src/shared/
 import { buildTimeline, startOfWeek, timelineEventRange, type TimelineEntry } from '../src/shared/db/timeline.ts'
 import type { CalendarEvent } from '../src/shared/db/model.ts'
 import { moreHasAlert, movePinned, parseNavPrefs, resolveNav, setPinned, type NavPageDef } from '../src/shared/db/nav.ts'
+import { buildUpNextSuggestions, expandedToMilestones, filterTree, upNextBranchIds } from '../src/shared/db/up-next.ts'
 import { recapDayLabel, recapToMarkdown, recapWeekLabel } from '../src/shared/db/recap.ts'
 
 const dir = mkdtempSync(join(tmpdir(), 'forge-desk-'))
@@ -483,7 +485,7 @@ try {
   // those branches (its user_version, only that branch's schema); every shape must upgrade to the full
   // schema, keep its data, and run each seed at most once.
   {
-    assert.equal(SCHEMA_VERSION, 14)
+    assert.equal(SCHEMA_VERSION, 15)
     const tableExists = (d: DatabaseSync, name: string): boolean =>
       d.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name) !== undefined
     const columnExists = (d: DatabaseSync, table: string, col: string): boolean =>
@@ -506,7 +508,7 @@ try {
     const tables = [
       'app_settings', 'asset_roots', 'assets', 'asset_tags', 'watch_channels', 'watch_videos',
       'email_messages', 'email_category_messages', 'email_categories', 'email_sync', 'countdowns',
-      'ideas', 'idea_tags', 'idea_images', 'time_entries', 'watch_summaries', 'watch_api_usage'
+      'ideas', 'idea_tags', 'idea_images', 'time_entries', 'watch_summaries', 'watch_api_usage', 'up_next'
     ]
     for (const v of variants) {
       const p = join(dir, `variant-${v.version}-${v.apply.join('-')}.db`)
@@ -970,6 +972,129 @@ try {
       rdb.close()
     }
   }
+  // Up Next (Forge #176): list rules, auto-advance, suggestions, Tasks-page helpers
+  {
+    const udb = openDatabase(join(dir, 'upnext.db'))
+    try {
+      const r = new TaskRepository(udb)
+      const u = new UpNextRepository(udb)
+      const v = r.createTask({ title: 'V' })
+      const p = r.createTask({ parentId: v.id, title: 'P', status: 'in_progress' })
+      const m = r.createTask({ parentId: p.id, title: 'M' })
+      const m2 = r.createTask({ parentId: p.id, title: 'M2' })
+      const a = r.createTask({ parentId: m.id, title: 'A' })
+      const b = r.createTask({ parentId: m.id, title: 'B' })
+      const c = r.createTask({ parentId: m.id, title: 'C' })
+      const ids = (): number[] => u.get().items.map((i) => i.id)
+
+      assert.deepEqual(u.get(), { items: [] })
+      u.add(a.id)
+      u.add(b.id)
+      u.add(p.id, 0) // any level, at Now
+      assert.deepEqual(ids(), [p.id, a.id, b.id])
+      assert.deepEqual(u.get().items[1].path, ['V', 'P', 'M'])
+      assert.deepEqual(u.get().items.map((i) => i.position), [0, 1, 2])
+      u.add(b.id, 1) // already there: moves
+      assert.deepEqual(ids(), [p.id, b.id, a.id])
+      u.add(c.id, 99) // past the end = the end
+      assert.deepEqual(ids(), [p.id, b.id, a.id, c.id])
+      const addedAt = u.get().items.find((i) => i.id === a.id)!.addedAt
+      u.set([a.id, c.id, b.id, p.id])
+      assert.deepEqual(ids(), [a.id, c.id, b.id, p.id])
+      assert.equal(u.get().items[0].addedAt, addedAt, 'reordering keeps added_at')
+      assert.throws(() => u.set([a.id, a.id]), /twice/)
+      assert.throws(() => u.add(9999), /not found/)
+      assert.throws(() => u.add(a.id, -1), /Position/)
+      assert.deepEqual(ids(), [a.id, c.id, b.id, p.id], 'a refused write changes nothing')
+      u.remove(c.id)
+      u.remove(c.id) // no-op
+      assert.deepEqual(u.get().items.map((i) => [i.id, i.position]), [[a.id, 0], [b.id, 1], [p.id, 2]])
+      assert.equal(u.has(a.id), true)
+
+      // Auto-advance: completing Now removes it; the next one becomes Now
+      r.completeTask(a.id)
+      assert.deepEqual(ids(), [b.id, p.id])
+      assert.equal(u.has(a.id), false)
+      assert.throws(() => u.add(a.id), /already done/)
+      // Reopening doesn't put it back (Matt decides)
+      r.reopenTask(a.id)
+      assert.deepEqual(ids(), [b.id, p.id])
+      // Via updateTask status done too
+      r.updateTask(b.id, { status: 'done' })
+      assert.deepEqual(ids(), [p.id])
+      // Cascade: completing a parent removes its sub-items from the list
+      u.set([c.id, p.id])
+      r.completeTask(m.id, { cascade: true })
+      assert.deepEqual(ids(), [p.id])
+      // Recurring: completing the occurrence takes it off the list (it rolls forward, stays open)
+      const rec = r.createTask({ parentId: m2.id, title: 'Daily', recurrence: 'daily' })
+      u.set([rec.id, p.id])
+      r.completeTask(rec.id)
+      assert.equal(r.getTask(rec.id)!.status, 'todo')
+      assert.deepEqual(ids(), [p.id])
+      // Deleting an item drops it
+      const gone = r.createTask({ parentId: m2.id, title: 'Gone' })
+      u.add(gone.id, 0)
+      r.deleteTask(gone.id)
+      assert.deepEqual(ids(), [p.id])
+      assert.deepEqual(u.get().items.map((i) => i.position), [0])
+      u.set([])
+
+      // Suggestions: in progress (not visions/projects, not Claude Code's), overdue, due today, today's
+      // minimum, due soon (<= 3 days), Claude Code review; deduped, minus Up Next and done items
+      const T = today
+      const ms = r.createTask({ parentId: p.id, title: 'Goal', dailyMinimum: 1 })
+      const g1 = r.createTask({ parentId: ms.id, title: 'G1' })
+      r.createTask({ parentId: ms.id, title: 'G2' })
+      const ip = r.createTask({ parentId: m2.id, title: 'Doing', status: 'in_progress', deadline: addDays(T, -1) })
+      const ccIp = r.createTask({ parentId: m2.id, title: 'CC doing', status: 'in_progress', assignee: 'claude-code' })
+      const late = r.createTask({ parentId: m2.id, title: 'Late', deadline: addDays(T, -2) })
+      const dueT = r.createTask({ parentId: m2.id, title: 'Due today', deadline: T })
+      const soon = r.createTask({ parentId: m2.id, title: 'Soon', deadline: addDays(T, 3) })
+      r.createTask({ parentId: m2.id, title: 'Later', deadline: addDays(T, 4) })
+      r.createTask({ parentId: m2.id, title: 'Review me', status: 'review', assignee: 'claude-code' })
+      r.createTask({ parentId: m2.id, title: 'Mine in review', status: 'review' })
+      const sug = u.suggestions(T)
+      assert.deepEqual(
+        sug.map((s) => [s.task.title, s.reasons]),
+        [
+          ['Doing', ['in_progress', 'overdue']],
+          ['Late', ['overdue']],
+          ['Due today', ['due_today']],
+          ['G1', ['todays_goal']],
+          ['Daily', ['due_soon']], // logged today, next due tomorrow
+          ['Soon', ['due_soon']],
+          ['Review me', ['review']]
+        ]
+      )
+      assert.ok(!sug.some((s) => s.task.id === ccIp.id || s.task.id === p.id))
+      assert.deepEqual(sug.find((s) => s.task.id === g1.id)!.task.path, ['V', 'P', 'Goal'])
+      u.add(late.id)
+      assert.ok(!u.suggestions(T).some((s) => s.task.id === late.id), 'already in Up Next')
+      // The pure builder directly: excluded and done items are skipped
+      const pure = buildUpNextSuggestions(
+        [{ ...ip, path: [] }],
+        { today: T, goals: [], overdue: [], dueToday: [{ ...dueT, path: [], status: 'done' }], upcoming: [{ ...soon, path: [] }] },
+        new Set([soon.id])
+      )
+      assert.deepEqual(pure.map((s) => s.task.id), [ip.id])
+
+      // Tasks page helpers
+      const tree = r.getTree({ view: 'active' })
+      const keep = upNextBranchIds(tree, [late.id])
+      assert.ok(keep.has(v.id) && keep.has(p.id) && keep.has(m2.id) && keep.has(late.id))
+      assert.ok(!keep.has(ms.id) && !keep.has(dueT.id))
+      assert.ok(upNextBranchIds(tree, [ms.id]).has(g1.id), 'a kept item brings its whole subtree')
+      const filtered = filterTree(tree, keep)
+      assert.deepEqual(filtered[0].children[0].children.map((n) => n.title), ['M2'])
+      assert.deepEqual(filtered[0].children[0].children[0].children.map((n) => n.title), ['Late'])
+      assert.equal(upNextBranchIds(tree, [123456]).size, 0)
+      assert.deepEqual([...expandedToMilestones(tree)].sort((x, y) => x - y), [v.id, p.id])
+    } finally {
+      udb.close()
+    }
+  }
+
   console.log('db-smoke: all checks passed')
 } finally {
   rmSync(dir, { recursive: true, force: true })

@@ -103,6 +103,7 @@ try {
   assert.deepEqual(tools, [
     'add_idea',
     'add_note',
+    'add_to_up_next',
     'complete_task',
     'create_task',
     'get_brief',
@@ -113,6 +114,7 @@ try {
     'get_task',
     'get_time_report',
     'get_today',
+    'get_up_next',
     'get_watch_list',
     'get_website_taskboard',
     'get_weekly_recap',
@@ -122,9 +124,11 @@ try {
     'list_tasks',
     'mark_watched',
     'move_task',
+    'remove_from_up_next',
     'search_assets',
     'set_countdown',
     'set_queue_paused',
+    'set_up_next',
     'start_timer',
     'stop_timer',
     'update_asset',
@@ -406,6 +410,33 @@ try {
   await assert.rejects(call('set_countdown', { root_id: 9999 }), /not found/)
   await call('set_countdown', { id: cdown.id, delete: true })
   assert.deepEqual(await call('get_countdowns'), [])
+
+  // Up Next (Forge #176): get / set / add / remove, suggestions, auto-advance on complete_task
+  {
+    const a = await call('create_task', { title: 'UN a', parent_id: ms1.id })
+    const b = await call('create_task', { title: 'UN b', parent_id: ms1.id, status: 'in_progress' })
+    const c = await call('create_task', { title: 'UN c', parent_id: ms1.id })
+    assert.deepEqual(await call('get_up_next'), { now: null, items: [] })
+    let un = await call('set_up_next', { ids: [a.id, c.id] })
+    assert.deepEqual(un.items.map((i: any) => i.id), [a.id, c.id])
+    assert.equal(un.now.id, a.id)
+    assert.deepEqual(un.items[0].path, ['Vision', 'Project', 'M1'])
+    un = await call('add_to_up_next', { id: b.id, position: 0 })
+    assert.deepEqual(un.items.map((i: any) => i.id), [b.id, a.id, c.id])
+    un = await call('add_to_up_next', { id: b.id }) // already there: moves to the end
+    assert.deepEqual(un.items.map((i: any) => i.id), [a.id, c.id, b.id])
+    un = await call('remove_from_up_next', { id: c.id })
+    assert.deepEqual(un.items.map((i: any) => i.position), [0, 1])
+    await assert.rejects(call('set_up_next', { ids: [a.id, a.id] }), /twice/)
+    await assert.rejects(call('add_to_up_next', { id: 9999 }), /not found/)
+    const withSug = await call('get_up_next', { include_suggestions: true })
+    assert.ok(withSug.suggestions.every((s: any) => s.id !== a.id && s.id !== b.id), 'items already in the list are not suggested')
+    await call('complete_task', { id: a.id })
+    un = await call('get_up_next')
+    assert.equal(un.now.id, b.id, 'completing Now makes the next one Now')
+    await assert.rejects(call('add_to_up_next', { id: a.id }), /already done/)
+    await call('set_up_next', { ids: [] })
+  }
 
   // Idea Vault: add_idea lands in the Inbox, authored by this server's agent
   const idea = await call('add_idea', { title: 'Grappling hook', body: 'Swing **between** roofs', tags: ['Mechanic'] })

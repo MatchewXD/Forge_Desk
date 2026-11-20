@@ -8,6 +8,7 @@ import type { DatabaseSync } from 'node:sqlite'
 import {
   AssetRepository,
   CountdownRepository,
+  UpNextRepository,
   TaskRepository,
   WatchRepository,
   FileWatchSecrets,
@@ -79,6 +80,7 @@ let repo: TaskRepository
 let watch: WatchRepository
 let calendars: CalendarService
 let countdowns: CountdownRepository
+let upNext: UpNextRepository
 let ideas: IdeaRepository
 let time: TimeRepository
 /** Entries read by the last Clockify file pick, waiting for the mapping screen to finish. */
@@ -382,6 +384,12 @@ function registerIpc(dbPath: string): void {
   handle(CHANNELS.createCountdown, (input: CreateCountdownInput) => countdowns.create(input))
   handle(CHANNELS.updateCountdown, (id: number, patch: UpdateCountdownInput) => countdowns.update(id, patch))
   handle(CHANNELS.deleteCountdown, (id: number) => countdowns.delete(id))
+  // Up Next (Forge #176): rules in UpNextRepository
+  handle(CHANNELS.upNextGet, () => upNext.get())
+  handle(CHANNELS.upNextSet, (ids: number[]) => upNext.set(ids))
+  handle(CHANNELS.upNextAdd, (id: number, position?: number) => upNext.add(id, position ?? undefined))
+  handle(CHANNELS.upNextRemove, (id: number) => upNext.remove(id))
+  handle(CHANNELS.upNextSuggestions, (today?: string) => upNext.suggestions(today))
   // Brief ("Since you were last here"): cards built in src/shared/brief, last visit kept in app_settings.
   handle(CHANNELS.getBrief, (lastSeenAt?: string | null) => brief.getBrief({ lastSeenAt }))
   handle(CHANNELS.markBriefSeen, () => brief.markSeen())
@@ -570,6 +578,7 @@ app.whenReady().then(() => {
     enabled: app.isPackaged || process.env.FORGE_DESK_UPDATE_CHECK === '1'
   })
   countdowns = new CountdownRepository(db, repo)
+  upNext = new UpNextRepository(db)
   ideas = new IdeaRepository(db)
   time = new TimeRepository(db)
   // The Brief reads every feature (each source optional; Money respects "Hide amounts" in the UI).
