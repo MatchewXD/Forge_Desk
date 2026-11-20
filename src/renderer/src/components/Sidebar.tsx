@@ -13,7 +13,7 @@ const BUILD_DATE_LABEL = new Date(__BUILD_DATE__).toLocaleDateString(undefined, 
   year: 'numeric'
 })
 
-export const VIEWS = ['brief', 'upnext', 'today', 'tasks', 'review', 'board', 'timeline', 'completed', 'assets', 'website', 'watch', 'settings', 'email', 'money', 'recap', 'countdown', 'ideas', 'time', 'videos'] as const
+export const VIEWS = ['brief', 'upnext', 'today', 'tasks', 'review', 'board', 'timeline', 'completed', 'assets', 'website', 'watch', 'settings', 'email', 'money', 'recap', 'countdown', 'ideas', 'time', 'videos', 'map'] as const
 export type View = (typeof VIEWS)[number]
 
 interface NavItem extends NavPageDef {
@@ -52,6 +52,7 @@ const NAV: NavItem[] = [
   { id: 'board', label: 'Board', pinned: true, icon: icon('M4 4h4v16H4zM10 4h4v10h-4zM16 4h4v13h-4z') },
   { id: 'completed', label: 'Completed', icon: icon('M20 12a8 8 0 11-16 0 8 8 0 0116 0zM8.5 12.5l2.4 2.3 4.6-5') },
   { id: 'recap', label: 'Recap', icon: icon('M5 4h14v16H5zM8 9h8M8 13h8M8 17h5') },
+  { id: 'map', label: 'Map', icon: icon('M5 5h5v4H5zM14 15h5v4h-5zM14 5h5v4h-5zM7.5 9v3.5h9V15M16.5 9v6') },
   { id: 'timeline', label: 'Timeline', icon: icon('M4 6h10M8 12h12M4 18h8') },
   { id: 'countdown', label: 'Countdown', icon: icon('M10 2h4M12 14l3-3M12 22a8 8 0 100-16 8 8 0 000 16z') },
   { id: 'time', label: 'Time', icon: icon('M12 21a8 8 0 100-16 8 8 0 000 16zM12 9v4l2.5 2.5M9.5 2.5h5') },

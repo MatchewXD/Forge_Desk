@@ -23,6 +23,7 @@ import { TimeView } from './views/TimeView'
 import { VideoStatsView } from './views/VideoStatsView'
 import { FocusView } from './views/FocusView'
 import { UpNextView } from './views/UpNextView'
+import { MapView } from './views/MapView'
 import { UpdateBanner } from './components/UpdateBanner'
 import { ancestorIds, countCompleted, indexTree, loadPref, savePref } from './lib'
 import type { AddTarget } from './components/TaskTree'
@@ -103,7 +104,7 @@ export default function App(): React.JSX.Element {
       if (e.ctrlKey || e.metaKey || e.altKey || focus) return
       const el = e.target as HTMLElement | null
       if (el && (el.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(el.tagName))) return
-      if (view !== 'tasks' && view !== 'board' && view !== 'timeline') return
+      if (view !== 'tasks' && view !== 'board' && view !== 'timeline' && view !== 'map') return
       const node = selectedId != null ? index.get(selectedId)?.node : undefined
       if (!node || node.status === 'done' || node.isContext) return
       e.preventDefault()
@@ -176,6 +177,8 @@ export default function App(): React.JSX.Element {
             <BoardView today={today} selectedId={selectedId} onSelect={setSelectedId} onAddChild={addChildInTasks} />
           ) : view === 'timeline' ? (
             <TimelineView today={today} selectedId={selectedId} onSelect={setSelectedId} onAddChild={addChildInTasks} />
+          ) : view === 'map' ? (
+            <MapView today={today} selectedId={selectedId} onSelect={setSelectedId} onAddChild={addChildInTasks} />
           ) : view === 'assets' ? (
             <AssetsView />
           ) : view === 'website' ? (
