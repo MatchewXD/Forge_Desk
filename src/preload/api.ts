@@ -102,6 +102,7 @@ import type {
   CreateCountdownInput,
   UpdateCountdownInput
 } from '../shared/db/countdown.ts'
+import type { UpNextList, UpNextSuggestion } from '../shared/db/up-next.ts'
 
 /** The summary queue's state (main process only; mirrors SummarizerProgress in watch-summarizer.ts). */
 export interface WatchSummarizerStatus {
@@ -182,6 +183,17 @@ export interface ForgeApi {
   createCountdown(input: CreateCountdownInput): Promise<Countdown>
   updateCountdown(id: number, patch: UpdateCountdownInput): Promise<Countdown>
   deleteCountdown(id: number): Promise<void>
+  /** Up Next (Forge #176): the ordered focus list, Now first */
+  upNext: {
+    get(): Promise<UpNextList>
+    /** Replace the list (drag reorder) */
+    set(ids: number[]): Promise<UpNextList>
+    /** Add at position (0 = Now; default the end); moves it if already there */
+    add(id: number, position?: number): Promise<UpNextList>
+    remove(id: number): Promise<UpNextList>
+    /** Planning helper candidates (never changes the list) */
+    suggestions(today?: string): Promise<UpNextSuggestion[]>
+  }
   /** Watch (Watch List) or Summarize (Read list) */
   setWatchChannelMode(channelId: string, mode: WatchChannelMode): Promise<WatchChannel>
   /** Summary queue state + whether an API key is saved */
@@ -436,6 +448,11 @@ export const CHANNELS = {
   createCountdown: 'countdowns:create',
   updateCountdown: 'countdowns:update',
   deleteCountdown: 'countdowns:delete',
+  upNextGet: 'upNext:get',
+  upNextSet: 'upNext:set',
+  upNextAdd: 'upNext:add',
+  upNextRemove: 'upNext:remove',
+  upNextSuggestions: 'upNext:suggestions',
   setWatchChannelMode: 'watch:setMode',
   getWatchSummarizer: 'watch:summarizer',
   setAnthropicKey: 'watch:setApiKey',

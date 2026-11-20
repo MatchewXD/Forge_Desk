@@ -29,6 +29,7 @@ import {
   type TimeGroupBy,
   VideoRepository,
   describeCorrelation,
+  UpNextRepository,
   WatchRepository,
   formatDuration,
   formatHours,
@@ -63,6 +64,7 @@ const countdowns = new CountdownRepository(db, repo)
 const ideas = new IdeaRepository(db)
 const time = new TimeRepository(db)
 const videos = new VideoRepository(db)
+const upNext = new UpNextRepository(db)
 // get_brief shows the same cards as the app, except Money: only when Matt turned on "Let Claude read
 // money summaries" (checked on every call, like get_money_summary).
 let briefMoney: MoneyService | null = null
@@ -803,6 +805,112 @@ server.registerTool(
                 throw new Error('Pass id to update a countdown, or root_id to create one')
               })()
       return countdowns.getStatus(c.id)
+    })
+)
+
+// ---- Up Next (Forge #176) ----
+const upNextView = (): object => {
+  const { items } = upNext.get()
+  return {
+    now: items[0] ?? null,
+    items: items.map((t) => ({
+      position: t.position,
+      id: t.id,
+      title: t.title,
+      level: t.level,
+      status: t.status,
+      priority: t.priority,
+      deadline: t.deadline,
+      assignee: t.assignee,
+      path: t.path,
+      addedAt: t.addedAt
+    }))
+  }
+}
+
+server.registerTool(
+  'get_up_next',
+  {
+    title: 'Get Up Next',
+    description:
+      "Matt's Up Next list: a short, ordered list of items he picked to work on next. items[0] is \"Now\". " +
+      'Completing an item removes it, so the next one becomes Now. With include_suggestions: true, also returns ' +
+      'planning candidates (in progress, overdue, due today, today’s daily-minimum items, due soon, Claude Code ' +
+      'items waiting in review) that are not in the list yet, each with its reasons. Suggestions are only ' +
+      'suggestions: agree on the list with Matt before setting it.',
+    inputSchema: {
+      include_suggestions: z.boolean().optional().describe('Also return planning candidates (default false)')
+    },
+    annotations: { readOnlyHint: true }
+  },
+  (a) =>
+    run(() => ({
+      ...upNextView(),
+      ...(a.include_suggestions
+        ? {
+            suggestions: upNext.suggestions().map((s) => ({
+              id: s.task.id,
+              title: s.task.title,
+              level: s.task.level,
+              status: s.task.status,
+              deadline: s.task.deadline,
+              path: s.task.path,
+              reasons: s.reasons
+            }))
+          }
+        : {})
+    }))
+)
+
+server.registerTool(
+  'set_up_next',
+  {
+    title: 'Set Up Next',
+    description:
+      'Replace the whole Up Next list with these item ids, in order (the first is Now). Any level; done items ' +
+      'and duplicates are refused. An empty list clears it. Returns the new list.',
+    inputSchema: { ids: z.array(id).describe('Item ids in order, Now first') },
+    annotations: { idempotentHint: true }
+  },
+  (a) =>
+    run(() => {
+      upNext.set(a.ids)
+      return upNextView()
+    })
+)
+
+server.registerTool(
+  'add_to_up_next',
+  {
+    title: 'Add to Up Next',
+    description:
+      'Add an item to Up Next at a position (0 = Now; default: the end). If it is already in the list it moves ' +
+      'there. Done items are refused. Returns the new list.',
+    inputSchema: {
+      id: id.describe('Item id'),
+      position: z.number().int().min(0).optional().describe('0-based position, 0 = Now (default: the end)')
+    },
+    annotations: { idempotentHint: true }
+  },
+  (a) =>
+    run(() => {
+      upNext.add(a.id, a.position)
+      return upNextView()
+    })
+)
+
+server.registerTool(
+  'remove_from_up_next',
+  {
+    title: 'Remove from Up Next',
+    description: 'Take an item off the Up Next list (the item itself is not changed). Returns the new list.',
+    inputSchema: { id: id.describe('Item id') },
+    annotations: { idempotentHint: true }
+  },
+  (a) =>
+    run(() => {
+      upNext.remove(a.id)
+      return upNextView()
     })
 )
 

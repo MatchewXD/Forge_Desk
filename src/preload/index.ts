@@ -59,6 +59,13 @@ const api: ForgeApi = {
   createCountdown: (input) => call(CHANNELS.createCountdown, input),
   updateCountdown: (id, patch) => call(CHANNELS.updateCountdown, id, patch),
   deleteCountdown: (id) => call(CHANNELS.deleteCountdown, id),
+  upNext: {
+    get: () => call(CHANNELS.upNextGet),
+    set: (ids) => call(CHANNELS.upNextSet, ids),
+    add: (id, position) => call(CHANNELS.upNextAdd, id, position),
+    remove: (id) => call(CHANNELS.upNextRemove, id),
+    suggestions: (today) => call(CHANNELS.upNextSuggestions, today)
+  },
   setWatchChannelMode: (channelId, mode) => call(CHANNELS.setWatchChannelMode, channelId, mode),
   getWatchSummarizer: () => call(CHANNELS.getWatchSummarizer),
   setAnthropicKey: (key) => call(CHANNELS.setAnthropicKey, key),

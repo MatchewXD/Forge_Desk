@@ -5108,4 +5108,224 @@ a.brief-line-link:hover {
 }
 .video-detail-foot {
   margin-top: 12px;
+/* ---------- Up Next (Forge #176) ---------- */
+.upnext-btn {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  visibility: hidden;
+}
+.upnext-btn.placeholder {
+  display: inline-block;
+}
+.upnext-btn:hover {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.upnext-btn.active {
+  visibility: visible;
+  color: var(--warning);
+}
+.tree-row:hover .upnext-btn:not(.placeholder),
+.tree-row.selected .upnext-btn:not(.placeholder),
+.board-card:hover .upnext-btn,
+.today-row:hover .upnext-btn,
+.brief-line:hover .upnext-btn,
+.upnext-btn:focus-visible {
+  visibility: visible;
+}
+.upnext-btn.large {
+  visibility: visible;
+  width: auto;
+  height: auto;
+  padding: 5px 12px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface-2);
+  color: var(--text);
+  border-radius: var(--radius);
+  font-size: 12.5px;
+}
+.upnext-btn.large.active {
+  border-color: rgba(231, 179, 67, 0.5);
+  color: var(--warning);
+}
+.detail-upnext {
+  margin: 0 0 12px;
+}
+.brief-line {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.brief-line > .brief-line-link {
+  flex: 1;
+  min-width: 0;
+}
+
+.upnext-card {
+  padding: 12px 14px 8px;
+  margin-bottom: 16px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+.brief-scroll > .upnext-card {
+  margin-bottom: 16px;
+}
+.upnext-card-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.upnext-card-head .section-title {
+  margin: 0;
+}
+.upnext-empty {
+  margin: 0 0 6px;
+}
+.upnext-now {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 14px;
+  margin-bottom: 8px;
+  border: 1px solid rgba(240, 138, 60, 0.45);
+  border-radius: var(--radius);
+  background: var(--accent-soft);
+  cursor: pointer;
+}
+.upnext-now .today-title {
+  font-size: 15px;
+}
+.upnext-now-label {
+  flex: none;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--accent);
+  color: #1a0f05;
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+.upnext-pos {
+  flex: none;
+  width: 20px;
+  text-align: center;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.upnext-row {
+  padding: 7px 12px;
+}
+.upnext-remove {
+  flex: none;
+  width: 22px;
+  height: 22px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+}
+.upnext-remove:hover {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+.upnext-more {
+  margin: 2px 0 6px;
+}
+
+.upnext-list {
+  margin-bottom: 20px;
+}
+.upnext-page-row.is-now {
+  border-color: rgba(240, 138, 60, 0.45);
+  background: var(--accent-soft);
+}
+.upnext-page-row.dragging {
+  opacity: 0.45;
+}
+.upnext-page-row.drop-over {
+  box-shadow: inset 0 3px 0 var(--accent);
+}
+.upnext-grip {
+  flex: none;
+  color: var(--muted);
+  cursor: grab;
+  letter-spacing: -2px;
+}
+
+.upnext-plan {
+  padding: 12px 14px;
+  margin-bottom: 18px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+  background: var(--surface);
+}
+.upnext-plan .section-title {
+  margin-top: 0;
+}
+.upnext-plan-hint {
+  margin: -4px 0 10px;
+}
+.upnext-sugg {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 10px;
+  margin-bottom: 4px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg);
+  cursor: pointer;
+}
+.upnext-sugg:hover {
+  border-color: var(--border-strong);
+}
+.upnext-sugg.picked {
+  border-color: rgba(240, 138, 60, 0.45);
+}
+.upnext-reasons {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.upnext-reason {
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  color: var(--text-2);
+  font-size: 11px;
+}
+.upnext-reason.reason-overdue {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+.upnext-reason.reason-due_today,
+.upnext-reason.reason-in_progress {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.upnext-plan-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 10px;
+}
+.brief-line > .upnext-btn {
+  margin-right: 8px;
 }

@@ -3,6 +3,7 @@ import { timeAgo, type Brief, type BriefCard, type BriefLine } from '@shared/bri
 import { useForge } from '../store'
 import { loadPref, savePref } from '../lib'
 import { useHideAmounts } from '../money'
+import { UpNextCard, UpNextToggle } from '../components/UpNext'
 
 const api = window.forge
 
@@ -14,6 +15,8 @@ const api = window.forge
 export function BriefView(props: {
   onOpenTask: (id: number) => void
   onNavigate: (page: string) => void
+  today: string
+  onOpenUpNext: () => void
 }): React.JSX.Element {
   const { version } = useForge()
   const [brief, setBrief] = useState<Brief | null>(null)
@@ -98,6 +101,7 @@ export function BriefView(props: {
           </div>
         </header>
         <div className="brief-scroll">
+          <UpNextCard today={props.today} onOpenTask={props.onOpenTask} onOpenPage={props.onOpenUpNext} />
           {error && <p className="section-empty brief-error">{error}</p>}
           {brief && brief.cards.length === 0 && (
             <div className="empty">
@@ -182,6 +186,21 @@ function Card(props: {
   )
 }
 
+/** ☆ on a Brief line about an open item (done items have no toggle). */
+function BriefUpNextToggle(props: { taskId: number; title: string }): React.JSX.Element | null {
+  const { tree, upNextIds } = useForge()
+  const open = upNextIds.has(props.taskId) || findOpen(tree, props.taskId)
+  return open ? <UpNextToggle task={{ id: props.taskId, title: props.title, status: 'todo' }} /> : null
+}
+
+function findOpen(nodes: ReturnType<typeof useForge>['tree'], id: number): boolean {
+  for (const n of nodes) {
+    if (n.id === id) return n.status !== 'done' && !n.isContext
+    if (findOpen(n.children, id)) return true
+  }
+  return false
+}
+
 function Line(props: { line: BriefLine; onOpenTask: (id: number) => void }): React.JSX.Element {
   const { line } = props
   const content = (
@@ -207,6 +226,7 @@ function Line(props: { line: BriefLine; onOpenTask: (id: number) => void }): Rea
         <button type="button" className="brief-line-link" onClick={() => props.onOpenTask(id)} title="Open in Tasks">
           {content}
         </button>
+        <BriefUpNextToggle taskId={id} title={line.text} />
       </li>
     )
   }

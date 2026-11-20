@@ -497,6 +497,17 @@ const MIGRATIONS: (string | Migration)[] = [
     PRIMARY KEY (video_id, day)
   );
   `
+  },
+  // 18: Up Next (Forge #176; its branch's "migration 15"): a short, ordered focus list; position 0 = "Now".
+  {
+    present: (db) => hasTable(db, 'up_next'),
+    sql: `
+  CREATE TABLE up_next (
+    task_id   INTEGER PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+    position  INTEGER NOT NULL,
+    added_at  TEXT NOT NULL
+  );
+  `
   }
 ]
 
@@ -511,7 +522,8 @@ const isPresent = (db: DatabaseSync, m: string | Migration): boolean | undefined
  * - At or above user_version it is skipped (user_version moves past it) when its schema is already
  *   there.
  * - Migrations without a check (1-5, all shipped in order on main) trust user_version.
- * - Migrations 9-14 (renumbered from parallel branches' "migration 9"/"10") have checks too.
+ * - Migrations 9-14 (renumbered from parallel branches' "migration 9"/"10") have checks too, and so
+ *   does 15 (Up Next).
  */
 function nextMigration(db: DatabaseSync, version: number): { index: number; skip: boolean } | null {
   for (let i = 0; i < MIGRATIONS.length; i++) {

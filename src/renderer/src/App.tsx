@@ -22,6 +22,7 @@ import { IdeasView } from './views/IdeasView'
 import { TimeView } from './views/TimeView'
 import { VideoStatsView } from './views/VideoStatsView'
 import { FocusView } from './views/FocusView'
+import { UpNextView } from './views/UpNextView'
 import { UpdateBanner } from './components/UpdateBanner'
 import { ancestorIds, countCompleted, indexTree, loadPref, savePref } from './lib'
 import type { AddTarget } from './components/TaskTree'
@@ -94,6 +95,23 @@ export default function App(): React.JSX.Element {
   }
 
   const today = forge.today?.today ?? toLocalDateString()
+
+  // Shortcut: U adds the selected item to Up Next (or takes it off) on Tasks, Board and Timeline.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key !== 'u' && e.key !== 'U') return
+      if (e.ctrlKey || e.metaKey || e.altKey || focus) return
+      const el = e.target as HTMLElement | null
+      if (el && (el.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(el.tagName))) return
+      if (view !== 'tasks' && view !== 'board' && view !== 'timeline') return
+      const node = selectedId != null ? index.get(selectedId)?.node : undefined
+      if (!node || node.status === 'done' || node.isContext) return
+      e.preventDefault()
+      void (forge.upNextIds.has(node.id) ? forge.removeFromUpNext(node) : forge.addToUpNext(node))
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  })
   const completedCount = useMemo(() => countCompleted(forge.completed), [forge.completed])
 
   return (
@@ -108,6 +126,7 @@ export default function App(): React.JSX.Element {
               { count: forge.today?.dueToday.length ?? 0, title: 'Due today', alert: true }
             ],
             completed: [{ count: completedCount, title: 'Completed items', tone: 'muted' }],
+            upnext: [{ count: forge.upNext.length, title: 'Items in Up Next', tone: 'muted' }],
             watch: [
               {
                 count: (forge.watch?.unwatched.length ?? 0) + (forge.watch?.toRead.length ?? 0),
@@ -139,7 +158,9 @@ export default function App(): React.JSX.Element {
         />
         <main className="content">
           {!forge.loaded ? null : view === 'brief' ? (
-            <BriefView onOpenTask={openTask} onNavigate={navigateTo} />
+            <BriefView onOpenTask={openTask} onNavigate={navigateTo} today={today} onOpenUpNext={() => navigate('upnext')} />
+          ) : view === 'upnext' ? (
+            <UpNextView today={today} onOpenTask={openTask} />
           ) : view === 'today' ? (
             <TodayView
               onOpenTask={openTask}
@@ -147,6 +168,7 @@ export default function App(): React.JSX.Element {
               moneyCheck={moneyCheck}
               onOpenMoney={() => navigate('money')}
               onOpenCountdown={() => navigate('countdown')}
+              onOpenUpNext={() => navigate('upnext')}
             />
           ) : view === 'completed' ? (
             <CompletedView />

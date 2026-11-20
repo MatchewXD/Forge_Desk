@@ -14,6 +14,7 @@ import { DetailPanel } from '../components/DetailPanel'
 import { AssigneeFilterToggle, ProjectFilter } from '../components/ViewFilters'
 import { CheckButton, LevelTag, PriorityDot, RecurrenceTag, StatusPill } from '../components/Badges'
 import { TimerButton } from '../components/Timer'
+import { UpNextToggle } from '../components/UpNext'
 
 interface Props {
   today: string
@@ -218,6 +219,7 @@ function TimelineRow(props: {
         </div>
         {path.length > 0 && <div className="today-path">{path.join(' › ')}</div>}
       </div>
+      <UpNextToggle task={n} />
       <TimerButton task={n} />
       <LevelTag level={n.level} />
       <StatusPill status={n.status} />

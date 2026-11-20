@@ -18,6 +18,7 @@ import { DetailPanel } from '../components/DetailPanel'
 import { AssigneeFilterToggle, ProjectFilter } from '../components/ViewFilters'
 import { DeadlineChip, LevelTag, PriorityDot, ProgressBar, RecurrenceTag } from '../components/Badges'
 import { TimerButton } from '../components/Timer'
+import { UpNextToggle } from '../components/UpNext'
 import { formatDuration } from '@shared/db/model.ts'
 
 interface Props {
@@ -225,6 +226,7 @@ function Card(props: {
         <RecurrenceTag recurrence={n.recurrence} compact />
         <span className="spacer" />
         <PriorityDot priority={n.priority} />
+        <UpNextToggle task={n} />
         <TimerButton task={n} />
       </div>
       <div className="board-card-title">{n.title}</div>

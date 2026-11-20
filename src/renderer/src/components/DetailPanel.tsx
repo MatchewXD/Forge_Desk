@@ -27,6 +27,7 @@ import { LevelTag, ProgressBar } from './Badges'
 import { NotesLog } from './NotesLog'
 import { TimePanel } from './TimePanel'
 import { WorkTypeSelect, inheritedWorkType, useWorkTypes } from './WorkTypes'
+import { UpNextToggle } from './UpNext'
 
 interface Props {
   node: TaskNode
@@ -143,6 +144,12 @@ export function DetailPanel({ node, index, onClose, onSelect, onAddChild }: Prop
           if (e.key === 'Escape') setTitle(node.title)
         }}
       />
+
+      {!node.isContext && node.status !== 'done' && (
+        <div className="detail-upnext">
+          <UpNextToggle task={node} large />
+        </div>
+      )}
 
       {node.children.length > 0 && (
         <div className="detail-progress">
