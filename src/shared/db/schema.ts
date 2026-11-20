@@ -217,6 +217,10 @@ const MIGRATIONS: (string | Migration)[] = [
             'https://www.youtube.com/@SimoneandMalcolm', 1, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
   `
   },
+  // Migrations 9-14 were written on parallel review branches as "migration 9" (#147 email, #151
+  // Patreon, #163 countdowns, #164 Idea Vault, #165 time tracking) or 9 + 10 (#166 = Patreon +
+  // summaries) and renumbered here by the second integration branch (Forge #170). Each has a
+  // present() check, so a DB opened with any one of those branches upgrades cleanly (see migrate()).
   // 9: Email page — local cache of recent Gmail headers (no bodies, no credentials).
   {
     present: (db) => hasTable(db, 'email_messages') && hasTable(db, 'email_sync'),
@@ -262,7 +266,6 @@ const MIGRATIONS: (string | Migration)[] = [
   },
   // 10: Watch List — a Patreon feed per channel (the private RSS link itself is NOT stored here, only
   // in watch-secrets.json next to the DB) and Patreon episodes, matched to their YouTube versions.
-  // Has a present() check because other review branches may also add a migration 9.
   {
     present: (db) => hasColumn(db, 'watch_channels', 'patreon_added_at') && hasColumn(db, 'watch_videos', 'source'),
     sql: `
@@ -337,7 +340,6 @@ const MIGRATIONS: (string | Migration)[] = [
   // ended_at NULL = the running timer (at most one, enforced by the partial unique index).
   // task_id is SET NULL when the item is deleted so the hours stay in reports. import_* keep the
   // Clockify labels; import_key makes re-importing the same export a no-op.
-  // Has a schema check like 6-8, because other review branches may also add a "migration 9".
   {
     present: (db) => hasTable(db, 'time_entries'),
     sql: `
@@ -364,7 +366,6 @@ const MIGRATIONS: (string | Migration)[] = [
   // 14: Watch List "Summarize" channels (Forge #166): a mode per channel, a summary per video, and
   // a log of every Anthropic API call's cost (kept even when the video/channel goes, for the
   // monthly cap). The API key itself is never stored here (Windows Credential Manager only).
-  // Has a present() check because other review branches may also add a migration 10.
   {
     present: (db) =>
       hasColumn(db, 'watch_channels', 'mode') && hasTable(db, 'watch_summaries') && hasTable(db, 'watch_api_usage'),
@@ -412,7 +413,7 @@ const isPresent = (db: DatabaseSync, m: string | Migration): boolean | undefined
  * - At or above user_version it is skipped (user_version moves past it) when its schema is already
  *   there.
  * - Migrations without a check (1-5, all shipped in order on main) trust user_version.
- * - Migration 9 (time tracking) also has a check, in case another branch's migration 9 lands first.
+ * - Migrations 9-14 (renumbered from parallel branches' "migration 9"/"10") have checks too.
  */
 function nextMigration(db: DatabaseSync, version: number): { index: number; skip: boolean } | null {
   for (let i = 0; i < MIGRATIONS.length; i++) {
@@ -430,7 +431,7 @@ function nextMigration(db: DatabaseSync, version: number): { index: number; skip
  * Runs pending migrations, each in its own transaction. Foreign keys are switched off while
  * they run (the PRAGMA is a no-op inside a transaction, so it's set outside) so a migration can
  * rebuild a table, and each one must pass foreign_key_check before it commits. Which migrations are
- * pending is decided by nextMigration(): user_version, plus a schema check for migrations 6-10.
+ * pending is decided by nextMigration(): user_version, plus a schema check for migrations 6-14.
  */
 export function migrate(db: DatabaseSync): void {
   const userVersion = (): number =>

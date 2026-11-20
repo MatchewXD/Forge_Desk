@@ -473,35 +473,54 @@ try {
   assert.equal(mrepo.listCompletions().length, 0)
   migrated.close()
 
-  // ---------- the three "migration 6" variants from parallel review branches ----------
-  // Daily minimums (#142), AI asset library (#63) and Watch List (#144) were each written as
-  // migration 6, then renumbered 6 / 7 / 8. A real DB may have been opened with any one of those
-  // branches (user_version 6, only that branch's schema); every shape must upgrade to the full schema.
+  // ---------- DB shapes left behind by parallel review branches ----------
+  // Migrations 6-14 were each written on a separate review branch, where most of them were numbered
+  // 6 (#142 daily minimums, #63 assets, #144 Watch List) or 9 (#147 email, #151 Patreon, #163
+  // countdowns, #164 Idea Vault, #165 time tracking; #166 = Patreon 9 + summaries 10), and renumbered
+  // 6-14 by the integration branches (Forge #148, #170). A real DB may have been opened with any one of
+  // those branches (its user_version, only that branch's schema); every shape must upgrade to the full
+  // schema, keep its data, and run each seed at most once.
   {
-    assert.equal(SCHEMA_VERSION, 10)
+    assert.equal(SCHEMA_VERSION, 14)
     const tableExists = (d: DatabaseSync, name: string): boolean =>
       d.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name) !== undefined
     const columnExists = (d: DatabaseSync, table: string, col: string): boolean =>
       d.prepare('SELECT 1 FROM pragma_table_info(?) WHERE name = ?').get(table, col) !== undefined
+    const base = [6, 7, 8] // claude/integration-2026-11-19 (#148), where every "migration 9" branch started
     const variants: { name: string; version: number; apply: number[] }[] = [
-      { name: 'v5 (main before the merge)', version: 5, apply: [] },
+      { name: 'v5 (main before the merges; the real DB)', version: 5, apply: [] },
       { name: 'v6 daily minimums (#142)', version: 6, apply: [6] },
       { name: 'v6 AI asset library (#63)', version: 6, apply: [7] },
       { name: 'v6 Watch List (#144)', version: 6, apply: [8] },
       { name: 'v7 daily minimums + assets', version: 7, apply: [6, 7] },
-      // Idea Vault (#164) was written as migration 9 while other branches were open
-      { name: 'v8 + Idea Vault', version: 9, apply: [6, 7, 8, 9] },
-      { name: 'v6 Watch List + Idea Vault', version: 9, apply: [8, 9] }
+      { name: 'v8 first integration branch (#148)', version: 8, apply: base },
+      { name: 'v9 Email (#147)', version: 9, apply: [...base, 9] },
+      { name: 'v9 Watch List Patreon (#151)', version: 9, apply: [...base, 10] },
+      { name: 'v9 Go Public countdown (#163)', version: 9, apply: [...base, 11] },
+      { name: 'v9 Idea Vault (#164)', version: 9, apply: [...base, 12] },
+      { name: 'v9 time tracking (#165)', version: 9, apply: [...base, 13] },
+      { name: 'v10 Watch List summaries (#166, on top of Patreon)', version: 10, apply: [...base, 10, 14] }
+    ]
+    const tables = [
+      'app_settings', 'asset_roots', 'assets', 'asset_tags', 'watch_channels', 'watch_videos',
+      'email_messages', 'email_category_messages', 'email_categories', 'email_sync', 'countdowns',
+      'ideas', 'idea_tags', 'idea_images', 'time_entries', 'watch_summaries', 'watch_api_usage'
     ]
     for (const v of variants) {
-      const p = join(dir, `variant-${v.version}-${v.apply.join('')}.db`)
+      const p = join(dir, `variant-${v.version}-${v.apply.join('-')}.db`)
       const raw = new DatabaseSync(p)
       for (let n = 1; n <= 5; n++) raw.exec(migrationSql(n))
       for (const n of v.apply) raw.exec(migrationSql(n))
       raw.exec(`PRAGMA user_version = ${v.version}`)
       raw.exec(`INSERT INTO tasks (id, level, title, created_at, updated_at) VALUES (1, 'vision', 'Kept', 'x', 'x')`)
+      raw.exec(`INSERT INTO tasks (id, parent_id, level, title, created_at, updated_at) VALUES (2, 1, 'project', 'Go Public', 'x', 'x')`)
       if (v.apply.includes(6)) raw.exec('UPDATE tasks SET daily_minimum = 3 WHERE id = 1')
       if (v.apply.includes(8)) raw.exec("UPDATE watch_channels SET title = 'Renamed by user'")
+      if (v.apply.includes(12)) raw.exec("INSERT INTO ideas (title, created_at, updated_at) VALUES ('Kept idea', 'x', 'x')")
+      if (v.apply.includes(13)) {
+        raw.exec("INSERT INTO time_entries (task_id, started_at, ended_at, created_at, updated_at) VALUES (2, '2026-11-19T10:00:00.000Z', '2026-11-19T11:00:00.000Z', 'x', 'x')")
+      }
+      if (v.apply.includes(14)) raw.exec("UPDATE watch_channels SET mode = 'summarize'")
       raw.close()
 
       for (let open = 0; open < 2; open++) {
@@ -509,24 +528,30 @@ try {
         const d = openDatabase(p)
         try {
           const ver = (d.prepare('PRAGMA user_version').get() as { user_version: number }).user_version
-          assert.equal(ver, 10, v.name)
+          assert.equal(ver, SCHEMA_VERSION, v.name)
           assert.ok(columnExists(d, 'tasks', 'daily_minimum') && columnExists(d, 'tasks', 'finish_by'), v.name)
           assert.ok(columnExists(d, 'watch_channels', 'patreon_added_at') && columnExists(d, 'watch_videos', 'source'), v.name)
-          for (const t of ['app_settings', 'asset_roots', 'assets', 'asset_tags', 'watch_channels', 'watch_videos', 'email_messages', 'email_category_messages', 'email_categories', 'email_sync']) {
-            assert.ok(tableExists(d, t), `${v.name}: ${t}`)
-          }
+          assert.ok(columnExists(d, 'watch_channels', 'mode'), v.name)
+          for (const t of tables) assert.ok(tableExists(d, t), `${v.name}: ${t}`)
           const task = d.prepare('SELECT title, daily_minimum FROM tasks WHERE id = 1').get() as {
             title: string
             daily_minimum: number | null
           }
           assert.deepEqual([task.title, task.daily_minimum], [open === 0 ? 'Kept' : 'Still kept', v.apply.includes(6) ? 3 : null], v.name)
-          const channels = d.prepare('SELECT title FROM watch_channels').all() as { title: string }[]
+          const channels = d.prepare('SELECT title, mode FROM watch_channels').all() as { title: string; mode: string }[]
           assert.deepEqual(
-            channels.map((c) => c.title),
-            [v.apply.includes(8) ? 'Renamed by user' : 'Based Camp with Simone & Malcolm Collins'],
+            channels.map((c) => [c.title, c.mode]),
+            [[v.apply.includes(8) ? 'Renamed by user' : 'Based Camp with Simone & Malcolm Collins', v.apply.includes(14) ? 'summarize' : 'watch']],
             `${v.name}: seeded exactly once, existing row untouched`
           )
+          // The countdown seed runs only when migration 11 runs (here: after "Go Public" exists).
+          const cds = d.prepare('SELECT title, root_id FROM countdowns').all() as { title: string; root_id: number }[]
+          assert.deepEqual(cds.map((c) => [c.title, c.root_id]), v.apply.includes(11) ? [] : [['Go Public', 2]], `${v.name}: countdown seed`)
+          assert.equal((d.prepare('SELECT count(*) AS n FROM email_sync').get() as { n: number }).n, 1, `${v.name}: email_sync row`)
+          assert.equal((d.prepare('SELECT count(*) AS n FROM ideas').get() as { n: number }).n, v.apply.includes(12) ? 1 : 0, v.name)
+          assert.equal((d.prepare('SELECT count(*) AS n FROM time_entries').get() as { n: number }).n, v.apply.includes(13) ? 1 : 0, v.name)
           assert.equal(d.prepare('PRAGMA foreign_keys').get()!.foreign_keys, 1)
+          assert.deepEqual(d.prepare('PRAGMA foreign_key_check').all(), [], v.name)
           // every feature's repository works on the upgraded DB
           const r = new TaskRepository(d)
           assert.equal(r.updateTask(1, { title: 'Still kept' }).title, 'Still kept')
@@ -536,6 +561,17 @@ try {
         }
       }
     }
+
+    // A DB that never got a branch's migration but is already past it (e.g. user_version 14 from this
+    // branch with a table dropped by hand) still gets the missing schema back.
+    const p = join(dir, 'variant-missing.db')
+    const d0 = openDatabase(p)
+    d0.exec('DROP TABLE idea_images; DROP TABLE idea_tags; DROP TABLE ideas')
+    d0.close()
+    const d1 = openDatabase(p)
+    assert.ok(tableExists(d1, 'ideas') && tableExists(d1, 'idea_images'))
+    assert.equal((d1.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, SCHEMA_VERSION)
+    d1.close()
   }
 
   // Kanban board grouping (src/shared/db/board.ts) over a real active tree

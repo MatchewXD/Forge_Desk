@@ -1,4 +1,4 @@
-// Countdowns (Forge #163): migration 9 + Go Public seed, CountdownRepository rules, the computed
+// Countdowns (Forge #163): migration 11 + Go Public seed, CountdownRepository rules, the computed
 // status (readiness, per-milestone breakdown, next items, days left) and the celebration rule.
 // Plain Node against temp databases:
 //   npm run test:countdown
@@ -23,7 +23,7 @@ const dir = mkdtempSync(join(tmpdir(), 'forge-desk-countdown-'))
 const today = toLocalDateString()
 
 try {
-  // ---------- migration 9 seeds a countdown for an existing "Go Public" project ----------
+  // ---------- migration 11 seeds a countdown for an existing "Go Public" project ----------
   {
     const p = join(dir, 'upgrade.db')
     const raw = new DatabaseSync(p)
