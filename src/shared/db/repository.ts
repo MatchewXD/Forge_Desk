@@ -50,6 +50,7 @@ interface TaskRow {
   repo_path: string | null
   daily_minimum: number | null
   finish_by: string | null
+  work_type_id: number | null
   sort_order: number
   created_at: string
   updated_at: string
@@ -93,6 +94,7 @@ function toTask(r: TaskRow): Task {
     repoPath: r.repo_path ?? null,
     dailyMinimum: r.daily_minimum ?? null,
     finishBy: r.finish_by ?? null,
+    workTypeId: r.work_type_id ?? null,
     sortOrder: r.sort_order,
     createdAt: r.created_at,
     updatedAt: r.updated_at,
@@ -240,7 +242,7 @@ export class TaskRepository {
     const { rootId, view = 'all', assignee } = opts
     const nodes = new Map<number, TaskNode>()
     for (const t of this.listTasks()) {
-      nodes.set(t.id, { ...t, children: [], progress: 0, leafCount: 0, leafDone: 0, trackedSeconds: 0 })
+      nodes.set(t.id, { ...t, children: [], progress: 0, leafCount: 0, leafDone: 0, trackedSeconds: 0, ownTrackedSeconds: 0 })
     }
     const roots: TaskNode[] = []
     for (const n of nodes.values()) {
@@ -400,7 +402,7 @@ export class TaskRepository {
       if (node.recurrence) return
       if (node !== goal) covered.add(node.id)
       if (node.children.length === 0) {
-        const { children: _c, progress: _p, leafCount: _l, leafDone: _d, isContext: _x, completions: _y, trackedSeconds: _s, ...task } = node
+        const { children: _c, progress: _p, leafCount: _l, leafDone: _d, isContext: _x, completions: _y, trackedSeconds: _s, ownTrackedSeconds: _o, ...task } = node
         leaves.push({ ...task, path })
         covered.add(node.id)
         return
@@ -443,7 +445,7 @@ export class TaskRepository {
       requiredPace = days > 0 ? Math.ceil((remaining + doneToday) / days) : null
     }
 
-    const { children: _c, progress: _p, leafCount: _l, leafDone: _d, isContext: _x, completions: _y, trackedSeconds: _s, ...goalTask } = goal
+    const { children: _c, progress: _p, leafCount: _l, leafDone: _d, isContext: _x, completions: _y, trackedSeconds: _s, ownTrackedSeconds: _o, ...goalTask } = goal
     return {
       goal: withPath(goalTask),
       dailyMinimum: n,
@@ -491,6 +493,7 @@ export class TaskRepository {
     const dailyMinimum = input.dailyMinimum ?? null
     const finishBy = input.finishBy || null
     validateGoal(level, dailyMinimum, finishBy)
+    const workTypeId = this.checkWorkType(level, input.workTypeId)
     let deadline = input.deadline ?? null
     if (recurrence && !deadline) deadline = firstOccurrence(recurrence, toLocalDateString())
 
@@ -502,9 +505,9 @@ export class TaskRepository {
       const result = this.db
         .prepare(
           `INSERT INTO tasks (parent_id, level, title, description, status, deadline, priority,
-                              recurrence, assignee, repo_path, daily_minimum, finish_by, sort_order,
-                              created_at, updated_at, completed_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+                              recurrence, assignee, repo_path, daily_minimum, finish_by, work_type_id,
+                              sort_order, created_at, updated_at, completed_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
         .run(
           parentId,
@@ -519,6 +522,7 @@ export class TaskRepository {
           repoPath,
           dailyMinimum,
           finishBy,
+          workTypeId,
           next.n,
           now,
           now,
@@ -585,6 +589,13 @@ export class TaskRepository {
       if (finishBy !== current.finishBy) {
         sets.push('finish_by = ?')
         params.push(finishBy)
+      }
+    }
+    if (patch.workTypeId !== undefined) {
+      const workTypeId = this.checkWorkType(current.level, patch.workTypeId)
+      if (workTypeId !== current.workTypeId) {
+        sets.push('work_type_id = ?')
+        params.push(workTypeId)
       }
     }
     let deadline = patch.deadline !== undefined ? patch.deadline || null : current.deadline
@@ -881,6 +892,16 @@ export class TaskRepository {
    * null to clear). Only projects have one, and two projects can't claim the same repo —
    * /next-task must resolve a repo to exactly one project.
    */
+  /** A work type id for an item: must exist; visions have none (null = inherit). */
+  private checkWorkType(level: Level, value: number | null | undefined): number | null {
+    if (value === undefined || value === null) return null
+    if (level === 'vision') throw new TaskError('A vision has no work type; set it on its projects')
+    if (!Number.isInteger(value) || !this.db.prepare('SELECT 1 FROM work_types WHERE id = ?').get(value)) {
+      throw new TaskError(`Work type ${value} not found`)
+    }
+    return value
+  }
+
   private checkRepoPath(level: Level, value: string | null | undefined, selfId?: number): string | null {
     const repoPath = value?.trim() || null
     if (repoPath === null) return null
@@ -930,7 +951,8 @@ function prune(
 
 /** trackedSeconds = time logged on the item plus everything under it. */
 function computeTracked(n: TaskNode, own: Map<number, number>): number {
-  let sum = own.get(n.id) ?? 0
+  n.ownTrackedSeconds = own.get(n.id) ?? 0
+  let sum = n.ownTrackedSeconds
   for (const c of n.children) sum += computeTracked(c, own)
   n.trackedSeconds = sum
   return sum

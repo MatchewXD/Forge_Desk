@@ -1,7 +1,18 @@
 // Weekly recap model: everything completed in one week (Monday to Sunday), grouped by
 // project › milestone, with counts, daily-minimum streaks and highlights, plus a Markdown export.
 // Pure module (types + functions over an already-loaded tree): safe to import from the renderer.
-import { LEVEL_LABELS, formatDuration, type Assignee, type Completion, type Level, type TaskNode, type TimeEntry } from './model.ts'
+import {
+  LEVEL_LABELS,
+  NO_WORK_TYPE,
+  formatDuration,
+  type Assignee,
+  type Completion,
+  type Level,
+  type TaskNode,
+  type TimeEntry,
+  type WorkTypeRef,
+  type WorkTypeTotal
+} from './model.ts'
 import { addDays, parseLocalDate, toLocalDateString } from './dates.ts'
 import { startOfWeek } from './timeline.ts'
 
@@ -95,7 +106,12 @@ export interface RecapTime {
   entryCount: number
   /** Most time first */
   projects: RecapTimeProject[]
+  /** Per effective work type, most first (entries without one: "No work type") */
+  byWorkType: WorkTypeTotal[]
 }
+
+/** A week's time entry; `workType` is the effective one (TimeRepository.listEntries fills it in). */
+export type RecapTimeEntry = TimeEntry & { workType?: WorkTypeRef | null }
 
 export interface WeeklyRecap {
   /** Monday (YYYY-MM-DD) */
@@ -136,7 +152,7 @@ export function buildWeeklyRecap(
   completions: Completion[],
   date: string,
   today: string = toLocalDateString(),
-  timeEntries: TimeEntry[] = []
+  timeEntries: RecapTimeEntry[] = []
 ): WeeklyRecap {
   const weekStart = startOfWeek(date)
   const weekEnd = addDays(weekStart, 6)
@@ -261,7 +277,7 @@ export function buildWeeklyRecap(
 }
 
 /** Sum the week's entries per project › milestone (time on a micro-task counts for its milestone). */
-function weekTime(entries: TimeEntry[], info: Map<number, { node: TaskNode; ancestors: TaskNode[] }>): RecapTime {
+function weekTime(entries: RecapTimeEntry[], info: Map<number, { node: TaskNode; ancestors: TaskNode[] }>): RecapTime {
   const projects = new Map<string, RecapTimeProject & { ms: Map<number | null, RecapTimeMilestone> }>()
   let total = 0
   for (const e of entries) {
@@ -289,13 +305,34 @@ function weekTime(entries: TimeEntry[], info: Map<number, { node: TaskNode; ance
   }
   const most = (a: { seconds: number; title: string }, b: { seconds: number; title: string }): number =>
     b.seconds - a.seconds || a.title.localeCompare(b.title)
+  const types = new Map<number | null, WorkTypeTotal>()
+  for (const e of entries) {
+    const wt = e.workType ?? null
+    let t = types.get(wt?.id ?? null)
+    if (!t) {
+      t = wt
+        ? { workTypeId: wt.id, name: wt.name, color: wt.color, seconds: 0 }
+        : { workTypeId: null, name: NO_WORK_TYPE, color: '#5b5d66', seconds: 0 }
+      types.set(wt?.id ?? null, t)
+    }
+    t.seconds += e.seconds
+  }
   return {
     totalSeconds: total,
     entryCount: entries.length,
     projects: [...projects.values()]
       .map(({ ms, ...p }) => ({ ...p, milestones: [...ms.values()].sort(most) }))
-      .sort(most)
+      .sort(most),
+    byWorkType: [...types.values()].sort((a, b) => b.seconds - a.seconds || a.name.localeCompare(b.name))
   }
+}
+
+/** "Video editing 8h 00m, Website development 3h 15m" (most first; empty when nothing was tracked). */
+export function workTypeSummary(totals: { name: string; seconds: number }[], limit = 4): string {
+  const shown = totals.filter((t) => t.seconds > 0)
+  const parts = shown.slice(0, limit).map((t) => `${t.name} ${formatDuration(t.seconds)}`)
+  if (shown.length > limit) parts.push(`${shown.length - limit} more`)
+  return parts.join(', ')
 }
 
 /**
@@ -388,6 +425,9 @@ export function recapToMarkdown(r: WeeklyRecap): string {
   const timeLines = (): void => {
     if (time.entryCount === 0) return
     lines.push('## Time tracked', '', `**${formatDuration(time.totalSeconds)}** in total.`, '')
+    if (time.byWorkType.some((t) => t.workTypeId !== null)) {
+      lines.push(`By work type: ${workTypeSummary(time.byWorkType, 99)}.`, '')
+    }
     for (const p of time.projects) {
       lines.push(`- **${p.title}**: ${formatDuration(p.seconds)}`)
       for (const m of p.milestones) lines.push(`  - ${m.title}: ${formatDuration(m.seconds)}`)

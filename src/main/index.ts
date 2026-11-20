@@ -26,6 +26,7 @@ import {
   type TimeEntryInput,
   type TimeReportQuery,
   type UpdateTimeEntryInput,
+  type WorkTypeInput,
   WatchSummarizer,
   WindowsCredentialStore,
   findYtDlp,
@@ -329,6 +330,14 @@ function registerIpc(dbPath: string): void {
   handle(CHANNELS.timeDeleteEntry, (id: number) => time.deleteEntry(id))
   handle(CHANNELS.timeReport, (query: TimeReportQuery) => time.getReport(query))
   handle(CHANNELS.timeWeek, (today?: string) => time.getWeekTime(today))
+  handle(CHANNELS.timeTimesheet, (date: string, workTypeId?: number | null) =>
+    time.getTimesheet(date, { workTypeId: workTypeId === undefined ? undefined : workTypeId })
+  )
+  handle(CHANNELS.timeWorkTypes, () => time.listWorkTypes())
+  handle(CHANNELS.timeCreateWorkType, (input: WorkTypeInput) => time.createWorkType(input))
+  handle(CHANNELS.timeUpdateWorkType, (id: number, patch: WorkTypeInput) => time.updateWorkType(id, patch))
+  handle(CHANNELS.timeDeleteWorkType, (id: number) => time.deleteWorkType(id))
+  handle(CHANNELS.timeMoveWorkType, (id: number, index: number) => time.moveWorkType(id, index))
   handle(CHANNELS.timeExportCsv, async (query: TimeReportQuery) => {
     const csv = time.reportCsv(query)
     const res = await dialog.showSaveDialog(mainWindow!, {

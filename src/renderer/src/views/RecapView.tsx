@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import { LEVEL_LABELS, formatDuration, type Level } from '@shared/db/model.ts'
 import { addDays, toLocalDateString } from '@shared/db/dates.ts'
 import { startOfWeek } from '@shared/db/timeline.ts'
-import { recapDayLabel, recapToMarkdown, recapWeekLabel, type WeeklyRecap } from '@shared/db/recap.ts'
+import { recapDayLabel, recapToMarkdown, recapWeekLabel, workTypeSummary, type WeeklyRecap } from '@shared/db/recap.ts'
 import { useForge } from '../store'
 
 const LEVEL_ORDER: Level[] = ['task', 'microtask', 'milestone', 'project', 'vision']
@@ -201,6 +201,9 @@ export function RecapView(): React.JSX.Element {
                   <h2 className="section-title">
                     Time tracked <span className="count">{formatDuration(r.time.totalSeconds)}</span>
                   </h2>
+                  {r.time.byWorkType.some((t) => t.workTypeId !== null) && (
+                    <p className="muted recap-work-types">By work type: {workTypeSummary(r.time.byWorkType, 99)}</p>
+                  )}
                   {r.time.projects.map((p) => (
                     <div className="recap-time-project" key={p.projectId ?? `x:${p.title}`}>
                       <TimeBar title={p.title} seconds={p.seconds} max={r.time.projects[0].seconds} strong />

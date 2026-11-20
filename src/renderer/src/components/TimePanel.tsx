@@ -1,8 +1,9 @@
 import { useEffect, useState } from 'react'
-import { formatDuration, type TaskNode, type TimeEntryWithPath } from '@shared/db/model.ts'
+import { formatDuration, type TaskNode, type TimeEntryWithPath, type WorkType } from '@shared/db/model.ts'
 import { toLocalDateString } from '@shared/db/dates.ts'
 import { useForge } from '../store'
 import { TimerButton, useTimerElapsed } from './Timer'
+import { WorkTypeChip, WorkTypeSelect } from './WorkTypes'
 
 const api = window.forge
 
@@ -17,10 +18,18 @@ interface Draft {
   start: string
   end: string
   note: string
+  /** Override of the item's work type (null = the item's) */
+  workTypeId: number | null
 }
 
 function draftOf(e: TimeEntryWithPath): Draft {
-  return { date: toLocalDateString(new Date(e.startedAt)), start: hhmm(e.startedAt), end: e.endedAt ? hhmm(e.endedAt) : '', note: e.note }
+  return {
+    date: toLocalDateString(new Date(e.startedAt)),
+    start: hhmm(e.startedAt),
+    end: e.endedAt ? hhmm(e.endedAt) : '',
+    note: e.note,
+    workTypeId: e.workTypeId
+  }
 }
 
 /** Local date + HH:MM → ISO. An end time before the start means the entry ran past midnight. */
@@ -31,14 +40,17 @@ function toRange(d: Draft): { startedAt: string; endedAt: string } {
   return { startedAt: start.toISOString(), endedAt: end.toISOString() }
 }
 
-/** Detail panel section: timer button, tracked total (with sub-items), entries, add/edit/delete. */
-export function TimePanel(props: { node: TaskNode }): React.JSX.Element {
+/**
+ * Detail panel section: timer button, tracked total (with sub-items) and the item's own time,
+ * entries with their work type, add/edit/delete.
+ */
+export function TimePanel(props: { node: TaskNode; workTypes: WorkType[]; itemWorkType: WorkType | null }): React.JSX.Element {
   const { node } = props
   const forge = useForge()
   const [entries, setEntries] = useState<TimeEntryWithPath[]>([])
   const [showAll, setShowAll] = useState(false)
   const [editing, setEditing] = useState<number | 'new' | null>(null)
-  const [draft, setDraft] = useState<Draft>({ date: toLocalDateString(), start: '', end: '', note: '' })
+  const [draft, setDraft] = useState<Draft>({ date: toLocalDateString(), start: '', end: '', note: '', workTypeId: null })
   const [error, setError] = useState<string | null>(null)
   const elapsed = useTimerElapsed()
   const runningHere = forge.timer?.entry.taskId === node.id
@@ -61,12 +73,20 @@ export function TimePanel(props: { node: TaskNode }): React.JSX.Element {
 
   // The running entry's share is counted live; trackedSeconds was computed at the last refresh.
   const running = forge.timer && entries.find((e) => e.id === forge.timer!.entry.id)
-  const total = node.trackedSeconds - (running ? running.seconds : 0) + (running ? elapsed : 0)
+  const live = (running ? elapsed - running.seconds : 0)
+  const total = node.trackedSeconds + live
+  const own = node.ownTrackedSeconds + (running && running.taskId === node.id ? live : 0)
 
   const startNew = (): void => {
     const now = new Date()
     const hourAgo = new Date(now.getTime() - 3600_000)
-    setDraft({ date: toLocalDateString(hourAgo), start: hhmm(hourAgo.toISOString()), end: hhmm(now.toISOString()), note: '' })
+    setDraft({
+      date: toLocalDateString(hourAgo),
+      start: hhmm(hourAgo.toISOString()),
+      end: hhmm(now.toISOString()),
+      note: '',
+      workTypeId: null
+    })
     setEditing('new')
     setError(null)
   }
@@ -75,13 +95,17 @@ export function TimePanel(props: { node: TaskNode }): React.JSX.Element {
     if (!draft.date || !draft.start || (!draft.end && editing === 'new')) return setError('Fill in the date, start and end.')
     try {
       if (editing === 'new') {
-        await api.time.addEntry({ taskId: node.id, ...toRange(draft), note: draft.note })
+        await api.time.addEntry({ taskId: node.id, ...toRange(draft), note: draft.note, workTypeId: draft.workTypeId })
       } else if (typeof editing === 'number') {
         const entry = entries.find((e) => e.id === editing)!
         if (entry.endedAt === null) {
-          await api.time.updateEntry(editing, { startedAt: new Date(`${draft.date}T${draft.start}`).toISOString(), note: draft.note })
+          await api.time.updateEntry(editing, {
+            startedAt: new Date(`${draft.date}T${draft.start}`).toISOString(),
+            note: draft.note,
+            workTypeId: draft.workTypeId
+          })
         } else {
-          await api.time.updateEntry(editing, { ...toRange(draft), note: draft.note })
+          await api.time.updateEntry(editing, { ...toRange(draft), note: draft.note, workTypeId: draft.workTypeId })
         }
       }
       setEditing(null)
@@ -126,6 +150,14 @@ export function TimePanel(props: { node: TaskNode }): React.JSX.Element {
           if (e.key === 'Escape') setEditing(null)
         }}
       />
+      <WorkTypeSelect
+        className="time-type-input"
+        value={draft.workTypeId}
+        workTypes={props.workTypes}
+        inherited={editing === 'new' ? props.itemWorkType : null}
+        emptyLabel="Item's work type"
+        onChange={(id) => setDraft({ ...draft, workTypeId: id })}
+      />
       <button type="button" className="btn primary small" onClick={() => void save()}>
         Save
       </button>
@@ -143,6 +175,11 @@ export function TimePanel(props: { node: TaskNode }): React.JSX.Element {
           {total > 0 ? formatDuration(total) : 'Nothing tracked yet'}
           {runningHere && <span className="timer-dot inline" aria-label="running" />}
         </span>
+        {total > 0 && own !== total && (
+          <span className="muted time-own" title="Logged directly on this item (the total includes its sub-items)">
+            {formatDuration(own)} on this item
+          </span>
+        )}
         <span className="spacer" />
         <button type="button" className="btn ghost small" onClick={startNew} title="Add time you forgot to track">
           + Add time
@@ -169,6 +206,13 @@ export function TimePanel(props: { node: TaskNode }): React.JSX.Element {
                   {e.taskId !== node.id && <span className="time-entry-item">{e.title}</span>}
                   {e.note && <span className="muted"> {e.note}</span>}
                   {e.source === 'clockify' && <span className="time-src">Clockify</span>}
+                  {e.workType && (e.workTypeId !== null || e.taskId !== node.id) && (
+                    <WorkTypeChip
+                      name={e.workType.name}
+                      color={e.workType.color}
+                      title={e.workTypeId !== null ? 'Set on this entry' : "The item's work type"}
+                    />
+                  )}
                 </span>
                 <button type="button" className="icon-btn" title="Edit" onClick={() => (setDraft(draftOf(e)), setEditing(e.id), setError(null))}>
                   ✎

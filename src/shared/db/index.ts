@@ -84,7 +84,7 @@ export {
   type FeedVideo,
   type ChannelFeed
 } from './watch-feed.ts'
-export { TimeRepository, TimeError, trackedSecondsByTask } from './time.ts'
+export { TimeRepository, TimeError, trackedSecondsByTask, totalsByWorkType, WORK_TYPE_NAME_MAX } from './time.ts'
 export {
   parseClockifyFile,
   parseClockifyRows,

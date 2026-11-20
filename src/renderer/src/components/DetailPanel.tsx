@@ -26,6 +26,7 @@ import { ancestorIds, countDescendants, type IndexedNode } from '../lib'
 import { LevelTag, ProgressBar } from './Badges'
 import { NotesLog } from './NotesLog'
 import { TimePanel } from './TimePanel'
+import { WorkTypeSelect, inheritedWorkType, useWorkTypes } from './WorkTypes'
 
 interface Props {
   node: TaskNode
@@ -51,6 +52,7 @@ export function DetailPanel({ node, index, onClose, onSelect, onAddChild }: Prop
   }, [node.id, node.title, node.description, node.repoPath, node.dailyMinimum])
 
   const ancestors = ancestorIds(index, node.id).map((id) => index.get(id)!.node)
+  const { workTypes } = useWorkTypes()
   const parentLvl = parentLevel(node.level)
   const childLvl = childLevel(node.level)
   const siblings = useMemo(() => {
@@ -276,6 +278,19 @@ export function DetailPanel({ node, index, onClose, onSelect, onAddChild }: Prop
         </label>
       )}
 
+      {TIMER_LEVELS.includes(node.level) && (
+        <label className="field">
+          <span>Work type</span>
+          <WorkTypeSelect
+            value={node.workTypeId}
+            workTypes={workTypes}
+            inherited={inheritedWorkType(ancestors, workTypes)}
+            emptyLabel="None"
+            onChange={(id) => void forge.updateTask(node.id, { workTypeId: id })}
+          />
+        </label>
+      )}
+
       {GOAL_LEVELS.includes(node.level) && (
         <div className="field-grid">
           <label className="field">
@@ -348,7 +363,13 @@ export function DetailPanel({ node, index, onClose, onSelect, onAddChild }: Prop
         />
       </label>
 
-      {TIMER_LEVELS.includes(node.level) && <TimePanel node={node} />}
+      {TIMER_LEVELS.includes(node.level) && (
+        <TimePanel
+          node={node}
+          workTypes={workTypes}
+          itemWorkType={workTypes.find((w) => w.id === node.workTypeId) ?? inheritedWorkType(ancestors, workTypes)}
+        />
+      )}
 
       <NotesLog taskId={node.id} />
 

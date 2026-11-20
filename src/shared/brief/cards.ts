@@ -13,6 +13,7 @@ import type { WatchRepository } from '../db/watch-repository.ts'
 import { formatDuration, type CalendarEvent, type Idea, type Task, type WeekTime } from '../db/model.ts'
 import type { CountdownStatus } from '../db/countdown.ts'
 import { addDays } from '../db/dates.ts'
+import { workTypeSummary } from '../db/recap.ts'
 import type { EmailList } from '../email/model.ts'
 import { formatCents, type MoneyCheck } from '../money/model.ts'
 import type { ActivityKind, WebsiteTaskboard } from '../website/model.ts'
@@ -280,9 +281,11 @@ export const timeCard: BriefCardProvider = {
   build(ctx) {
     const w = ctx.weekTime
     if (!w || w.totalSeconds <= 0) return null
+    // "12h 30m this week · 2h 00m today. Video editing 8h 00m, Website development 3h 15m"
+    const types = (w.byWorkType ?? []).some((t) => t.workTypeId !== null) ? workTypeSummary(w.byWorkType) : ''
     return body(
       'time',
-      `${formatDuration(w.totalSeconds)} this week · ${formatDuration(w.todaySeconds)} today`,
+      `${formatDuration(w.totalSeconds)} this week · ${formatDuration(w.todaySeconds)} today` + (types ? `. ${types}` : ''),
       w.byProject.map((p) => ({ text: p.title, detail: formatDuration(p.seconds) }))
     )
   }
