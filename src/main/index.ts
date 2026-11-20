@@ -1,4 +1,5 @@
 import { app, BrowserWindow, dialog, ipcMain, shell } from 'electron'
+import { spawn } from 'node:child_process'
 import { readFile } from 'node:fs/promises'
 import { basename } from 'node:path'
 import { writeFileSync } from 'node:fs'
@@ -65,6 +66,7 @@ import {
 } from '../shared/money/index.ts'
 import { ReviewService } from '../shared/review/index.ts'
 import { BriefService } from '../shared/brief/index.ts'
+import { UPDATE_CHECK_MINUTES, UpdateService, type UpdateStatus } from '../shared/update/index.ts'
 import { AnthropicSummaryClient, validateApiKey } from '../shared/db/watch-anthropic.ts'
 import { CHANNELS, type IpcResult, type WatchSummarizerStatus } from '../preload/api'
 import { registerAssetScheme, setupAssets } from './assets'
@@ -88,6 +90,8 @@ let email: EmailService
 const money = new MoneyService()
 let review: ReviewService
 let brief: BriefService
+let updates: UpdateService
+let lastUpdate: UpdateStatus | null = null
 let summarizer: WatchSummarizer
 // The Anthropic API key lives in Windows Credential Manager; it's read once and kept only in this
 // process's memory (undefined = not read yet). It never goes to the renderer, the DB or a log.
@@ -177,6 +181,35 @@ function scheduleEmailSync(): void {
   setInterval(() => {
     syncEmail().catch((err) => console.error('[email] sync failed:', err instanceof Error ? err.message : err))
   }, EMAIL_REFRESH_MINUTES * 60_000)
+}
+
+// ---- "A newer Forge Desk is ready" (Forge #175): installed version vs the checkout's base branch ----
+function checkForUpdate(): UpdateStatus {
+  lastUpdate = updates.status()
+  mainWindow?.webContents.send(CHANNELS.updateChanged, lastUpdate)
+  return lastUpdate
+}
+
+function scheduleUpdateChecks(): void {
+  // Read-only (one `git show`), so it's cheap: at start, then every UPDATE_CHECK_MINUTES.
+  setTimeout(checkForUpdate, 5_000)
+  setInterval(checkForUpdate, UPDATE_CHECK_MINUTES * 60_000)
+}
+
+/** Build the installer in the checkout, then start it and quit so it can replace this app. */
+async function rebuildAndInstall() {
+  const send = (chunk: string): void => mainWindow?.webContents.send(CHANNELS.updateOutput, chunk)
+  const pending = updates.build(send)
+  checkForUpdate() // shows "building"
+  const result = await pending
+  checkForUpdate()
+  if (!result.ok || !result.installer) return result
+  send(`\n${result.message} Starting the installer; Forge Desk will close so it can update.\n`)
+  const child = spawn(result.installer, [], { detached: true, stdio: 'ignore', windowsHide: false })
+  child.on('error', (err) => send(`\nCouldn’t start the installer: ${err.message}\n`))
+  child.unref()
+  setTimeout(() => app.quit(), 2_000)
+  return result
 }
 
 // ---- Money ----
@@ -361,7 +394,15 @@ function registerIpc(dbPath: string): void {
   handle(CHANNELS.reviewStatus, (id: number) => review.status(id))
   handle(CHANNELS.reviewDiff, (id: number) => review.diff(id))
   handle(CHANNELS.reviewPlan, (id: number) => review.planMerge(id))
-  handle(CHANNELS.reviewMerge, async (id: number, tip: string) => changed(await review.merge(id, tip)))
+  handle(CHANNELS.reviewMerge, async (id: number, tip: string) => {
+    const result = await review.merge(id, tip)
+    // A merge bumps the version, so the "newer Forge Desk" banner may apply now.
+    if (result.mergeCommit) checkForUpdate()
+    return changed(result)
+  })
+  handle(CHANNELS.updateStatus, () => lastUpdate ?? checkForUpdate())
+  handle(CHANNELS.updateCheck, () => checkForUpdate())
+  handle(CHANNELS.updateRebuild, () => rebuildAndInstall())
   handle(CHANNELS.reviewUndoMerge, (id: number, commit: string) => changed(review.undoMerge(id, commit)))
   handle(CHANNELS.reviewRunFollowUp, async (id: number, command: string) => changed(await review.runFollowUp(id, command)))
   handle(CHANNELS.reviewRequestConflictFix, (id: number, conflicts: string[]) =>
@@ -523,6 +564,11 @@ app.whenReady().then(() => {
   calendars = new CalendarService()
   email = new EmailService(db, { credentials: new DpapiCredentialStore() })
   review = new ReviewService(repo)
+  // Only the installed app offers a rebuild; a dev run is the checkout itself.
+  updates = new UpdateService({
+    installedVersion: app.getVersion(),
+    enabled: app.isPackaged || process.env.FORGE_DESK_UPDATE_CHECK === '1'
+  })
   countdowns = new CountdownRepository(db, repo)
   ideas = new IdeaRepository(db)
   time = new TimeRepository(db)
@@ -563,6 +609,7 @@ app.whenReady().then(() => {
   scheduleCalendarRefresh()
   scheduleEmailSync()
   scheduleMoneyRefresh()
+  scheduleUpdateChecks()
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow()

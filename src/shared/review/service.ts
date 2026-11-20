@@ -15,6 +15,8 @@ import {
   type ReviewItem
 } from './model.ts'
 import { latestReport, startedBranch, verificationCommands } from './report.ts'
+import { bumpRepoVersion, planVersionBump } from '../update/package-version.ts'
+import type { VersionBump } from '../update/model.ts'
 import {
   baseBranch,
   branchExists,
@@ -147,6 +149,18 @@ export class ReviewService {
 
   // ---------- merging ----------
 
+  /**
+   * Every merge from the Review page bumps the semver-minor version in package.json (Forge #175),
+   * so the installed app can tell a newer build is ready. Planned from the base branch's committed
+   * package.json; null when the repo has none (or no semver version).
+   */
+  versionBump(repoPath: string, base: string): VersionBump | null {
+    const pkg = git(repoPath, ['show', `${base}:package.json`])
+    if (!pkg.ok) return null
+    const hasLock = git(repoPath, ['cat-file', '-e', `${base}:package-lock.json`]).ok
+    return planVersionBump(pkg.stdout, hasLock)
+  }
+
   private mergeMessage(task: Task, branch: string): string {
     return `Merge ${branch} (Forge #${task.id}: ${task.title})`
   }
@@ -188,9 +202,15 @@ export class ReviewService {
     }
     if (s.behind > 0 && !s.merged) warnings.push(`${base} has ${s.behind} commit(s) the branch doesn’t have; conflicts are possible.`)
     const steps: string[] = []
+    const versionBump = !s.error && repoPath && base ? this.versionBump(repoPath, base) : null
     if (repoPath && base && branch) {
       if (s.currentBranch !== base) steps.push(showGit(repoPath, ['switch', base]))
       steps.push(showGit(repoPath, ['merge', '--no-ff', '--no-edit', '-m', this.mergeMessage(item.task, branch), branch]))
+      if (versionBump) {
+        steps.push(`(bump version ${versionBump.from} → ${versionBump.to} in ${versionBump.files.join(', ')})`)
+        steps.push(showGit(repoPath, ['add', '--', ...versionBump.files]))
+        steps.push(showGit(repoPath, ['commit', '--amend', '--no-edit']))
+      }
       for (const c of s.verification) steps.push(`cd "${repoPath}" && ${c}`)
     }
     return {
@@ -201,6 +221,7 @@ export class ReviewService {
       tip: s.tip ?? '',
       steps,
       verification: s.verification,
+      versionBump,
       blockers,
       warnings
     }
@@ -224,6 +245,7 @@ export class ReviewService {
       baseBranch: plan.baseBranch || null,
       branch: plan.branch || null,
       mergeCommit: null,
+      version: null,
       conflicts: [],
       runs: [],
       followUps: [],
@@ -271,7 +293,9 @@ export class ReviewService {
         }
         return result({ outcome: 'failed', message: 'git merge failed; it was aborted and everything is as it was.', runs })
       }
+      const version = this.bumpVersion(repoPath, plan, runs, step)
       const mergeCommit = shortHash(repoPath, 'HEAD')
+      const bumped = version ? ` Version bumped to ${version}.` : ''
       let failed: CommandRun | null = null
       for (const command of plan.verification) {
         if (failed) {
@@ -287,33 +311,56 @@ export class ReviewService {
         this.repo.addNote(
           taskId,
           `Merged \`${plan.branch}\` into \`${plan.baseBranch}\` as \`${mergeCommit}\` (local, not pushed), but \`${failed.command}\` failed ` +
-            `(exit ${failed.exitCode ?? '?'}), so this stays in Review.\n\n\`\`\`\n${tail}\n\`\`\``,
+            `(exit ${failed.exitCode ?? '?'}), so this stays in Review.${bumped}\n\n\`\`\`\n${tail}\n\`\`\``,
           'me'
         )
         return result({
           outcome: 'verify-failed',
           message: `Merged as ${mergeCommit}, but ${failed.command} failed. The merge is still in ${plan.baseBranch} (not pushed); undo it or fix it.`,
           mergeCommit,
+          version,
           runs
         })
       }
       this.repo.addNote(
         taskId,
-        `Merged \`${plan.branch}\` into \`${plan.baseBranch}\` as \`${mergeCommit}\` from the Review page (not pushed).` +
+        `Merged \`${plan.branch}\` into \`${plan.baseBranch}\` as \`${mergeCommit}\` from the Review page (not pushed).${bumped}` +
           (plan.verification.length ? ` Checks passed: ${plan.verification.map((c) => `\`${c}\``).join(', ')}.` : ''),
         'me'
       )
       this.repo.completeTask(taskId)
       return result({
         outcome: 'merged',
-        message: `Merged ${plan.branch} into ${plan.baseBranch} as ${mergeCommit}. Not pushed.`,
+        message: `Merged ${plan.branch} into ${plan.baseBranch} as ${mergeCommit}.${bumped} Not pushed.`,
         mergeCommit,
+        version,
         runs,
         followUps
       })
     } finally {
       this.busy.delete(key)
     }
+  }
+
+  /**
+   * Bump the minor version in the merged tree and amend it into the merge commit (so Undo merge,
+   * `reset --keep HEAD^1`, takes the bump back out too). Returns the new version, or null when
+   * the repo has no package.json version or the amend failed (then the files are restored).
+   */
+  private bumpVersion(repoPath: string, plan: MergePlan, runs: CommandRun[], step: (args: string[]) => boolean): string | null {
+    if (!plan.versionBump) return null
+    let bump: VersionBump | null
+    try {
+      bump = bumpRepoVersion(repoPath)
+    } catch (err) {
+      runs.push({ command: 'bump version', ok: false, exitCode: null, output: (err as Error).message })
+      return null
+    }
+    if (!bump) return null
+    runs.push({ command: `bump version ${bump.from} → ${bump.to} (${bump.files.join(', ')})`, ok: true, exitCode: 0, output: '' })
+    if (step(['add', '--', ...bump.files]) && step(['commit', '--amend', '--no-edit'])) return bump.to
+    git(repoPath, ['checkout', 'HEAD', '--', ...bump.files])
+    return null
   }
 
   /**

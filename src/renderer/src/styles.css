@@ -4521,3 +4521,60 @@ a.brief-line-link:hover {
 .summary-cap {
   width: 90px;
 }
+
+/* ---------- "A newer Forge Desk is ready" (Forge #175) ---------- */
+.update-banner {
+  position: fixed;
+  top: 12px;
+  right: 16px;
+  z-index: 40;
+  width: min(460px, calc(100vw - 260px));
+  padding: 12px 14px;
+  border-radius: var(--radius);
+  border: 1px solid rgba(240, 138, 60, 0.45);
+  background: var(--surface-2);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 13px;
+}
+.update-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  color: var(--accent);
+}
+.update-sub {
+  margin: 0;
+  color: var(--text-2);
+}
+.update-sub code {
+  font-size: 12px;
+}
+.update-blockers {
+  margin: 0;
+  padding-left: 18px;
+  color: var(--warning);
+}
+.update-ok {
+  margin: 0;
+  color: var(--success);
+}
+.update-error {
+  margin: 0;
+  color: var(--danger);
+}
+.update-log {
+  margin: 0;
+  max-height: 220px;
+  overflow: auto;
+  padding: 8px;
+  border-radius: 6px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  font-size: 11px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
