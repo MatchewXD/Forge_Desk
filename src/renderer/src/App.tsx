@@ -11,6 +11,7 @@ import { AssetsView } from './views/AssetsView'
 import { WebsiteView } from './views/WebsiteView'
 import { WatchView } from './views/WatchView'
 import { SettingsView } from './views/SettingsView'
+import { EmailView } from './views/EmailView'
 import { ancestorIds, countCompleted, indexTree, loadPref, savePref } from './lib'
 import type { AddTarget } from './components/TaskTree'
 
@@ -85,7 +86,8 @@ export default function App(): React.JSX.Element {
             overdue: forge.today?.overdue.length ?? 0,
             today: forge.today?.dueToday.length ?? 0,
             completed: completedCount,
-            watch: forge.watch?.unwatched.length ?? 0
+            watch: forge.watch?.unwatched.length ?? 0,
+            email: forge.email?.configured ? (forge.email.categories.find((c) => c.category === 'primary')?.unread ?? 0) : 0
           }}
         />
         <main className="content">
@@ -105,6 +107,8 @@ export default function App(): React.JSX.Element {
             <WatchView />
           ) : view === 'settings' ? (
             <SettingsView />
+          ) : view === 'email' ? (
+            <EmailView />
           ) : (
             <TasksView
               today={today}

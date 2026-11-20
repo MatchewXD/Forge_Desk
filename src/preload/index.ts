@@ -31,6 +31,14 @@ const api: ForgeApi = {
   removeWatchChannel: (channelId) => call(CHANNELS.removeWatchChannel, channelId),
   setWatchHideShorts: (channelId, hide) => call(CHANNELS.setWatchHideShorts, channelId, hide),
   checkWatchFeeds: () => call(CHANNELS.checkWatchFeeds),
+  email: {
+    list: () => call(CHANNELS.emailList),
+    get: (id) => call(CHANNELS.emailGet, id),
+    sync: () => call(CHANNELS.emailSync),
+    testAccount: (input) => call(CHANNELS.emailTestAccount, input),
+    saveAccount: (input) => call(CHANNELS.emailSaveAccount, input),
+    removeAccount: () => call(CHANNELS.emailRemoveAccount)
+  },
   getCalendarEvents: (from, to) => call(CHANNELS.getCalendarEvents, from, to),
   listCalendars: () => call(CHANNELS.listCalendars),
   addCalendar: (name, url) => call(CHANNELS.addCalendar, name, url),

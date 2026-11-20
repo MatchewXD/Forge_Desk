@@ -17,6 +17,13 @@ import {
 } from '../shared/db/index.ts'
 import { WebsiteTaskboardService, type WebsiteConfig } from '../shared/website/index.ts'
 import { CALENDAR_REFRESH_MS, CalendarService } from '../shared/calendar/index.ts'
+import {
+  DpapiCredentialStore,
+  EMAIL_REFRESH_MINUTES,
+  EmailService,
+  type EmailAccountInput,
+  type EmailSyncResult
+} from '../shared/email/index.ts'
 import { CHANNELS, type IpcResult } from '../preload/api'
 import { registerAssetScheme, setupAssets } from './assets'
 // Multi-size .ico (16-256px) used for the window and taskbar; `?asset` copies it next to the
@@ -29,6 +36,7 @@ let watch: WatchRepository
 let calendars: CalendarService
 let mainWindow: BrowserWindow | null = null
 let website: WebsiteTaskboardService
+let email: EmailService
 
 // The forge-asset:// scheme (asset files + thumbnails) must be registered before 'ready'.
 registerAssetScheme()
@@ -66,6 +74,23 @@ function scheduleWatchChecks(): void {
   setInterval(runCheck, WATCH_CHECK_INTERVAL_MINUTES * 60_000)
 }
 
+// ---- Email (read-only Gmail): sync on start (asked by the renderer) and every EMAIL_REFRESH_MINUTES ----
+let emailSyncing: Promise<EmailSyncResult> | null = null
+
+function syncEmail(): Promise<EmailSyncResult> {
+  emailSyncing ??= email.sync().finally(() => {
+    emailSyncing = null
+    mainWindow?.webContents.send(CHANNELS.dbChanged)
+  })
+  return emailSyncing
+}
+
+function scheduleEmailSync(): void {
+  setInterval(() => {
+    syncEmail().catch((err) => console.error('[email] sync failed:', err instanceof Error ? err.message : err))
+  }, EMAIL_REFRESH_MINUTES * 60_000)
+}
+
 function registerIpc(dbPath: string): void {
   handle(CHANNELS.getTree, (opts?: TreeOptions) => repo.getTree(opts))
   handle(CHANNELS.getToday, (today?: string) => repo.getToday(today))
@@ -99,6 +124,20 @@ function registerIpc(dbPath: string): void {
     watch.addChannelFromInput(input, { hideShorts })
   )
   handle(CHANNELS.checkWatchFeeds, () => checkWatchFeeds())
+  // Email: read-only Gmail. Credentials stay in the main process (DPAPI); only the address goes out.
+  handle(CHANNELS.emailList, () => email.getList())
+  handle(CHANNELS.emailGet, (id: string) => email.getMessage(id))
+  handle(CHANNELS.emailSync, () => syncEmail())
+  handle(CHANNELS.emailTestAccount, (input: EmailAccountInput) => email.testAccount(input))
+  handle(CHANNELS.emailSaveAccount, async (input: EmailAccountInput) => {
+    const out = await email.saveAccount(input)
+    void syncEmail().catch(() => undefined)
+    return out
+  })
+  handle(CHANNELS.emailRemoveAccount, async () => {
+    await email.removeAccount()
+    mainWindow?.webContents.send(CHANNELS.dbChanged)
+  })
   handle(CHANNELS.getCalendarEvents, (from: string, to?: string) => calendars.getEvents(from, to))
   handle(CHANNELS.listCalendars, () => calendars.listSources())
   handle(CHANNELS.addCalendar, async (name: string, url: string) => {
@@ -172,7 +211,8 @@ function createWindow(): void {
   mainWindow.on('ready-to-show', () => mainWindow?.show())
   mainWindow.on('closed', () => (mainWindow = null))
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
-    void shell.openExternal(url)
+    // Links (also from the sandboxed email frame) open in the default browser; web and mail links only.
+    if (/^(https?:|mailto:)/i.test(url)) void shell.openExternal(url)
     return { action: 'deny' }
   })
 
@@ -195,6 +235,7 @@ app.whenReady().then(() => {
   website = new WebsiteTaskboardService()
   watch = new WatchRepository(db)
   calendars = new CalendarService()
+  email = new EmailService(db, { credentials: new DpapiCredentialStore() })
   registerIpc(dbPath)
   setupAssets({
     assets: new AssetRepository(db),
@@ -207,6 +248,7 @@ app.whenReady().then(() => {
   createWindow()
   scheduleWatchChecks()
   scheduleCalendarRefresh()
+  scheduleEmailSync()
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow()
