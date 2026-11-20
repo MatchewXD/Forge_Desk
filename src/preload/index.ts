@@ -200,6 +200,17 @@ const api: ForgeApi = {
     setClockifyKey: (key) => call(CHANNELS.timeSetClockifyKey, key),
     removeClockifyKey: () => call(CHANNELS.timeRemoveClockifyKey),
     fetchClockifyApi: () => call(CHANNELS.timeFetchClockifyApi)
+  },
+  videos: {
+    list: (query) => call(CHANNELS.videosList, query),
+    add: (inputs, link) => call(CHANNELS.videosAdd, inputs, link),
+    update: (id, patch) => call(CHANNELS.videosUpdate, id, patch),
+    remove: (id) => call(CHANNELS.videosRemove, id),
+    history: (id) => call(CHANNELS.videosHistory, id),
+    refresh: (force) => call(CHANNELS.videosRefresh, force),
+    keyStatus: () => call(CHANNELS.videosKeyStatus),
+    setKey: (key) => call(CHANNELS.videosSetKey, key),
+    removeKey: () => call(CHANNELS.videosRemoveKey)
   }
 }
 
