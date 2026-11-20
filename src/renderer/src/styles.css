@@ -5124,6 +5124,8 @@ a.brief-line-link:hover {
 }
 .video-detail-foot {
   margin-top: 12px;
+}
+
 /* ---------- Up Next (Forge #176) ---------- */
 .upnext-btn {
   flex: none;

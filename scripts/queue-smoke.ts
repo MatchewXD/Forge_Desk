@@ -274,6 +274,78 @@ try {
   assert.match(w.shutdownError, /couldn't schedule the shutdown: Access is denied\./)
   assert.equal((await q('status')).shutdownAt, null)
 
+  // Every `start` resets the switch (Forge #188): a plain start after a "shutdown" session is off,
+  // with nothing scheduled, and reaching its time limit shuts nothing down.
+  rmSync(shutdownLog, { force: true })
+  await q('start', '--hours', String(1 / 3600), '--shutdown')
+  assert.equal((await q('status')).shutdownWhenDone, true)
+  const plain = await q('start', '--hours', String(1 / 3600), '--force')
+  assert.equal(plain.shutdownWhenDone, false, 'start without --shutdown turns it off')
+  st = await q('status')
+  assert.deepEqual([st.shutdownWhenDone, st.shutdownAt], [false, null])
+  await sleep(1200)
+  w = await q('wait', '--max-seconds', '5')
+  assert.deepEqual([w.reason, w.shutdownAt], ['time limit reached', undefined])
+  assert.deepEqual(shutdownCalls(), [])
+  // A fresh database starts with it off.
+  const fresh = openDatabase(join(root, 'fresh.db'))
+  const freshStatus = new TaskRepository(fresh).getQueueStatus()
+  assert.deepEqual([freshStatus.shutdownWhenDone, freshStatus.shutdownAt], [false, null])
+  fresh.close()
+
+  // The default shortcuts never turn it on (Forge #188): `npm run install:shortcuts` passes no
+  // -Shutdown, the Workday shortcut it writes has none, and launch.ps1 without -Shutdown runs a
+  // plain "/work-queue 16". Only an explicit -Shutdown adds it.
+  const pkg = JSON.parse(readFileSync(resolve(import.meta.dirname, '..', 'package.json'), 'utf8'))
+  assert.doesNotMatch(pkg.scripts['install:shortcuts'], /shutdown/i)
+  if (process.platform === 'win32') {
+    const shortcuts = resolve(import.meta.dirname, '..', 'tools', 'shortcuts')
+    const ps = (file: string, ...a: string[]): string =>
+      execFileSync('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', join(shortcuts, file), ...a], {
+        encoding: 'utf8',
+        env
+      })
+    const lnkArgs = (desktop: string): string =>
+      execFileSync(
+        'powershell.exe',
+        ['-NoProfile', '-Command', `(New-Object -ComObject WScript.Shell).CreateShortcut('${join(desktop, 'Forge Workday.lnk')}').Arguments`],
+        { encoding: 'utf8' }
+      ).trim()
+    const deskDefault = join(root, 'desktop-default')
+    const deskShutdown = join(root, 'desktop-shutdown')
+    mkdirSync(deskDefault)
+    mkdirSync(deskShutdown)
+    ps('install-shortcuts.ps1', '-Desktop', deskDefault)
+    ps('install-shortcuts.ps1', '-Desktop', deskShutdown, '-Shutdown')
+    const workdayDefault = lnkArgs(deskDefault)
+    assert.match(workdayDefault, /-Mode Workday -Hours 16 /)
+    assert.doesNotMatch(workdayDefault, /shutdown/i, 'the default Workday shortcut has no -Shutdown')
+    assert.match(lnkArgs(deskShutdown), / -Shutdown$/)
+
+    // launch.ps1 -DryRun with stub claude / wt on PATH (nothing is started; queue status reads the temp DB)
+    const bin = join(root, 'bin')
+    mkdirSync(bin)
+    writeFileSync(join(bin, 'claude.cmd'), '@echo off\r\n')
+    writeFileSync(join(bin, 'wt.exe'), '')
+    const launchEnv = { ...env, PATH: `${bin};${env.PATH ?? env.Path ?? ''}`, Path: `${bin};${env.PATH ?? env.Path ?? ''}` }
+    const dry = (...a: string[]): string => {
+      try {
+        return execFileSync(
+          'powershell.exe',
+          ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', join(shortcuts, 'launch.ps1'), '-Mode', 'Workday', '-WorkDir', session, '-DryRun', ...a],
+          { encoding: 'utf8', env: launchEnv }
+        )
+      } catch (err) {
+        // exit 1 only lists problems (e.g. no Claude desktop app on this PC); the output is still there
+        return String((err as { stdout?: string }).stdout ?? '')
+      }
+    }
+    const runDefault = dry()
+    assert.match(runDefault, /would run: wt\.exe .*"\/work-queue 16"/)
+    assert.doesNotMatch(runDefault, /shutdown/i)
+    assert.match(dry('-Shutdown'), /would run: wt\.exe .*"\/work-queue 16 shutdown"/)
+  }
+
   console.log('queue-smoke: all checks passed')
 } finally {
   db.close()

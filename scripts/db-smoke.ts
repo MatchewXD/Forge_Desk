@@ -531,7 +531,9 @@ try {
       { name: 'v16 time categories (#182)', version: 16, apply: [...base, 9, 10, 11, 12, 13, 14, 15, 16] },
       { name: 'v17 Video Stats (#180)', version: 17, apply: [...base, 9, 10, 11, 12, 13, 14, 15, 16, 17] },
       { name: 'v15 Up Next (#176, #177 Map, #181 Now)', version: 15, apply: [...base, 9, 10, 11, 12, 13, 14, 18] },
-      { name: 'v15 queue shutdown (#183)', version: 15, apply: [...base, 9, 10, 11, 12, 13, 14, 19] }
+      { name: 'v15 queue shutdown (#183)', version: 15, apply: [...base, 9, 10, 11, 12, 13, 14, 19] },
+      // Matt's real DB on Nov 20: opened by both the #176 and the #183 branch (both "migration 15")
+      { name: 'v15 Up Next + queue shutdown (the real DB)', version: 15, apply: [...base, 9, 10, 11, 12, 13, 14, 18, 19] }
     ]
     const tables = [
       'app_settings', 'asset_roots', 'assets', 'asset_tags', 'watch_channels', 'watch_videos',
