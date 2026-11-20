@@ -1,16 +1,28 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react'
 import type {
   Assignee,
+  CalendarEvent,
+  CalendarSource,
   CreateTaskInput,
   QueueStatus,
   Note,
   Task,
   TaskNode,
   TodayView,
-  UpdateTaskInput
+  UpdateTaskInput,
+  WatchChannelMode,
+  WatchList,
+  WatchVideo,
+  RunningTimer,
+  WeekTime
 } from '@shared/db/model.ts'
-import { toLocalDateString } from '@shared/db/dates.ts'
-import { longDate } from './lib'
+import { addDays, toLocalDateString } from '@shared/db/dates.ts'
+import type { EmailList } from '@shared/email/model.ts'
+import type { ReviewItem } from '@shared/review/model.ts'
+import type { CountdownStatus, CreateCountdownInput, UpdateCountdownInput } from '@shared/db/countdown.ts'
+import { formatDuration } from '@shared/db/model.ts'
+import type { WatchSummarizerStatus } from '../../preload/api'
+import { loadPref, longDate, savePref } from './lib'
 
 const api = window.forge
 
@@ -28,10 +40,15 @@ export interface ForgeData {
   tree: TaskNode[]
   assigneeFilter: AssigneeFilter
   setAssigneeFilter: (f: AssigneeFilter) => void
+  /** Project filter shared by Board and Timeline (null = all projects). Remembered per machine. */
+  projectFilter: number | null
+  setProjectFilter: (id: number | null) => void
   /** Bumps on every data refresh (incl. external changes) so per-item fetches can follow. */
   version: number
   /** /work-queue runner status (null until first load) */
   queue: QueueStatus | null
+  /** Items in Review, newest first (Review & Merge page + sidebar badge) */
+  review: ReviewItem[]
   listNotes: (taskId: number) => Promise<Note[]>
   addNote: (taskId: number, text: string) => Promise<boolean>
   /** Completed archive tree: done items + recurring completion logs, open ancestors as context. */
@@ -39,6 +56,7 @@ export interface ForgeData {
   today: TodayView | null
   loaded: boolean
   notice: Notice | null
+  notify: (n: Omit<Notice, 'id'>) => void
   dismissNotice: () => void
   refresh: () => Promise<void>
   createTask: (input: CreateTaskInput) => Promise<Task | null>
@@ -50,6 +68,55 @@ export interface ForgeData {
   /** Reopen a done item (and its done ancestors) back into the active tree. */
   reopen: (task: Task) => Promise<void>
   deleteTask: (id: number) => Promise<void>
+  /** Watch List: unwatched videos, recently watched, followed channels (null until first load) */
+  watch: WatchList | null
+  /** A feed check is running (started from the UI) */
+  watchChecking: boolean
+  markWatched: (video: WatchVideo) => Promise<void>
+  markUnwatched: (video: WatchVideo) => Promise<void>
+  /** Resolves false if the channel couldn't be added (the error is shown as a notice). */
+  addWatchChannel: (input: string, hideShorts: boolean) => Promise<boolean>
+  removeWatchChannel: (channelId: string) => Promise<void>
+  setWatchHideShorts: (channelId: string, hide: boolean) => Promise<void>
+  checkWatchFeeds: (opts?: { quiet?: boolean }) => Promise<void>
+  /** Configured calendar feeds (secret addresses are never sent to the renderer) */
+  calendars: CalendarSource[]
+  /** Calendar occurrences for today and tomorrow (read-only) */
+  events: CalendarEvent[]
+  addCalendar: (name: string, url: string) => Promise<boolean>
+  renameCalendar: (id: string, name: string) => Promise<boolean>
+  removeCalendar: (id: string) => Promise<boolean>
+  refreshCalendars: () => Promise<void>
+  /** Email page: cached Gmail headers + per-tab unread counts (null until first load) */
+  email: EmailList | null
+  /** Link a Patreon RSS link to a channel; true on success */
+  setWatchPatreon: (channelId: string, url: string) => Promise<boolean>
+  removeWatchPatreon: (channelId: string) => Promise<void>
+  /** Countdowns (e.g. Go Public) with readiness and days left; [] until first load */
+  countdowns: CountdownStatus[]
+  /** Resolve false if rejected (the error is shown as a notice). */
+  createCountdown: (input: CreateCountdownInput) => Promise<boolean>
+  updateCountdown: (id: number, patch: UpdateCountdownInput) => Promise<boolean>
+  deleteCountdown: (id: number) => Promise<void>
+  /** Idea Vault: unsorted ideas waiting in the Inbox (sidebar badge) */
+  ideaInbox: number
+  /** The running time-tracking timer (null = none). Lives in the DB, so it survives restarts. */
+  timer: RunningTimer | null
+  /** Time tracked this week (Monday to today) */
+  weekTime: WeekTime | null
+  /** Start a timer on an item (stops any other running timer) */
+  startTimer: (taskId: number) => Promise<void>
+  stopTimer: () => Promise<void>
+  /** Summary queue state (null until first load) */
+  summarizer: WatchSummarizerStatus | null
+  /** Mark a Read list item read (toast with Undo) */
+  markRead: (video: WatchVideo) => Promise<void>
+  setWatchChannelMode: (channelId: string, mode: WatchChannelMode) => Promise<void>
+  /** Verify + save the Anthropic API key; true on success */
+  setAnthropicKey: (key: string) => Promise<boolean>
+  removeAnthropicKey: () => Promise<void>
+  setWatchSummarySettings: (patch: { model?: string; monthlyCapUsd?: number }) => Promise<boolean>
+  retryWatchSummary: (video: WatchVideo) => Promise<void>
 }
 
 let noticeSeq = 0
@@ -61,6 +128,15 @@ export function useForgeData(): ForgeData {
   const [loaded, setLoaded] = useState(false)
   const [version, setVersion] = useState(0)
   const [queue, setQueue] = useState<QueueStatus | null>(null)
+  const [review, setReview] = useState<ReviewItem[]>([])
+  const [watch, setWatch] = useState<WatchList | null>(null)
+  const [watchChecking, setWatchChecking] = useState(false)
+  const [email, setEmail] = useState<EmailList | null>(null)
+  const [countdowns, setCountdowns] = useState<CountdownStatus[]>([])
+  const [ideaInbox, setIdeaInbox] = useState(0)
+  const [timer, setTimer] = useState<RunningTimer | null>(null)
+  const [weekTime, setWeekTime] = useState<WeekTime | null>(null)
+  const [summarizer, setSummarizer] = useState<WatchSummarizerStatus | null>(null)
   const [assigneeFilter, setAssigneeFilterState] = useState<AssigneeFilter>(() => {
     try {
       return (localStorage.getItem('forge:assigneeFilter') as AssigneeFilter | null) ?? 'all'
@@ -76,7 +152,16 @@ export function useForgeData(): ForgeData {
       /* ignore */
     }
   }
+  const [projectFilter, setProjectFilterState] = useState<number | null>(() =>
+    loadPref<number | null>('projectFilter', loadPref<number | null>('boardProject', null))
+  )
+  const setProjectFilter = (id: number | null): void => {
+    setProjectFilterState(id)
+    savePref('projectFilter', id)
+  }
   const [notice, setNotice] = useState<Notice | null>(null)
+  const [calendars, setCalendars] = useState<CalendarSource[]>([])
+  const [events, setEvents] = useState<CalendarEvent[]>([])
   const seq = useRef(0)
 
   const notify = useCallback((n: Omit<Notice, 'id'>) => setNotice({ ...n, id: ++noticeSeq }), [])
@@ -91,17 +176,32 @@ export function useForgeData(): ForgeData {
   const refresh = useCallback(async () => {
     const mine = ++seq.current
     try {
-      const [t, c, d, q] = await Promise.all([
+      const day = toLocalDateString()
+      const [t, c, d, q, w, m, r, cd, ic, tm, wk] = await Promise.all([
         api.getTree({ view: 'active', assignee: assigneeFilter === 'all' ? undefined : assigneeFilter }),
         api.getTree({ view: 'completed' }),
-        api.getToday(toLocalDateString()),
-        api.getQueueStatus()
+        api.getToday(day),
+        api.getQueueStatus(),
+        api.getWatchList(),
+        api.email.list(),
+        api.review.list(),
+        api.getCountdowns(day),
+        api.ideas.counts(),
+        api.time.running(),
+        api.time.week(day)
       ])
       if (mine !== seq.current) return // a newer refresh superseded this one
       setTree(t)
       setCompleted(c)
       setToday(d)
       setQueue(q)
+      setWatch(w)
+      setEmail(m)
+      setReview(r)
+      setCountdowns(cd)
+      setIdeaInbox(ic.inbox)
+      setTimer(tm)
+      setWeekTime(wk)
       setLoaded(true)
       setVersion((v) => v + 1)
     } catch (e) {
@@ -120,6 +220,43 @@ export function useForgeData(): ForgeData {
       window.removeEventListener('focus', onFocus)
     }
   }, [refresh])
+
+  // Calendar: read from the main process's cache; it re-downloads feeds and pings us when they change.
+  const loadCalendar = useCallback(async () => {
+    try {
+      const today = toLocalDateString()
+      const [s, e] = await Promise.all([api.listCalendars(), api.getCalendarEvents(today, addDays(today, 1))])
+      setCalendars(s)
+      setEvents(e)
+    } catch (e) {
+      console.error('calendar load failed', e)
+    }
+  }, [])
+
+  useEffect(() => {
+    void loadCalendar()
+    const off = api.onCalendarChange(() => void loadCalendar())
+    const onFocus = (): void => void loadCalendar()
+    window.addEventListener('focus', onFocus)
+    // Re-read every few minutes so "today" rolls over and finished events stay accurate.
+    const id = setInterval(() => void loadCalendar(), 5 * 60_000)
+    return () => {
+      off()
+      window.removeEventListener('focus', onFocus)
+      clearInterval(id)
+    }
+  }, [loadCalendar])
+
+  const calendarAction = async (fn: () => Promise<CalendarSource[]>): Promise<boolean> => {
+    try {
+      setCalendars(await fn())
+      await loadCalendar()
+      return true
+    } catch (e) {
+      notify({ kind: 'error', text: (e as Error).message.replace(/^Error invoking remote method '[^']+': (Error: )?/, '') })
+      return false
+    }
+  }
 
   // Queue liveness is time-based: if the runner dies nothing writes to the DB, so re-check on a timer.
   useEffect(() => {
@@ -168,11 +305,133 @@ export function useForgeData(): ForgeData {
     }
   }
 
+  const markUnwatched = async (video: WatchVideo): Promise<void> => {
+    await run(() => api.markUnwatched(video.videoId))
+  }
+
+  const markWatched = async (video: WatchVideo): Promise<void> => {
+    const out = await run(() => api.markWatched(video.videoId))
+    if (out) {
+      notify({ kind: 'info', text: `Watched “${video.title}”`, action: { label: 'Undo', run: () => void markUnwatched(video) } })
+    }
+  }
+
+  const markRead = async (video: WatchVideo): Promise<void> => {
+    const out = await run(() => api.markWatched(video.videoId))
+    if (out) {
+      notify({ kind: 'info', text: `Read “${video.title}”`, action: { label: 'Undo', run: () => void markUnwatched(video) } })
+    }
+  }
+
+  // Summary queue progress is pushed by the main process ("Summarizing 3 of 7").
+  useEffect(() => {
+    api
+      .getWatchSummarizer()
+      .then(setSummarizer)
+      .catch(() => undefined)
+    return api.onWatchSummarizer(setSummarizer)
+  }, [])
+
+  const checkWatchFeeds = async (opts: { quiet?: boolean } = {}): Promise<void> => {
+    setWatchChecking(true)
+    try {
+      const res = await run(() => api.checkWatchFeeds())
+      if (!res || opts.quiet) return
+      if (res.errors.length) {
+        notify({ kind: 'error', text: `Couldn't check ${res.errors.map((e) => e.title).join(', ')}: ${res.errors[0].error}` })
+      } else {
+        notify({
+          kind: 'info',
+          text: res.newVideos ? `${res.newVideos} new video${res.newVideos === 1 ? '' : 's'}` : 'No new videos'
+        })
+      }
+    } finally {
+      setWatchChecking(false)
+    }
+  }
+
+  // Watch List feeds: check on app start and when the network comes back (the main process also
+  // checks on a timer). It signals db:changed when a check finishes, which refreshes the data.
+  useEffect(() => {
+    const check = (): void => {
+      void api.checkWatchFeeds().catch(() => undefined)
+      // Email: sync on app start / reconnect (the main process also syncs every 5 minutes).
+      void api.email.sync().catch(() => undefined)
+    }
+    check()
+    const onOnline = check
+    window.addEventListener('online', onOnline)
+    return () => window.removeEventListener('online', onOnline)
+  }, [])
+
+  const stopTimer = async (): Promise<void> => {
+    const out = await run(() => api.time.stop())
+    if (out) notify({ kind: 'info', text: `Stopped “${out.title}” · ${formatDuration(out.seconds)}` })
+  }
+
   return {
     tree,
     queue,
+    review,
+    timer,
+    weekTime,
+    startTimer: async (taskId) => void (await run(() => api.time.start(taskId))),
+    stopTimer,
+    watch,
+    email,
+    watchChecking,
+    markWatched,
+    markUnwatched,
+    addWatchChannel: async (input, hideShorts) => {
+      const ch = await run(() => api.addWatchChannel(input, hideShorts))
+      if (ch) notify({ kind: 'info', text: `Following ${ch.title}. New videos from now on will show up here.` })
+      return ch !== null
+    },
+    removeWatchChannel: async (channelId) => void (await run(() => api.removeWatchChannel(channelId))),
+    setWatchHideShorts: async (channelId, hide) => void (await run(() => api.setWatchHideShorts(channelId, hide))),
+    checkWatchFeeds,
+    setWatchPatreon: async (channelId, url) => {
+      const ch = await run(() => api.setWatchPatreon(channelId, url))
+      if (ch) {
+        notify({
+          kind: 'info',
+          text: 'Patreon linked. Patreon-only episodes from now on will show up here; shows also on YouTube stay YouTube.'
+        })
+      }
+      return ch !== null
+    },
+    removeWatchPatreon: async (channelId) => void (await run(() => api.removeWatchPatreon(channelId))),
+    countdowns,
+    createCountdown: async (input) => (await run(() => api.createCountdown(input))) !== null,
+    updateCountdown: async (id, patch) => (await run(() => api.updateCountdown(id, patch))) !== null,
+    deleteCountdown: async (id) => void (await run(() => api.deleteCountdown(id))),
+    ideaInbox,
+    summarizer,
+    markRead,
+    setWatchChannelMode: async (channelId, mode) => {
+      const ch = await run(() => api.setWatchChannelMode(channelId, mode))
+      if (ch && mode === 'summarize') {
+        notify({ kind: 'info', text: `${ch.title}: new videos will be summarized and go on the Read list.` })
+      }
+    },
+    setAnthropicKey: async (key) => {
+      const s = await run(() => api.setAnthropicKey(key))
+      if (s) {
+        setSummarizer(s)
+        notify({ kind: 'info', text: 'API key verified and saved in Windows Credential Manager.' })
+      }
+      return s !== null
+    },
+    removeAnthropicKey: async () => {
+      const s = await run(() => api.removeAnthropicKey())
+      if (s) setSummarizer(s)
+    },
+    setWatchSummarySettings: async (patch) => (await run(() => api.setWatchSummarySettings(patch))) !== null,
+    retryWatchSummary: async (video) => void (await run(() => api.retryWatchSummary(video.videoId))),
     assigneeFilter,
     setAssigneeFilter,
+    projectFilter,
+    setProjectFilter,
     version,
     listNotes: (taskId) => api.listNotes(taskId),
     addNote: async (taskId, text) => (await run(() => api.addNote(taskId, text, 'me'))) !== null,
@@ -180,6 +439,7 @@ export function useForgeData(): ForgeData {
     today,
     loaded,
     notice,
+    notify,
     dismissNotice: () => setNotice(null),
     refresh,
     createTask: (input) => run(() => api.createTask(input)),
@@ -187,7 +447,13 @@ export function useForgeData(): ForgeData {
     moveTask: async (id, parentId, index) => void (await run(() => api.moveTask(id, parentId, index))),
     complete,
     reopen,
-    deleteTask: async (id) => void (await run(() => api.deleteTask(id)))
+    deleteTask: async (id) => void (await run(() => api.deleteTask(id))),
+    calendars,
+    events,
+    addCalendar: (name, url) => calendarAction(() => api.addCalendar(name, url)),
+    renameCalendar: (id, name) => calendarAction(() => api.renameCalendar(id, name)),
+    removeCalendar: (id) => calendarAction(() => api.removeCalendar(id)),
+    refreshCalendars: async () => void (await calendarAction(() => api.refreshCalendars()))
   }
 }
 

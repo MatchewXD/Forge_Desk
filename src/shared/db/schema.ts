@@ -1,8 +1,24 @@
 import type { DatabaseSync } from 'node:sqlite'
 
+/**
+ * A migration: its SQL, plus (for migrations that were first written on parallel review branches)
+ * a check for whether its schema is already there. See migrate().
+ */
+interface Migration {
+  sql: string
+  /** True if this migration's tables/columns already exist in the database. */
+  present?: (db: DatabaseSync) => boolean
+}
+
+const hasTable = (db: DatabaseSync, name: string): boolean =>
+  db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name) !== undefined
+
+const hasColumn = (db: DatabaseSync, table: string, column: string): boolean =>
+  db.prepare('SELECT 1 FROM pragma_table_info(?) WHERE name = ?').get(table, column) !== undefined
+
 // Append-only list of migrations. PRAGMA user_version records how many have run.
 // Never edit a migration once it has shipped — add a new one.
-const MIGRATIONS: string[] = [
+const MIGRATIONS: (string | Migration)[] = [
   `
   CREATE TABLE tasks (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -99,34 +115,348 @@ const MIGRATIONS: string[] = [
     updated_at       TEXT
   );
   INSERT INTO queue_state (id) VALUES (1);
+  `,
+  // Migrations 6, 7 and 8 were each written as "migration 6" on separate review branches (daily
+  // minimums #142, AI asset library #63, Watch List #144) and renumbered when they were combined.
+  // A database opened with one of those branches has user_version 6 and only that branch's schema,
+  // so each of them is detected by its tables/columns (present) rather than by the version number.
+  //
+  // 6: daily-minimum goals on milestones/tasks ("Today's N").
+  {
+    present: (db) => hasColumn(db, 'tasks', 'daily_minimum') && hasColumn(db, 'tasks', 'finish_by'),
+    sql: `
+  ALTER TABLE tasks ADD COLUMN daily_minimum INTEGER
+    CHECK (daily_minimum IS NULL OR daily_minimum > 0);
+  ALTER TABLE tasks ADD COLUMN finish_by TEXT;
   `
+  },
+  // 7: AI asset library — scan roots, indexed media files, their tags, and small app settings.
+  // Metadata lives here only; the asset files themselves are never written.
+  {
+    present: (db) => ['app_settings', 'asset_roots', 'assets', 'asset_tags'].every((n) => hasTable(db, n)),
+    sql: `
+  CREATE TABLE app_settings (
+    key    TEXT PRIMARY KEY,
+    value  TEXT NOT NULL
+  );
+  CREATE TABLE asset_roots (
+    path        TEXT PRIMARY KEY,
+    created_at  TEXT NOT NULL
+  );
+  CREATE TABLE assets (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    path           TEXT NOT NULL UNIQUE,
+    path_key       TEXT NOT NULL UNIQUE,
+    root           TEXT NOT NULL,
+    dir            TEXT NOT NULL,
+    dir_key        TEXT NOT NULL,
+    name           TEXT NOT NULL,
+    ext            TEXT NOT NULL,
+    kind           TEXT NOT NULL CHECK (kind IN ('image','video','audio')),
+    size           INTEGER NOT NULL,
+    mtime_ms       INTEGER NOT NULL,
+    modified_at    TEXT NOT NULL,
+    modified_date  TEXT NOT NULL,
+    width          INTEGER,
+    height         INTEGER,
+    duration       REAL,
+    prompt         TEXT NOT NULL DEFAULT '',
+    prompt_source  TEXT CHECK (prompt_source IS NULL OR prompt_source IN ('manual','import')),
+    imported_from  TEXT,
+    tool           TEXT NOT NULL DEFAULT '',
+    project_id     INTEGER REFERENCES tasks(id) ON DELETE SET NULL,
+    notes          TEXT NOT NULL DEFAULT '',
+    missing        INTEGER NOT NULL DEFAULT 0,
+    created_at     TEXT NOT NULL,
+    updated_at     TEXT NOT NULL
+  );
+  CREATE INDEX idx_assets_dir      ON assets(dir_key);
+  CREATE INDEX idx_assets_modified ON assets(missing, mtime_ms);
+  CREATE INDEX idx_assets_project  ON assets(project_id) WHERE project_id IS NOT NULL;
+  CREATE TABLE asset_tags (
+    asset_id  INTEGER NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+    tag       TEXT NOT NULL,
+    PRIMARY KEY (asset_id, tag)
+  ) WITHOUT ROWID;
+  CREATE INDEX idx_asset_tags_tag ON asset_tags(tag);
+  `
+  },
+  // 8: Watch List — followed YouTube channels and the videos seen in their feeds.
+  // Seeds Based Camp (Malcolm & Simone Collins). added_at = now, so its existing videos count as
+  // already seen on the first check and only newer ones show up.
+  {
+    present: (db) => hasTable(db, 'watch_channels') && hasTable(db, 'watch_videos'),
+    sql: `
+  CREATE TABLE watch_channels (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    channel_id       TEXT NOT NULL UNIQUE,
+    title            TEXT NOT NULL,
+    url              TEXT NOT NULL,
+    hide_shorts      INTEGER NOT NULL DEFAULT 1,
+    added_at         TEXT NOT NULL,
+    last_checked_at  TEXT,
+    last_error       TEXT
+  );
+  CREATE TABLE watch_videos (
+    video_id       TEXT PRIMARY KEY,
+    channel_id     TEXT NOT NULL REFERENCES watch_channels(channel_id) ON DELETE CASCADE,
+    title          TEXT NOT NULL,
+    description    TEXT NOT NULL DEFAULT '',
+    url            TEXT NOT NULL,
+    thumbnail_url  TEXT,
+    published_at   TEXT NOT NULL,
+    is_short       INTEGER NOT NULL DEFAULT 0,
+    status         TEXT NOT NULL CHECK (status IN ('seen','unwatched','watched')),
+    first_seen_at  TEXT NOT NULL,
+    watched_at     TEXT
+  );
+  CREATE INDEX idx_watch_videos_status ON watch_videos(status, published_at);
+  CREATE INDEX idx_watch_videos_channel ON watch_videos(channel_id);
+  INSERT INTO watch_channels (channel_id, title, url, hide_shorts, added_at)
+    VALUES ('UCKl1rNF6tE8waTadKDiYKmg', 'Based Camp with Simone & Malcolm Collins',
+            'https://www.youtube.com/@SimoneandMalcolm', 1, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
+  `
+  },
+  // Migrations 9-14 were written on parallel review branches as "migration 9" (#147 email, #151
+  // Patreon, #163 countdowns, #164 Idea Vault, #165 time tracking) or 9 + 10 (#166 = Patreon +
+  // summaries) and renumbered here by the second integration branch (Forge #170). Each has a
+  // present() check, so a DB opened with any one of those branches upgrades cleanly (see migrate()).
+  // 9: Email page — local cache of recent Gmail headers (no bodies, no credentials).
+  {
+    present: (db) => hasTable(db, 'email_messages') && hasTable(db, 'email_sync'),
+    sql: `
+  CREATE TABLE email_messages (
+    msg_id           TEXT PRIMARY KEY,
+    uid              INTEGER NOT NULL,
+    thread_id        TEXT NOT NULL,
+    from_name        TEXT NOT NULL DEFAULT '',
+    from_address     TEXT NOT NULL DEFAULT '',
+    subject          TEXT NOT NULL DEFAULT '',
+    preview          TEXT NOT NULL DEFAULT '',
+    date             TEXT NOT NULL,
+    unread           INTEGER NOT NULL DEFAULT 0,
+    starred          INTEGER NOT NULL DEFAULT 0,
+    important        INTEGER NOT NULL DEFAULT 0,
+    has_attachments  INTEGER NOT NULL DEFAULT 0,
+    fetched_at       TEXT NOT NULL
+  );
+  CREATE INDEX idx_email_messages_date ON email_messages(date);
+  CREATE TABLE email_category_messages (
+    category  TEXT NOT NULL,
+    msg_id    TEXT NOT NULL REFERENCES email_messages(msg_id) ON DELETE CASCADE,
+    PRIMARY KEY (category, msg_id)
+  ) WITHOUT ROWID;
+  CREATE INDEX idx_email_category_messages_msg ON email_category_messages(msg_id);
+  CREATE TABLE email_categories (
+    category   TEXT PRIMARY KEY,
+    unread     INTEGER NOT NULL DEFAULT 0,
+    total      INTEGER NOT NULL DEFAULT 0
+  );
+  CREATE TABLE email_sync (
+    id               INTEGER PRIMARY KEY CHECK (id = 1),
+    account_key      TEXT,
+    mailbox          TEXT,
+    uid_validity     TEXT,
+    last_sync_at     TEXT,
+    last_attempt_at  TEXT,
+    last_error       TEXT
+  );
+  INSERT INTO email_sync (id) VALUES (1);
+  `
+  },
+  // 10: Watch List — a Patreon feed per channel (the private RSS link itself is NOT stored here, only
+  // in watch-secrets.json next to the DB) and Patreon episodes, matched to their YouTube versions.
+  {
+    present: (db) => hasColumn(db, 'watch_channels', 'patreon_added_at') && hasColumn(db, 'watch_videos', 'source'),
+    sql: `
+  ALTER TABLE watch_channels ADD COLUMN patreon_added_at TEXT;
+  ALTER TABLE watch_channels ADD COLUMN patreon_last_checked_at TEXT;
+  ALTER TABLE watch_channels ADD COLUMN patreon_last_error TEXT;
+  ALTER TABLE watch_videos ADD COLUMN source TEXT NOT NULL DEFAULT 'youtube'
+    CHECK (source IN ('youtube','patreon'));
+  ALTER TABLE watch_videos ADD COLUMN media TEXT;
+  ALTER TABLE watch_videos ADD COLUMN match_video_id TEXT;
+  ALTER TABLE watch_videos ADD COLUMN match_sure INTEGER NOT NULL DEFAULT 0;
+  `
+  },
+  // 11: Countdowns — launch trackers over one item of the tree, with an optional target date.
+  // Seeds one for the "Go Public" project if there is one. Written while other branches are open,
+  // so it carries a present() check too.
+  {
+    present: (db) => hasTable(db, 'countdowns'),
+    sql: `
+  CREATE TABLE countdowns (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    title        TEXT NOT NULL,
+    root_id      INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    target_date  TEXT,
+    sort_order   INTEGER NOT NULL DEFAULT 0,
+    created_at   TEXT NOT NULL,
+    updated_at   TEXT NOT NULL
+  );
+  CREATE INDEX idx_countdowns_root ON countdowns(root_id);
+  INSERT INTO countdowns (title, root_id, target_date, sort_order, created_at, updated_at)
+    SELECT 'Go Public', id, NULL, 0, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+    FROM tasks WHERE level = 'project' AND lower(title) = 'go public' ORDER BY id LIMIT 1;
+  `
+  },
+  // 12: Idea Vault — ideas that aren't tasks yet, their tags and images (stored as BLOBs).
+  // Written while other review branches were open, so it is detected by its tables too.
+  {
+    present: (db) => ['ideas', 'idea_tags', 'idea_images'].every((n) => hasTable(db, n)),
+    sql: `
+  CREATE TABLE ideas (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    title       TEXT NOT NULL CHECK (length(trim(title)) > 0),
+    body        TEXT NOT NULL DEFAULT '',
+    status      TEXT NOT NULL DEFAULT 'raw' CHECK (status IN ('raw','exploring','approved','parked')),
+    project_id  INTEGER REFERENCES tasks(id) ON DELETE SET NULL,
+    inbox       INTEGER NOT NULL DEFAULT 1,
+    task_id     INTEGER REFERENCES tasks(id) ON DELETE SET NULL,
+    added_by    TEXT NOT NULL DEFAULT 'me' CHECK (added_by IN ('me','claude-code','claude')),
+    created_at  TEXT NOT NULL,
+    updated_at  TEXT NOT NULL
+  );
+  CREATE INDEX idx_ideas_inbox   ON ideas(inbox, created_at);
+  CREATE INDEX idx_ideas_project ON ideas(project_id) WHERE project_id IS NOT NULL;
+  CREATE TABLE idea_tags (
+    idea_id  INTEGER NOT NULL REFERENCES ideas(id) ON DELETE CASCADE,
+    tag      TEXT NOT NULL,
+    PRIMARY KEY (idea_id, tag)
+  ) WITHOUT ROWID;
+  CREATE INDEX idx_idea_tags_tag ON idea_tags(tag);
+  CREATE TABLE idea_images (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    idea_id     INTEGER NOT NULL REFERENCES ideas(id) ON DELETE CASCADE,
+    name        TEXT NOT NULL,
+    mime        TEXT NOT NULL,
+    data        BLOB NOT NULL,
+    created_at  TEXT NOT NULL
+  );
+  CREATE INDEX idx_idea_images_idea ON idea_images(idea_id, id);
+  `
+  },
+  // 13: time tracking — timer runs, manual entries and imported Clockify history.
+  // ended_at NULL = the running timer (at most one, enforced by the partial unique index).
+  // task_id is SET NULL when the item is deleted so the hours stay in reports. import_* keep the
+  // Clockify labels; import_key makes re-importing the same export a no-op.
+  {
+    present: (db) => hasTable(db, 'time_entries'),
+    sql: `
+  CREATE TABLE time_entries (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id         INTEGER REFERENCES tasks(id) ON DELETE SET NULL,
+    started_at      TEXT NOT NULL,
+    ended_at        TEXT,
+    note            TEXT NOT NULL DEFAULT '',
+    source          TEXT NOT NULL DEFAULT 'timer' CHECK (source IN ('timer','manual','clockify')),
+    import_project  TEXT,
+    import_client   TEXT,
+    import_task     TEXT,
+    import_key      TEXT UNIQUE,
+    created_at      TEXT NOT NULL,
+    updated_at      TEXT NOT NULL,
+    CHECK (ended_at IS NULL OR ended_at >= started_at)
+  );
+  CREATE INDEX idx_time_task    ON time_entries(task_id);
+  CREATE INDEX idx_time_started ON time_entries(started_at);
+  CREATE UNIQUE INDEX idx_time_running ON time_entries((ended_at IS NULL)) WHERE ended_at IS NULL;
+  `
+  },
+  // 14: Watch List "Summarize" channels (Forge #166): a mode per channel, a summary per video, and
+  // a log of every Anthropic API call's cost (kept even when the video/channel goes, for the
+  // monthly cap). The API key itself is never stored here (Windows Credential Manager only).
+  {
+    present: (db) =>
+      hasColumn(db, 'watch_channels', 'mode') && hasTable(db, 'watch_summaries') && hasTable(db, 'watch_api_usage'),
+    sql: `
+  ALTER TABLE watch_channels ADD COLUMN mode TEXT NOT NULL DEFAULT 'watch' CHECK (mode IN ('watch','summarize'));
+  CREATE TABLE watch_summaries (
+    video_id           TEXT PRIMARY KEY REFERENCES watch_videos(video_id) ON DELETE CASCADE,
+    status             TEXT NOT NULL CHECK (status IN ('pending','done','no_transcript','failed')),
+    attempts           INTEGER NOT NULL DEFAULT 0,
+    next_attempt_at    TEXT,
+    last_error         TEXT,
+    tldr               TEXT,
+    key_points         TEXT,
+    moments            TEXT,
+    duration_seconds   INTEGER,
+    transcript_source  TEXT,
+    model              TEXT,
+    cost_usd           REAL NOT NULL DEFAULT 0,
+    queued_at          TEXT NOT NULL,
+    summarized_at      TEXT
+  );
+  CREATE INDEX idx_watch_summaries_status ON watch_summaries(status, next_attempt_at);
+  CREATE TABLE watch_api_usage (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    at             TEXT NOT NULL,
+    video_id       TEXT,
+    model          TEXT NOT NULL,
+    input_tokens   INTEGER NOT NULL,
+    output_tokens  INTEGER NOT NULL,
+    cost_usd       REAL NOT NULL
+  );
+  CREATE INDEX idx_watch_api_usage_at ON watch_api_usage(at);
+  `
+  }
 ]
+
+const sqlOf = (m: string | Migration): string => (typeof m === 'string' ? m : m.sql)
+const isPresent = (db: DatabaseSync, m: string | Migration): boolean | undefined =>
+  typeof m === 'string' || !m.present ? undefined : m.present(db)
+
+/**
+ * The next migration to run, given the stored user_version, or null if none.
+ * - A migration with a present() check runs whenever its schema is missing, even below user_version
+ *   (a DB at version 6 from the asset-library branch still needs daily minimums and the Watch List).
+ * - At or above user_version it is skipped (user_version moves past it) when its schema is already
+ *   there.
+ * - Migrations without a check (1-5, all shipped in order on main) trust user_version.
+ * - Migrations 9-14 (renumbered from parallel branches' "migration 9"/"10") have checks too.
+ */
+function nextMigration(db: DatabaseSync, version: number): { index: number; skip: boolean } | null {
+  for (let i = 0; i < MIGRATIONS.length; i++) {
+    const present = isPresent(db, MIGRATIONS[i])
+    if (i < version) {
+      if (present === false) return { index: i, skip: false }
+    } else {
+      return { index: i, skip: present === true }
+    }
+  }
+  return null
+}
 
 /**
  * Runs pending migrations, each in its own transaction. Foreign keys are switched off while
  * they run (the PRAGMA is a no-op inside a transaction, so it's set outside) so a migration can
- * rebuild a table, and each one must pass foreign_key_check before it commits.
+ * rebuild a table, and each one must pass foreign_key_check before it commits. Which migrations are
+ * pending is decided by nextMigration(): user_version, plus a schema check for migrations 6-14.
  */
 export function migrate(db: DatabaseSync): void {
   const userVersion = (): number =>
     (db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version
-  if (userVersion() >= MIGRATIONS.length) return
+  if (nextMigration(db, userVersion()) === null) return
   db.exec('PRAGMA foreign_keys = OFF')
   try {
     for (;;) {
       db.exec('BEGIN IMMEDIATE')
       try {
         // Re-read under the write lock: the app and the MCP server may start together.
-        let version = userVersion()
-        if (version >= MIGRATIONS.length) {
+        const version = userVersion()
+        const next = nextMigration(db, version)
+        if (next === null) {
           db.exec('COMMIT')
           break
         }
-        db.exec(MIGRATIONS[version])
-        const broken = db.prepare('PRAGMA foreign_key_check').all()
-        if (broken.length) throw new Error(`Migration ${version + 1} broke foreign keys: ${JSON.stringify(broken)}`)
-        version++
-        db.exec(`PRAGMA user_version = ${version}`)
+        if (!next.skip) {
+          db.exec(sqlOf(MIGRATIONS[next.index]))
+          const broken = db.prepare('PRAGMA foreign_key_check').all()
+          if (broken.length) {
+            throw new Error(`Migration ${next.index + 1} broke foreign keys: ${JSON.stringify(broken)}`)
+          }
+        }
+        db.exec(`PRAGMA user_version = ${Math.max(version, next.index + 1)}`)
         db.exec('COMMIT')
       } catch (err) {
         db.exec('ROLLBACK')
@@ -139,3 +469,10 @@ export function migrate(db: DatabaseSync): void {
 }
 
 export const SCHEMA_VERSION = MIGRATIONS.length
+
+/** SQL of migration n (1-based). For tests that build old database shapes. */
+export function migrationSql(n: number): string {
+  const m = MIGRATIONS[n - 1]
+  if (!m) throw new Error(`No migration ${n}`)
+  return sqlOf(m)
+}

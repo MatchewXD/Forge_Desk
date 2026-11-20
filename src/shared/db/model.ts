@@ -55,6 +55,12 @@ export const RECURRENCE_LABELS: Record<Recurrence, string> = {
 /** Only these levels may repeat. */
 export const RECURRING_LEVELS: readonly Level[] = ['task', 'microtask']
 
+/** Only these levels may carry a daily-minimum goal. */
+export const GOAL_LEVELS: readonly Level[] = ['milestone', 'task']
+
+/** Largest daily minimum a goal may ask for. */
+export const MAX_DAILY_MINIMUM = 100
+
 /** Which items a tree contains. Pruned-away ancestors are kept as `isContext` nodes. */
 export type TreeView = 'all' | 'active' | 'completed'
 
@@ -81,6 +87,10 @@ export interface Task {
   assignee: Assignee
   /** Project level only: absolute path of the project's local git repo (used by /next-task). */
   repoPath: string | null
+  /** Milestone/task only: daily-minimum goal, N open leaf items under it per day. */
+  dailyMinimum: number | null
+  /** Optional target date (YYYY-MM-DD) for finishing a daily-minimum goal. */
+  finishBy: string | null
   sortOrder: number
   createdAt: string
   updatedAt: string
@@ -119,6 +129,8 @@ export interface TaskNode extends Task {
   isContext?: boolean
   /** Completed view only: logged occurrences of a recurring task, newest first. */
   completions?: Completion[]
+  /** Seconds of time tracked on this item and everything under it (a running timer counts up to now). */
+  trackedSeconds: number
 }
 
 /** A task with its ancestor titles, root first — used for breadcrumbs in flat lists. */
@@ -126,8 +138,47 @@ export interface TaskWithPath extends Task {
   path: string[]
 }
 
+/** A leaf item in a goal's "Today's N", with the titles between the goal and the item. */
+export interface GoalItem extends Task {
+  /** Titles from the goal (exclusive) down to the item's parent */
+  path: string[]
+}
+
+/** Today's state of one daily-minimum goal (milestone or task with dailyMinimum set). */
+export interface GoalStatus {
+  goal: TaskWithPath
+  dailyMinimum: number
+  finishBy: string | null
+  /**
+   * "Today's N": the items finished today (local date) under the goal, then the next open leaf
+   * items in tree order, topped up to N. Never more than N open items, whatever happened before.
+   */
+  todayItems: GoalItem[]
+  /** Leaf items under the goal completed today (may exceed dailyMinimum) */
+  doneToday: number
+  /** doneToday >= dailyMinimum */
+  metToday: boolean
+  /**
+   * Days in a row the minimum was met, ending today (if met) or yesterday (today isn't over yet,
+   * so not having met it so far doesn't break the streak).
+   */
+  streak: number
+  /** Open leaf items left under the goal */
+  remaining: number
+  /** All leaf items under the goal */
+  total: number
+  /** Day the last item gets done at dailyMinimum per day (today's unfilled slots count); null when nothing remains */
+  projectedFinish: string | null
+  /** finishBy is set and projectedFinish is after it */
+  behind: boolean
+  /** When behind: items per day needed from today to make finishBy (null if finishBy has passed) */
+  requiredPace: number | null
+}
+
 export interface TodayView {
   today: string
+  /** Daily-minimum goals, in tree order. Items under a goal are left out of the lists below. */
+  goals: GoalStatus[]
   overdue: TaskWithPath[]
   dueToday: TaskWithPath[]
   upcoming: TaskWithPath[]
@@ -148,6 +199,10 @@ export interface CreateTaskInput {
   assignee?: Assignee
   /** Project level only */
   repoPath?: string | null
+  /** Milestone/task only: daily-minimum goal (null = none) */
+  dailyMinimum?: number | null
+  /** Milestone/task only: target finish date for the goal */
+  finishBy?: string | null
 }
 
 export interface UpdateTaskInput {
@@ -160,6 +215,10 @@ export interface UpdateTaskInput {
   assignee?: Assignee
   /** Project level only; null or '' clears it */
   repoPath?: string | null
+  /** Milestone/task only; null clears the goal */
+  dailyMinimum?: number | null
+  /** Milestone/task only; null clears it */
+  finishBy?: string | null
 }
 
 /** /work-queue runner state. 'running' = working on a task, 'idle' = waiting for one. */
@@ -167,7 +226,7 @@ export const QUEUE_STATUSES = ['running', 'idle', 'paused', 'stopped'] as const
 export type QueueStatusValue = (typeof QUEUE_STATUSES)[number]
 
 /** Longest /work-queue session, in hours. */
-export const QUEUE_MAX_HOURS = 12
+export const QUEUE_MAX_HOURS = 16
 
 export interface QueueStatus {
   status: QueueStatusValue
@@ -225,4 +284,676 @@ export function childLevel(level: Level): Level | null {
 export function parentLevel(level: Level): Level | null {
   const i = levelIndex(level)
   return i > 0 ? LEVELS[i - 1] : null
+}
+
+// ---- AI asset library (Phase 3) ----
+
+export const ASSET_KINDS = ['image', 'video', 'audio'] as const
+export type AssetKind = (typeof ASSET_KINDS)[number]
+
+export const ASSET_KIND_LABELS: Record<AssetKind, string> = {
+  image: 'Image',
+  video: 'Video',
+  audio: 'Audio'
+}
+
+/** File extensions (lower case, no dot) indexed by the asset library, by kind. */
+export const ASSET_EXTENSIONS: Record<AssetKind, readonly string[]> = {
+  image: ['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'avif'],
+  video: ['mp4', 'webm', 'mov', 'mkv', 'm4v'],
+  audio: ['mp3', 'wav', 'ogg', 'flac', 'm4a', 'aac', 'opus']
+}
+
+/** Where an asset's prompt/tool came from: typed in Forge Desk, or imported from a sidecar/log. */
+export type AssetMetaSource = 'manual' | 'import'
+
+/** One media file in the library. Metadata lives in Forge Desk's DB, never in the file. */
+export interface Asset {
+  id: number
+  /** Absolute path */
+  path: string
+  /** The scan root it was found under */
+  root: string
+  /** Absolute directory containing the file */
+  dir: string
+  name: string
+  ext: string
+  kind: AssetKind
+  size: number
+  /** File modification time (ISO) */
+  modifiedAt: string
+  width: number | null
+  height: number | null
+  /** Seconds (video/audio), when known */
+  duration: number | null
+  tags: string[]
+  prompt: string
+  tool: string
+  projectId: number | null
+  /** Title of the linked project (null if none) */
+  projectTitle: string | null
+  notes: string
+  /** Where the prompt came from (null = no prompt yet) */
+  promptSource: AssetMetaSource | null
+  /** The sidecar/log file a prompt was imported from */
+  importedFrom: string | null
+  createdAt: string
+  updatedAt: string
+}
+
+export interface AssetRoot {
+  path: string
+  /** Indexed (non-missing) assets under it */
+  count: number
+  /** False if the folder doesn't exist right now */
+  exists: boolean
+}
+
+export type AssetSort = 'newest' | 'oldest' | 'name'
+
+export interface AssetSearch {
+  /** Words matched against name, prompt, tags, notes and tool (all words must match) */
+  text?: string
+  kind?: AssetKind
+  /** Only assets in this directory or below it (absolute path) */
+  folder?: string
+  tag?: string
+  /** Linked project id; null = only assets with no project */
+  projectId?: number | null
+  /** Modified on/after this date (YYYY-MM-DD, local) */
+  from?: string
+  /** Modified on/before this date (YYYY-MM-DD, local) */
+  to?: string
+  sort?: AssetSort
+  limit?: number
+  offset?: number
+}
+
+export interface AssetSearchResult {
+  total: number
+  assets: Asset[]
+}
+
+export interface UpdateAssetInput {
+  /** Replaces all tags */
+  tags?: string[]
+  addTags?: string[]
+  removeTags?: string[]
+  prompt?: string
+  tool?: string
+  /** A project-level item id, or null to unlink */
+  projectId?: number | null
+  notes?: string
+}
+
+export interface AssetFolder {
+  dir: string
+  root: string
+  count: number
+}
+
+export interface AssetScanResult {
+  roots: number
+  files: number
+  added: number
+  updated: number
+  removed: number
+  imported: number
+  ms: number
+}
+
+export function assetKindOf(ext: string): AssetKind | null {
+  const e = ext.toLowerCase().replace(/^\./, '')
+  for (const k of ASSET_KINDS) if (ASSET_EXTENSIONS[k].includes(e)) return k
+  return null
+}
+
+/**
+ * The hard block: any path with a folder (or file) segment named "Explicit" (any case) is never
+ * scanned, listed, thumbnailed or indexed. Pure, so the renderer can use it too.
+ */
+export function isBlockedAssetPath(p: string): boolean {
+  return p.split(/[\\/]+/).some((seg) => seg.toLowerCase() === 'explicit')
+}
+
+// ---------- Watch List (new videos from followed YouTube channels) ----------
+
+/** How many watched videos the "Recently watched" list keeps (for Undo). */
+export const WATCH_RECENT_LIMIT = 20
+/** How often the app re-checks the feeds while it's open. */
+export const WATCH_CHECK_INTERVAL_MINUTES = 45
+
+/** A followed YouTube channel. */
+export interface WatchChannel {
+  id: number
+  /** YouTube channel id (UC...) */
+  channelId: string
+  title: string
+  /** What the user added it as (channel or @handle URL) */
+  url: string
+  hideShorts: boolean
+  addedAt: string
+  lastCheckedAt: string | null
+  /** Error from the last check (e.g. offline), cleared by the next successful one */
+  lastError: string | null
+  /** Unwatched videos from this channel (Shorts excluded when hideShorts) */
+  unwatchedCount: number
+  /** A Patreon feed is linked (the private RSS link itself never leaves the main process) */
+  hasPatreon: boolean
+  /** When the Patreon feed was first linked ("starts empty" for Patreon episodes) */
+  patreonAddedAt: string | null
+  patreonLastCheckedAt: string | null
+  patreonLastError: string | null
+  /** 'summarize': new videos are summarized with Claude and go on the Read list */
+  mode: WatchChannelMode
+}
+
+/** Where an episode comes from. YouTube is preferred; Patreon is for Patreon-only shows. */
+export const WATCH_SOURCES = ['youtube', 'patreon'] as const
+export type WatchSource = (typeof WATCH_SOURCES)[number]
+
+/**
+ * The same episode, possibly, on the other source. Only set when the match is unsure (when it's
+ * sure, the Patreon copy is hidden) and the other copy is on the list too.
+ */
+export interface WatchTwin {
+  videoId: string
+  source: WatchSource
+  title: string
+  url: string
+}
+
+/** 'seen' = already out when the channel was added (never listed). */
+export const WATCH_VIDEO_STATUSES = ['seen', 'unwatched', 'watched'] as const
+export type WatchVideoStatus = (typeof WATCH_VIDEO_STATUSES)[number]
+
+export interface WatchVideo {
+  /** YouTube video id, or `patreon:<guid>` for a Patreon episode */
+  videoId: string
+  source: WatchSource
+  /** Patreon: what the feed item carries ('video' / 'audio'), null if no media or YouTube */
+  media: string | null
+  /** Unsure match on the other source (both are listed); see WatchTwin */
+  twin: WatchTwin | null
+  channelId: string
+  channelTitle: string
+  title: string
+  description: string
+  url: string
+  thumbnailUrl: string | null
+  publishedAt: string
+  isShort: boolean
+  status: WatchVideoStatus
+  firstSeenAt: string
+  watchedAt: string | null
+  /** Summary (Summarize channels), or null if the video was never queued for one */
+  summary: WatchSummary | null
+}
+
+export interface WatchList {
+  /** Unwatched videos, newest first (not the Read list's) */
+  unwatched: WatchVideo[]
+  /**
+   * Read list: unread videos of Summarize channels that are summarized, waiting for a summary, or
+   * whose summary failed. Newest first. (No transcript = a normal card in `unwatched`.)
+   */
+  toRead: WatchVideo[]
+  /** Last WATCH_RECENT_LIMIT watched videos, most recently watched first */
+  recentlyWatched: WatchVideo[]
+  /** Last WATCH_RECENT_LIMIT read items of the Read list (for Undo) */
+  recentlyRead: WatchVideo[]
+  channels: WatchChannel[]
+  summaries: WatchSummaryStats
+}
+
+export interface AddWatchChannelInput {
+  channelId: string
+  title: string
+  url: string
+  hideShorts?: boolean
+}
+
+/** Result of checking every channel's feed. */
+export interface WatchCheckResult {
+  checkedAt: string
+  /** Videos that became unwatched in this check */
+  newVideos: number
+  /** Per-channel failures (e.g. offline); other channels still update */
+  errors: { channelId: string; title: string; error: string }[]
+}
+
+// ---- Calendar (read-only Google Calendar / iCal feeds; see src/shared/calendar) ----
+
+/** Time zone calendar events are shown in (Matt's): dates and HH:MM times are in this zone. */
+export const CALENDAR_TIME_ZONE = 'America/Los_Angeles'
+
+/**
+ * A configured iCal feed as the UI and MCP see it. The feed's address is a secret and never
+ * leaves the main process / MCP server: only `urlHint` (host and file name) is exposed.
+ */
+export interface CalendarSource {
+  id: string
+  name: string
+  /** e.g. "calendar.google.com/…/basic.ics" — the secret part is hidden */
+  urlHint: string
+  /** Last successful download (ISO), or null if it never worked */
+  lastFetchedAt: string | null
+  /** Last download attempt (ISO) */
+  lastAttemptAt: string | null
+  /** Why the last attempt failed (events then come from the last good copy), or null */
+  lastError: string | null
+}
+
+/** One occurrence of a calendar event (recurring events are expanded into occurrences). */
+export interface CalendarEvent {
+  /** Unique per occurrence */
+  id: string
+  calendarId: string
+  calendarName: string
+  title: string
+  location: string | null
+  description: string | null
+  allDay: boolean
+  /** First day the event covers (YYYY-MM-DD, CALENDAR_TIME_ZONE) */
+  startDate: string
+  /** Last day the event covers, inclusive */
+  endDate: string
+  /** HH:MM in CALENDAR_TIME_ZONE; null for all-day events */
+  startTime: string | null
+  endTime: string | null
+  /** ISO instants for timed events; YYYY-MM-DD for all-day ones (end is exclusive, iCal style) */
+  start: string
+  end: string
+  recurring: boolean
+}
+
+// ---------- Idea Vault (ideas that aren't tasks yet) ----------
+
+export const IDEA_STATUSES = ['raw', 'exploring', 'approved', 'parked'] as const
+export type IdeaStatus = (typeof IDEA_STATUSES)[number]
+
+export const IDEA_STATUS_LABELS: Record<IdeaStatus, string> = {
+  raw: 'Raw',
+  exploring: 'Exploring',
+  approved: 'Approved',
+  parked: 'Parked'
+}
+
+/** Image types an idea can hold (stored in the database, shown as data: URLs). */
+export const IDEA_IMAGE_TYPES = ['image/png', 'image/jpeg', 'image/gif', 'image/webp'] as const
+/** Largest image an idea accepts, in bytes. */
+export const IDEA_IMAGE_MAX_BYTES = 10 * 1024 * 1024
+/** Most images one idea can hold. */
+export const IDEA_IMAGE_MAX_COUNT = 20
+
+export interface Idea {
+  id: number
+  title: string
+  /** Markdown */
+  body: string
+  status: IdeaStatus
+  /** Linked project (a project-level item), or null */
+  projectId: number | null
+  projectTitle: string | null
+  /** Unsorted: waiting in the Inbox to get a project / tags */
+  inbox: boolean
+  /** The task made from it with "Turn into task" (null if none, or that task was deleted) */
+  taskId: number | null
+  taskTitle: string | null
+  taskStatus: Status | null
+  /** Who saved it: 'me' in the app, 'claude' / 'claude-code' over MCP */
+  addedBy: Assignee
+  /** Lower-cased, sorted */
+  tags: string[]
+  imageCount: number
+  createdAt: string
+  updatedAt: string
+}
+
+export interface IdeaImage {
+  id: number
+  ideaId: number
+  name: string
+  mime: string
+  size: number
+  createdAt: string
+  /** data:<mime>;base64,... */
+  dataUrl: string
+}
+
+export interface IdeaQuery {
+  /** Matches title, body and tags (case-insensitive) */
+  text?: string
+  tag?: string
+  /** A project id, or null for ideas without a project */
+  projectId?: number | null
+  status?: IdeaStatus | IdeaStatus[]
+  /** true = only the Inbox, false = only sorted ideas */
+  inbox?: boolean
+  limit?: number
+  offset?: number
+}
+
+export interface IdeaSearchResult {
+  total: number
+  /** Newest first */
+  ideas: Idea[]
+}
+
+export interface CreateIdeaInput {
+  title: string
+  body?: string
+  tags?: string[]
+  projectId?: number | null
+  status?: IdeaStatus
+  /** Default true: new ideas wait in the Inbox to be sorted */
+  inbox?: boolean
+  addedBy?: Assignee
+}
+
+export interface UpdateIdeaInput {
+  title?: string
+  body?: string
+  /** Replaces all tags */
+  tags?: string[]
+  addTags?: string[]
+  removeTags?: string[]
+  projectId?: number | null
+  status?: IdeaStatus
+  inbox?: boolean
+}
+
+/** What an idea looked like before it was sorted out of the Inbox (for Undo). */
+export interface IdeaSortUndo {
+  ideaId: number
+  projectId: number | null
+  status: IdeaStatus
+  tags: string[]
+  inbox: boolean
+}
+
+export interface IdeaToTaskInput {
+  /** The milestone the new task goes under */
+  milestoneId: number
+  /** Default: the idea's title */
+  title?: string
+  priority?: Priority
+  assignee?: Assignee
+}
+
+// ---- Time tracking ----
+
+/** Where a time entry came from: the Start/Stop timer, typed in by hand, or a Clockify import. */
+export const TIME_SOURCES = ['timer', 'manual', 'clockify'] as const
+export type TimeSource = (typeof TIME_SOURCES)[number]
+
+/** Levels a timer can run on (everything but a vision). */
+export const TIMER_LEVELS: readonly Level[] = ['project', 'milestone', 'task', 'microtask']
+
+/** Default focus-session length in minutes (a starting trick, not a deadline; 0 = no limit). */
+export const FOCUS_DEFAULT_MINUTES = 25
+
+export interface TimeEntry {
+  id: number
+  /** The item the time was spent on; null for imported time kept as imported (or a deleted item). */
+  taskId: number | null
+  /** ISO timestamps. endedAt null = the running timer. */
+  startedAt: string
+  endedAt: string | null
+  /** Duration; for the running timer, up to now. */
+  seconds: number
+  note: string
+  source: TimeSource
+  /** Clockify labels of an imported entry */
+  importProject: string | null
+  importClient: string | null
+  importTask: string | null
+}
+
+/** A time entry with its item's title and the titles above it (project first, below the vision). */
+export interface TimeEntryWithPath extends TimeEntry {
+  /** Item title, or a label like "Clockify: <project>" / "(deleted item)" */
+  title: string
+  path: string[]
+}
+
+export interface RunningTimer {
+  entry: TimeEntryWithPath
+  /** The item (null if it was deleted while the timer ran) */
+  task: Task | null
+}
+
+export interface TimeEntryInput {
+  taskId: number
+  startedAt: string
+  endedAt: string
+  note?: string
+}
+
+export interface UpdateTimeEntryInput {
+  taskId?: number
+  startedAt?: string
+  /** Can't be set to null (that would start a second running timer) */
+  endedAt?: string
+  note?: string
+}
+
+export interface TimeEntryFilter {
+  /** Entries on this item and everything under it */
+  underId?: number
+  /** Only entries on exactly this item */
+  taskId?: number
+  /** Local dates (YYYY-MM-DD), inclusive, by start time */
+  from?: string
+  to?: string
+  limit?: number
+}
+
+export const TIME_GROUPS = ['day', 'week', 'month'] as const
+export type TimeGroupBy = (typeof TIME_GROUPS)[number]
+
+export interface TimeReportQuery {
+  /** Local dates (YYYY-MM-DD), inclusive. An entry counts on the day it started. */
+  from: string
+  to: string
+  /** Only this project (and its items); imported entries kept as imported are left out */
+  projectId?: number | null
+  groupBy?: TimeGroupBy
+}
+
+export interface TimeBucket {
+  /** First day of the bucket: the date, the Monday of the week, or the 1st of the month */
+  start: string
+  seconds: number
+}
+
+export interface TimeReportRow {
+  /** 'task:<id>' or 'import:<clockify project>' */
+  key: string
+  taskId: number | null
+  title: string
+  /** null for imported (unmapped) time */
+  level: Level | null
+  /** 0 = project (or imported group) */
+  depth: number
+  /** This row and everything under it */
+  seconds: number
+  /** Time logged directly on this row's item */
+  ownSeconds: number
+}
+
+export interface TimeReport {
+  from: string
+  to: string
+  groupBy: TimeGroupBy
+  projectId: number | null
+  totalSeconds: number
+  entryCount: number
+  /** Every bucket in the range, empty ones included, oldest first */
+  buckets: TimeBucket[]
+  /** project › milestone › task … in tree order, then imported groups */
+  rows: TimeReportRow[]
+}
+
+/** Time tracked this week (Monday to today) — for the Today screen and Claude. */
+export interface WeekTime {
+  weekStart: string
+  today: string
+  totalSeconds: number
+  todaySeconds: number
+  /** Per project (or Clockify project when kept as imported), most first */
+  byProject: { projectId: number | null; title: string; seconds: number }[]
+}
+
+/** One Clockify project found in an export, for the mapping screen. */
+export interface ClockifyProjectSummary {
+  name: string
+  client: string
+  entryCount: number
+  seconds: number
+  /** A Forge Desk project with the same title, if any */
+  suggestedProjectId: number | null
+}
+
+export interface ClockifyPreview {
+  fileName: string
+  entryCount: number
+  totalSeconds: number
+  /** Local dates of the first and last entry */
+  from: string | null
+  to: string | null
+  projects: ClockifyProjectSummary[]
+  /** Rows that couldn't be read, etc. */
+  warnings: string[]
+  /** Entries already imported earlier (same start, end, project and description) */
+  alreadyImported: number
+}
+
+/** Clockify project name → Forge Desk project id, or null to keep it as imported. */
+export type ClockifyMapping = Record<string, number | null>
+
+export interface ClockifyImportResult {
+  imported: number
+  /** Already imported earlier */
+  skipped: number
+  /** Matched to a milestone/task under the mapped project by the Clockify task name */
+  matchedItems: number
+  keptAsImported: number
+}
+
+/** "1h 05m", "25m", "40s" */
+export function formatDuration(seconds: number): string {
+  const s = Math.max(0, Math.round(seconds))
+  if (s < 60) return `${s}s`
+  const h = Math.floor(s / 3600)
+  const m = Math.floor((s % 3600) / 60)
+  return h > 0 ? `${h}h ${String(m).padStart(2, '0')}m` : `${m}m`
+}
+
+/** "1:05:09" (timer display) */
+export function formatClock(seconds: number): string {
+  const s = Math.max(0, Math.floor(seconds))
+  const h = Math.floor(s / 3600)
+  const m = Math.floor((s % 3600) / 60)
+  const sec = s % 60
+  const mm = String(m).padStart(2, '0')
+  const ss = String(sec).padStart(2, '0')
+  return h > 0 ? `${h}:${mm}:${ss}` : `${m}:${ss}`
+}
+
+// ---------- Watch List: "Summarize" channels (Forge #166) ----------
+
+/** 'watch' = videos go on the Watch List; 'summarize' = they are summarized and go on the Read list. */
+export const WATCH_CHANNEL_MODES = ['watch', 'summarize'] as const
+export type WatchChannelMode = (typeof WATCH_CHANNEL_MODES)[number]
+
+/**
+ * pending = waiting (or retrying later); done = summarized; no_transcript = the video has no
+ * captions (it stays a normal Watch List card); failed = gave up after WATCH_SUMMARY_MAX_ATTEMPTS.
+ */
+export const WATCH_SUMMARY_STATUSES = ['pending', 'done', 'no_transcript', 'failed'] as const
+export type WatchSummaryStatus = (typeof WATCH_SUMMARY_STATUSES)[number]
+
+/** Claude models offered for summaries, with list prices (USD per million tokens). */
+export interface SummaryModel {
+  id: string
+  label: string
+  inputPerMTok: number
+  outputPerMTok: number
+  /** Prompts above this many input tokens are billed at the long-context prices below */
+  longContextThreshold?: number
+  longInputPerMTok?: number
+  longOutputPerMTok?: number
+}
+
+export const SUMMARY_MODELS: readonly SummaryModel[] = [
+  {
+    id: 'claude-haiku-5-5',
+    label: 'Claude Haiku 5.5 (fast, lowest cost)',
+    inputPerMTok: 0.1,
+    outputPerMTok: 0.5,
+    longContextThreshold: 100_000,
+    longInputPerMTok: 0.5,
+    longOutputPerMTok: 2.5
+  },
+  { id: 'claude-sonnet-5-5', label: 'Claude Sonnet 5.5 (better, ~20x the cost)', inputPerMTok: 2, outputPerMTok: 10 },
+  { id: 'claude-opus-5-5', label: 'Claude Opus 5.5 (best, ~40x the cost)', inputPerMTok: 4, outputPerMTok: 20 }
+]
+export const DEFAULT_SUMMARY_MODEL = 'claude-haiku-5-5'
+/** Default monthly spending cap for summaries, in USD. */
+export const DEFAULT_SUMMARY_CAP_USD = 5
+/** A summary is tried this many times (with growing waits) before it's marked failed. */
+export const WATCH_SUMMARY_MAX_ATTEMPTS = 6
+
+/** USD cost of one API call, from the model's list prices. Unknown models are priced like Opus. */
+export function summaryCost(modelId: string, inputTokens: number, outputTokens: number): number {
+  const m = SUMMARY_MODELS.find((x) => x.id === modelId) ?? SUMMARY_MODELS[SUMMARY_MODELS.length - 1]
+  const long = m.longContextThreshold !== undefined && inputTokens > m.longContextThreshold
+  const inP = long ? (m.longInputPerMTok ?? m.inputPerMTok) : m.inputPerMTok
+  const outP = long ? (m.longOutputPerMTok ?? m.outputPerMTok) : m.outputPerMTok
+  return (inputTokens * inP + outputTokens * outP) / 1_000_000
+}
+
+/** A notable moment in a summarized video; `url` opens the video at that point. */
+export interface WatchMoment {
+  seconds: number
+  label: string
+  url: string
+}
+
+export interface WatchSummary {
+  status: WatchSummaryStatus
+  /** 2–3 sentence TL;DR (done only) */
+  tldr: string | null
+  keyPoints: string[]
+  moments: WatchMoment[]
+  /** Video length in seconds, when known */
+  durationSeconds: number | null
+  /** Where the transcript came from: 'yt-dlp' or 'youtube' (the watch page's caption track) */
+  transcriptSource: string | null
+  model: string | null
+  /** What this summary cost (all its API calls, incl. failed attempts) */
+  costUsd: number
+  attempts: number
+  /** Why the last attempt failed (pending = will retry; failed = gave up) */
+  lastError: string | null
+  nextAttemptAt: string | null
+  queuedAt: string
+  summarizedAt: string | null
+}
+
+/** Summary settings + this month's spending (stored in the DB; the API key never is). */
+export interface WatchSummaryStats {
+  model: string
+  monthlyCapUsd: number
+  /** Local calendar month, YYYY-MM */
+  month: string
+  monthSpentUsd: number
+  monthSummaries: number
+  /** Average cost of a finished summary (this month, else all time), null if none yet */
+  avgCostPerSummaryUsd: number | null
+  /** The cap stopped summarizing this month (cleared by raising the cap or a new month) */
+  capReached: boolean
+  /** Videos waiting to be summarized (incl. ones retrying later) */
+  pending: number
 }

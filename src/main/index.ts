@@ -1,32 +1,254 @@
-import { app, BrowserWindow, ipcMain, shell } from 'electron'
-import { join } from 'node:path'
+import { app, BrowserWindow, dialog, ipcMain, shell } from 'electron'
+import { readFile } from 'node:fs/promises'
+import { basename } from 'node:path'
+import { writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
 import {
+  AssetRepository,
+  CountdownRepository,
   TaskRepository,
+  WatchRepository,
+  FileWatchSecrets,
+  IdeaRepository,
+  type CreateIdeaInput,
+  type IdeaQuery,
+  type IdeaSortUndo,
+  type IdeaStatus,
+  type IdeaToTaskInput,
+  type UpdateIdeaInput,
+  TimeRepository,
+  parseClockifyFile,
+  type ClockifyEntry,
+  type ClockifyMapping,
+  type TimeEntryFilter,
+  type TimeEntryInput,
+  type TimeReportQuery,
+  type UpdateTimeEntryInput,
+  WatchSummarizer,
+  WindowsCredentialStore,
+  findYtDlp,
+  WATCH_CHECK_INTERVAL_MINUTES,
+  type ApiKeyStore,
+  type WatchChannelMode,
+  type WatchCheckResult,
   type CreateTaskInput,
   type Assignee,
   type TreeOptions,
   type UpdateTaskInput,
+  type CreateCountdownInput,
+  type UpdateCountdownInput,
   dataVersion,
   defaultDbPath,
   openDatabase
 } from '../shared/db/index.ts'
-import { CHANNELS, type IpcResult } from '../preload/api'
+import { WebsiteTaskboardService, type WebsiteConfig } from '../shared/website/index.ts'
+import { CALENDAR_REFRESH_MS, CalendarService } from '../shared/calendar/index.ts'
+import {
+  DpapiCredentialStore,
+  EMAIL_REFRESH_MINUTES,
+  EmailService,
+  type EmailAccountInput,
+  type EmailSyncResult
+} from '../shared/email/index.ts'
+import {
+  MoneyService,
+  getMoneyAiAccess,
+  setMoneyAiAccess,
+  type CsvImportTarget,
+  type ManualAccountInput,
+  type RuleMatch,
+  type CategoryKind,
+  type SortUndo,
+  type TransactionQuery,
+  type UpdateAccountInput
+} from '../shared/money/index.ts'
+import { ReviewService } from '../shared/review/index.ts'
+import { BriefService } from '../shared/brief/index.ts'
+import { AnthropicSummaryClient, validateApiKey } from '../shared/db/watch-anthropic.ts'
+import { CHANNELS, type IpcResult, type WatchSummarizerStatus } from '../preload/api'
+import { registerAssetScheme, setupAssets } from './assets'
 // Multi-size .ico (16-256px) used for the window and taskbar; `?asset` copies it next to the
 // bundled main process so the path works in dev and in a packaged app.
 import appIcon from '../../build/icon.ico?asset'
 
 let db: DatabaseSync
 let repo: TaskRepository
+let watch: WatchRepository
+let calendars: CalendarService
+let countdowns: CountdownRepository
+let ideas: IdeaRepository
+let time: TimeRepository
+/** Entries read by the last Clockify file pick, waiting for the mapping screen to finish. */
+let pendingClockify: ClockifyEntry[] | null = null
 let mainWindow: BrowserWindow | null = null
+let website: WebsiteTaskboardService
+let email: EmailService
+// Money data: separate encrypted file + Windows Credential Manager (see src/shared/money).
+const money = new MoneyService()
+let review: ReviewService
+let brief: BriefService
+let summarizer: WatchSummarizer
+// The Anthropic API key lives in Windows Credential Manager; it's read once and kept only in this
+// process's memory (undefined = not read yet). It never goes to the renderer, the DB or a log.
+let keyStore: ApiKeyStore
+let apiKey: string | null | undefined
+let hasYtDlp = false
 
-function handle<A extends unknown[], T>(channel: string, fn: (...args: A) => T): void {
-  ipcMain.handle(channel, (_event, ...args): IpcResult<T> => {
+// The forge-asset:// scheme (asset files + thumbnails) must be registered before 'ready'.
+registerAssetScheme()
+
+function handle<A extends unknown[], T>(channel: string, fn: (...args: A) => T | Promise<T>): void {
+  ipcMain.handle(channel, async (_event, ...args): Promise<IpcResult<T>> => {
     try {
-      return { ok: true, data: fn(...(args as A)) }
+      return { ok: true, data: await fn(...(args as A)) }
     } catch (err) {
       return { ok: false, error: err instanceof Error ? err.message : String(err) }
     }
+  })
+}
+
+// ---- Watch List feed checks: every WATCH_CHECK_INTERVAL_MINUTES, and on demand (app start, Check now) ----
+let checking: Promise<WatchCheckResult> | null = null
+
+/** One check at a time; a request while one runs gets that run's result. Summaries start after it. */
+function checkWatchFeeds(): Promise<WatchCheckResult> {
+  checking ??= watch
+    .checkFeeds()
+    .then((r) => {
+      runSummaries()
+      return r
+    })
+    .finally(() => {
+      checking = null
+      // This connection's own writes don't bump data_version, so tell the renderer directly.
+      mainWindow?.webContents.send(CHANNELS.dbChanged)
+    })
+  return checking
+}
+
+async function loadApiKey(): Promise<string | null> {
+  if (apiKey !== undefined) return apiKey
+  try {
+    apiKey = await keyStore.get()
+  } catch (err) {
+    console.error('[watch] reading the API key from Credential Manager failed:', err instanceof Error ? err.message : err)
+    return null // not cached: try again next run
+  }
+  return apiKey
+}
+
+function summarizerStatus(): WatchSummarizerStatus {
+  return { ...summarizer.status(), hasApiKey: Boolean(apiKey), hasYtDlp }
+}
+
+function pushSummarizer(): void {
+  mainWindow?.webContents.send(CHANNELS.watchSummarizerChanged, summarizerStatus())
+  mainWindow?.webContents.send(CHANNELS.dbChanged)
+}
+
+/** Work through due summaries in the background (never awaited by a check or the UI). */
+function runSummaries(): void {
+  summarizer.run().catch((err) => console.error('[watch] summaries failed:', err instanceof Error ? err.message : err))
+}
+
+function scheduleWatchChecks(): void {
+  const runCheck = (): void => {
+    checkWatchFeeds().catch((err) => console.error('[watch] check failed:', err))
+  }
+  // The first check comes from the renderer once it has loaded (so it can't miss the result).
+  setInterval(runCheck, WATCH_CHECK_INTERVAL_MINUTES * 60_000)
+  // Failed summaries retry after 10 min, 30 min, …: look for due ones more often than feed checks.
+  setInterval(runSummaries, 10 * 60_000)
+}
+
+// ---- Email (read-only Gmail): sync on start (asked by the renderer) and every EMAIL_REFRESH_MINUTES ----
+let emailSyncing: Promise<EmailSyncResult> | null = null
+
+function syncEmail(): Promise<EmailSyncResult> {
+  emailSyncing ??= email.sync().finally(() => {
+    emailSyncing = null
+    mainWindow?.webContents.send(CHANNELS.dbChanged)
+  })
+  return emailSyncing
+}
+
+function scheduleEmailSync(): void {
+  setInterval(() => {
+    syncEmail().catch((err) => console.error('[email] sync failed:', err instanceof Error ? err.message : err))
+  }, EMAIL_REFRESH_MINUTES * 60_000)
+}
+
+// ---- Money ----
+const MONEY_AUTO_CHECK_MS = 30 * 60_000
+
+function moneyChanged(): void {
+  mainWindow?.webContents.send(CHANNELS.moneyChanged)
+}
+
+/** IPC for a money call that changes data: tells the renderer to reload afterwards. */
+function moneyWrite<A extends unknown[], T>(channel: string, fn: (...args: A) => T | Promise<T>): void {
+  handle(channel, async (...args: A) => {
+    try {
+      return await fn(...args)
+    } finally {
+      moneyChanged()
+    }
+  })
+}
+
+function scheduleMoneyRefresh(): void {
+  const tick = (): void => {
+    // Only once Money has been set up, so a fresh install never touches Credential Manager.
+    if (!money.hasData()) return
+    void money.autoRefreshIfDue().then((r) => r && moneyChanged())
+  }
+  setTimeout(tick, 15_000)
+  setInterval(tick, MONEY_AUTO_CHECK_MS)
+}
+
+function registerMoneyIpc(): void {
+  const repo = (): ReturnType<MoneyService['open']> => money.open()
+  handle(CHANNELS.moneyOverview, () => money.overview(getMoneyAiAccess(db)))
+  handle(CHANNELS.moneyCheck, () => money.check())
+  handle(CHANNELS.moneyTransactions, async (q?: TransactionQuery) => (await repo()).queryTransactions(q))
+  handle(CHANNELS.moneySpending, async (month?: string) => (await repo()).monthlySpending(month))
+  handle(CHANNELS.moneySortGroups, async () => (await repo()).sortGroups())
+  handle(CHANNELS.moneyRules, async () => (await repo()).listRules())
+  moneyWrite(CHANNELS.moneySetCategory, async (id: string, categoryId: number | null, learn?: boolean) =>
+    (await repo()).setTransactionCategory(id, categoryId, { learn })
+  )
+  moneyWrite(CHANNELS.moneySortGroup, async (sourceKey: string, categoryId: number) => (await repo()).sortGroup(sourceKey, categoryId))
+  moneyWrite(CHANNELS.moneyUndoSort, async (undo: SortUndo) => (await repo()).undoSort(undo))
+  moneyWrite(CHANNELS.moneyCreateRule, async (pattern: string, match: RuleMatch, categoryId: number) =>
+    (await repo()).createRule(pattern, match, categoryId)
+  )
+  moneyWrite(CHANNELS.moneyUpdateRule, async (id: number, patch: { pattern?: string; match?: RuleMatch; categoryId?: number }) =>
+    (await repo()).updateRule(id, patch)
+  )
+  moneyWrite(CHANNELS.moneyDeleteRule, async (id: number) => (await repo()).deleteRule(id))
+  moneyWrite(CHANNELS.moneyCreateCategory, async (name: string, kind?: CategoryKind) => (await repo()).createCategory(name, kind))
+  moneyWrite(CHANNELS.moneyUpdateCategory, async (id: number, patch: { name?: string; kind?: CategoryKind; budgetCents?: number | null }) =>
+    (await repo()).updateCategory(id, patch)
+  )
+  moneyWrite(CHANNELS.moneyDeleteCategory, async (id: number) => (await repo()).deleteCategory(id))
+  moneyWrite(CHANNELS.moneyCreateAccount, async (input: ManualAccountInput) => (await repo()).createManualAccount(input))
+  moneyWrite(CHANNELS.moneyUpdateAccount, async (id: number, patch: UpdateAccountInput) => (await repo()).updateAccount(id, patch))
+  moneyWrite(CHANNELS.moneyDeleteAccount, async (id: number) => (await repo()).deleteAccount(id))
+  moneyWrite(CHANNELS.moneyConnect, (token: string) => money.connect(token))
+  moneyWrite(CHANNELS.moneyDisconnect, () => money.disconnect())
+  moneyWrite(CHANNELS.moneyRefresh, () => money.refresh())
+  moneyWrite(CHANNELS.moneyReset, () => money.reset())
+  moneyWrite(CHANNELS.moneySetAiAccess, (on: boolean) => setMoneyAiAccess(db, on))
+  moneyWrite(CHANNELS.moneyImportCsv, async (target: CsvImportTarget) => {
+    const opts = {
+      title: 'Import bank CSV',
+      properties: ['openFile' as const],
+      filters: [{ name: 'CSV', extensions: ['csv'] }]
+    }
+    const pick = mainWindow ? await dialog.showOpenDialog(mainWindow, opts) : await dialog.showOpenDialog(opts)
+    if (pick.canceled || !pick.filePaths[0]) return null
+    return money.importCsv(await readFile(pick.filePaths[0], 'utf8'), target)
   })
 }
 
@@ -34,6 +256,7 @@ function registerIpc(dbPath: string): void {
   handle(CHANNELS.getTree, (opts?: TreeOptions) => repo.getTree(opts))
   handle(CHANNELS.getToday, (today?: string) => repo.getToday(today))
   handle(CHANNELS.getAncestors, (id: number) => repo.getAncestors(id))
+  handle(CHANNELS.getWeeklyRecap, (date?: string) => repo.getWeeklyRecap(date))
   handle(CHANNELS.createTask, (input: CreateTaskInput) => repo.createTask(input))
   handle(CHANNELS.updateTask, (id: number, patch: UpdateTaskInput) => repo.updateTask(id, patch))
   handle(CHANNELS.moveTask, (id: number, parentId: number | null, index?: number) =>
@@ -50,6 +273,190 @@ function registerIpc(dbPath: string): void {
   handle(CHANNELS.deleteTask, (id: number) => repo.deleteTask(id))
   handle(CHANNELS.dbPath, () => dbPath)
   handle(CHANNELS.getQueueStatus, () => repo.getQueueStatus())
+  // Website taskboard (read-only, from Supabase): the main process does the fetching and caching.
+  handle(CHANNELS.getWebsiteConfig, () => website.getConfig())
+  handle(CHANNELS.saveWebsiteConfig, (input: WebsiteConfig) => website.saveConfig(input))
+  handle(CHANNELS.getWebsiteTaskboard, (refresh?: boolean) => website.getTaskboard({ refresh }))
+  handle(CHANNELS.getWatchList, () => watch.getWatchList())
+  handle(CHANNELS.markWatched, (videoId: string) => watch.markWatched([videoId])[0])
+  handle(CHANNELS.markUnwatched, (videoId: string) => watch.markUnwatched(videoId))
+  handle(CHANNELS.removeWatchChannel, (channelId: string) => watch.removeChannel(channelId))
+  handle(CHANNELS.setWatchHideShorts, (channelId: string, hide: boolean) => watch.setHideShorts(channelId, hide))
+  handle(CHANNELS.addWatchChannel, (input: string, hideShorts: boolean) =>
+    watch.addChannelFromInput(input, { hideShorts })
+  )
+  handle(CHANNELS.checkWatchFeeds, () => checkWatchFeeds())
+  // Time tracking
+  handle(CHANNELS.timeRunning, () => time.getRunning())
+  handle(CHANNELS.timeStart, (taskId: number) => time.startTimer(taskId))
+  handle(CHANNELS.timeStop, () => time.stopTimer())
+  handle(CHANNELS.timeEntries, (filter?: TimeEntryFilter) => time.listEntries(filter))
+  handle(CHANNELS.timeAddEntry, (input: TimeEntryInput) => time.addEntry(input))
+  handle(CHANNELS.timeUpdateEntry, (id: number, patch: UpdateTimeEntryInput) => time.updateEntry(id, patch))
+  handle(CHANNELS.timeDeleteEntry, (id: number) => time.deleteEntry(id))
+  handle(CHANNELS.timeReport, (query: TimeReportQuery) => time.getReport(query))
+  handle(CHANNELS.timeWeek, (today?: string) => time.getWeekTime(today))
+  handle(CHANNELS.timeExportCsv, async (query: TimeReportQuery) => {
+    const csv = time.reportCsv(query)
+    const res = await dialog.showSaveDialog(mainWindow!, {
+      title: 'Export time report',
+      defaultPath: `forge-desk-time-${query.from}-to-${query.to}.csv`,
+      filters: [{ name: 'CSV', extensions: ['csv'] }]
+    })
+    if (res.canceled || !res.filePath) return null
+    // BOM so Excel reads the UTF-8 (› in paths, accents) correctly.
+    writeFileSync(res.filePath, String.fromCharCode(0xfeff) + csv, 'utf8')
+    return res.filePath
+  })
+  handle(CHANNELS.timePickClockify, async () => {
+    const res = await dialog.showOpenDialog(mainWindow!, {
+      title: 'Import a Clockify Detailed report',
+      properties: ['openFile'],
+      filters: [{ name: 'Clockify export (CSV or Excel)', extensions: ['csv', 'xlsx'] }]
+    })
+    if (res.canceled || !res.filePaths[0]) return null
+    const parsed = parseClockifyFile(res.filePaths[0])
+    if (parsed.entries.length === 0) {
+      throw new Error(`No time entries found in ${basename(res.filePaths[0])}. ${parsed.warnings.slice(0, 3).join('; ')}`)
+    }
+    pendingClockify = parsed.entries
+    return time.previewClockify(basename(res.filePaths[0]), parsed.entries, parsed.warnings.slice(0, 20))
+  })
+  handle(CHANNELS.timeImportClockify, (mapping: ClockifyMapping) => {
+    if (!pendingClockify) throw new Error('Pick the Clockify file again')
+    const result = time.importClockify(pendingClockify, mapping)
+    pendingClockify = null
+    return result
+  })
+  // Idea Vault
+  handle(CHANNELS.ideasSearch, (q?: IdeaQuery) => ideas.search(q))
+  handle(CHANNELS.ideasGet, (id: number) => ideas.getIdea(id))
+  handle(CHANNELS.ideasInbox, () => ideas.inboxQueue())
+  handle(CHANNELS.ideasCounts, () => ideas.counts())
+  handle(CHANNELS.ideasTags, () => ideas.listTags())
+  handle(CHANNELS.ideasCreate, (input: CreateIdeaInput) => ideas.createIdea({ ...input, addedBy: 'me' }))
+  handle(CHANNELS.ideasUpdate, (id: number, patch: UpdateIdeaInput) => ideas.updateIdea(id, patch))
+  handle(CHANNELS.ideasFile, (id: number, choice: { projectId: number | null; tags: string[]; status?: IdeaStatus }) =>
+    ideas.fileIdea(id, choice).undo
+  )
+  handle(CHANNELS.ideasUndoSort, (undo: IdeaSortUndo) => ideas.undoSort(undo))
+  handle(CHANNELS.ideasDelete, (id: number) => ideas.deleteIdea(id))
+  handle(CHANNELS.ideasImages, (ideaId: number) => ideas.listImages(ideaId))
+  handle(CHANNELS.ideasAddImage, (ideaId: number, name: string, dataUrl: string) => ideas.addImage(ideaId, name, dataUrl))
+  handle(CHANNELS.ideasRemoveImage, (imageId: number) => ideas.removeImage(imageId))
+  handle(CHANNELS.ideasToTask, (ideaId: number, input: IdeaToTaskInput) => ideas.turnIntoTask(repo, ideaId, input, 'me'))
+  handle(CHANNELS.getCountdowns, (today?: string) => countdowns.getStatuses(today))
+  handle(CHANNELS.createCountdown, (input: CreateCountdownInput) => countdowns.create(input))
+  handle(CHANNELS.updateCountdown, (id: number, patch: UpdateCountdownInput) => countdowns.update(id, patch))
+  handle(CHANNELS.deleteCountdown, (id: number) => countdowns.delete(id))
+  // Brief ("Since you were last here"): cards built in src/shared/brief, last visit kept in app_settings.
+  handle(CHANNELS.getBrief, (lastSeenAt?: string | null) => brief.getBrief({ lastSeenAt }))
+  handle(CHANNELS.markBriefSeen, () => brief.markSeen())
+  // Review & Merge. Writes from this connection don't bump data_version, so tell the renderer.
+  const changed = <T>(out: T): T => {
+    mainWindow?.webContents.send(CHANNELS.dbChanged)
+    return out
+  }
+  handle(CHANNELS.reviewList, () => review.listItems())
+  handle(CHANNELS.reviewStatus, (id: number) => review.status(id))
+  handle(CHANNELS.reviewDiff, (id: number) => review.diff(id))
+  handle(CHANNELS.reviewPlan, (id: number) => review.planMerge(id))
+  handle(CHANNELS.reviewMerge, async (id: number, tip: string) => changed(await review.merge(id, tip)))
+  handle(CHANNELS.reviewUndoMerge, (id: number, commit: string) => changed(review.undoMerge(id, commit)))
+  handle(CHANNELS.reviewRunFollowUp, async (id: number, command: string) => changed(await review.runFollowUp(id, command)))
+  handle(CHANNELS.reviewRequestConflictFix, (id: number, conflicts: string[]) =>
+    changed(review.requestConflictFix(id, conflicts))
+  )
+  handle(CHANNELS.reviewSendBack, (id: number, note: string) => changed(review.sendBack(id, note)))
+  handle(CHANNELS.reviewMarkDone, (id: number) => changed(review.markDone(id)))
+  // The link only travels renderer -> main; it is never sent back or logged.
+  handle(CHANNELS.setWatchPatreon, (channelId: string, url: string) => watch.setPatreonFeed(channelId, url))
+  handle(CHANNELS.removeWatchPatreon, (channelId: string) => watch.removePatreonFeed(channelId))
+  handle(CHANNELS.setWatchChannelMode, (channelId: string, mode: WatchChannelMode) => {
+    const ch = watch.setChannelMode(channelId, mode)
+    runSummaries()
+    return ch
+  })
+  handle(CHANNELS.getWatchSummarizer, async () => {
+    await loadApiKey()
+    return summarizerStatus()
+  })
+  // The key only travels renderer -> main; it is verified, saved to Credential Manager, never sent back.
+  handle(CHANNELS.setAnthropicKey, async (raw: string) => {
+    const key = validateApiKey(raw)
+    await new AnthropicSummaryClient(key).verify(watch.getSummaryStats().model)
+    await keyStore.set(key)
+    apiKey = key
+    runSummaries()
+    return summarizerStatus()
+  })
+  handle(CHANNELS.removeAnthropicKey, async () => {
+    await keyStore.delete()
+    apiKey = null
+    return summarizerStatus()
+  })
+  handle(CHANNELS.setWatchSummarySettings, (patch: { model?: string; monthlyCapUsd?: number }) => {
+    const stats = watch.setSummarySettings(patch)
+    runSummaries()
+    return stats
+  })
+  handle(CHANNELS.retryWatchSummary, (videoId: string) => {
+    const v = watch.retrySummary(videoId)
+    runSummaries()
+    return v
+  })
+  handle(CHANNELS.runWatchSummaries, () => {
+    runSummaries()
+    return summarizerStatus()
+  })
+  // Email: read-only Gmail. Credentials stay in the main process (DPAPI); only the address goes out.
+  handle(CHANNELS.emailList, () => email.getList())
+  handle(CHANNELS.emailGet, (id: string) => email.getMessage(id))
+  handle(CHANNELS.emailSync, () => syncEmail())
+  handle(CHANNELS.emailTestAccount, (input: EmailAccountInput) => email.testAccount(input))
+  handle(CHANNELS.emailSaveAccount, async (input: EmailAccountInput) => {
+    const out = await email.saveAccount(input)
+    void syncEmail().catch(() => undefined)
+    return out
+  })
+  handle(CHANNELS.emailRemoveAccount, async () => {
+    await email.removeAccount()
+    mainWindow?.webContents.send(CHANNELS.dbChanged)
+  })
+  handle(CHANNELS.getCalendarEvents, (from: string, to?: string) => calendars.getEvents(from, to))
+  handle(CHANNELS.listCalendars, () => calendars.listSources())
+  handle(CHANNELS.addCalendar, async (name: string, url: string) => {
+    calendars.addSource(name, url)
+    return refreshCalendars(true)
+  })
+  handle(CHANNELS.renameCalendar, (id: string, name: string) => {
+    calendars.renameSource(id, name)
+    notifyCalendarChanged()
+    return calendars.listSources()
+  })
+  handle(CHANNELS.removeCalendar, (id: string) => {
+    calendars.removeSource(id)
+    notifyCalendarChanged()
+    return calendars.listSources()
+  })
+  handle(CHANNELS.refreshCalendars, () => refreshCalendars(true))
+}
+
+function notifyCalendarChanged(): void {
+  mainWindow?.webContents.send(CHANNELS.calendarChanged)
+}
+
+/** Re-download calendar feeds (read-only; failures keep the cached copy) and tell the renderer. */
+async function refreshCalendars(force: boolean) {
+  const sources = await calendars.refresh({ force, maxAgeMs: CALENDAR_REFRESH_MS - 60_000 })
+  notifyCalendarChanged()
+  return sources
+}
+
+/** Calendar feeds: download on start, then every CALENDAR_REFRESH_MS (20 min). */
+function scheduleCalendarRefresh(): void {
+  void refreshCalendars(true)
+  setInterval(() => void refreshCalendars(false), CALENDAR_REFRESH_MS)
 }
 
 /**
@@ -89,7 +496,8 @@ function createWindow(): void {
   mainWindow.on('ready-to-show', () => mainWindow?.show())
   mainWindow.on('closed', () => (mainWindow = null))
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
-    void shell.openExternal(url)
+    // Links (also from the sandboxed email frame) open in the default browser; web and mail links only.
+    if (/^(https?:|mailto:)/i.test(url)) void shell.openExternal(url)
     return { action: 'deny' }
   })
 
@@ -100,14 +508,61 @@ function createWindow(): void {
   }
 }
 
+function defaultThumbBase(): string {
+  return join(app.getPath('appData'), 'ForgeDesk', 'forge-desk.db')
+}
+
 app.whenReady().then(() => {
   app.setAppUserModelId('com.forgedesk.app')
   const dbPath = defaultDbPath()
   db = openDatabase(dbPath)
   repo = new TaskRepository(db)
+  website = new WebsiteTaskboardService()
+  // The Patreon RSS link is a secret: kept in watch-secrets.json next to the DB, never in the DB.
+  watch = new WatchRepository(db, { secrets: new FileWatchSecrets(dirname(dbPath === ':memory:' ? defaultThumbBase() : dbPath)) })
+  calendars = new CalendarService()
+  email = new EmailService(db, { credentials: new DpapiCredentialStore() })
+  review = new ReviewService(repo)
+  countdowns = new CountdownRepository(db, repo)
+  ideas = new IdeaRepository(db)
+  time = new TimeRepository(db)
+  // The Brief reads every feature (each source optional; Money respects "Hide amounts" in the UI).
+  brief = new BriefService(db, {
+    tasks: repo,
+    watch,
+    website,
+    calendar: calendars,
+    email,
+    money,
+    countdowns,
+    time,
+    ideas
+  })
+  keyStore = new WindowsCredentialStore()
+  summarizer = new WatchSummarizer({
+    repo: watch,
+    getClient: async () => {
+      const key = await loadApiKey()
+      return key ? new AnthropicSummaryClient(key) : null
+    },
+    onProgress: pushSummarizer
+  })
+  void findYtDlp().then((r) => (hasYtDlp = r !== null))
   registerIpc(dbPath)
+  registerMoneyIpc()
+  setupAssets({
+    assets: new AssetRepository(db),
+    tasks: repo,
+    thumbsDir: join(dirname(dbPath === ':memory:' ? defaultThumbBase() : dbPath), 'thumbs'),
+    getWindow: () => mainWindow,
+    handle
+  })
   watchExternalChanges()
   createWindow()
+  scheduleWatchChecks()
+  scheduleCalendarRefresh()
+  scheduleEmailSync()
+  scheduleMoneyRefresh()
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow()

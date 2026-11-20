@@ -1,45 +1,53 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { toLocalDateString } from '@shared/db/dates.ts'
 import { ForgeContext, useForgeData } from './store'
-import { Sidebar, type View } from './components/Sidebar'
+import { Sidebar, VIEWS, type View } from './components/Sidebar'
 import { TasksView } from './views/TasksView'
 import { TodayView } from './views/TodayView'
 import { CompletedView } from './views/CompletedView'
-import { ancestorIds, countCompleted, indexTree } from './lib'
+import { BoardView } from './views/BoardView'
+import { TimelineView } from './views/TimelineView'
+import { AssetsView } from './views/AssetsView'
+import { WebsiteView } from './views/WebsiteView'
+import { WatchView } from './views/WatchView'
+import { SettingsView } from './views/SettingsView'
+import { EmailView } from './views/EmailView'
+import { MoneyView } from './views/MoneyView'
+import { useMoneyCheck } from './money'
+import { ReviewView } from './views/ReviewView'
+import { BriefView } from './views/BriefView'
+import { RecapView } from './views/RecapView'
+import { CountdownView } from './views/CountdownView'
+import { IdeasView } from './views/IdeasView'
+import { TimeView } from './views/TimeView'
+import { FocusView } from './views/FocusView'
+import { ancestorIds, countCompleted, indexTree, loadPref, savePref } from './lib'
 import type { AddTarget } from './components/TaskTree'
 
 export type ExpandedUpdate = Set<number> | ((prev: Set<number>) => Set<number>)
 
-// Per-machine UI conveniences only; all real data lives in SQLite.
-function loadPref<T>(key: string, fallback: T): T {
-  try {
-    const raw = localStorage.getItem(`forge:${key}`)
-    return raw ? (JSON.parse(raw) as T) : fallback
-  } catch {
-    return fallback
-  }
-}
-function savePref(key: string, value: unknown): void {
-  try {
-    localStorage.setItem(`forge:${key}`, JSON.stringify(value))
-  } catch {
-    /* ignore */
-  }
-}
-
 export default function App(): React.JSX.Element {
   const forge = useForgeData()
-  const [view, setView] = useState<View>(() => loadPref<View>('view', 'today'))
+  const moneyCheck = useMoneyCheck()
+  // The Brief is the landing page: the app always opens on it.
+  const [view, setView] = useState<View>('brief')
   const [expanded, setExpandedState] = useState<Set<number>>(() => new Set(loadPref<number[]>('expanded', [])))
   const [selectedId, setSelectedId] = useState<number | null>(null)
   const [addTarget, setAddTarget] = useState<AddTarget>(null)
   const firstLoad = useRef(true)
+  // Focus mode is a full-window overlay over the current page (remembered across restarts).
+  const [focus, setFocusState] = useState<boolean>(() => loadPref('focus', false))
+  const setFocus = (on: boolean): void => {
+    setFocusState(on)
+    savePref('focus', on)
+  }
 
   const setExpanded = (update: ExpandedUpdate): void => setExpandedState(update)
   useEffect(() => savePref('expanded', [...expanded]), [expanded])
-  const navigate = (v: View): void => {
-    setView(v)
-    savePref('view', v)
+  const navigate = (v: View): void => setView(v)
+  // Brief cards link to pages by id; ignore ids this build doesn't have.
+  const navigateTo = (page: string): void => {
+    if ((VIEWS as readonly string[]).includes(page)) navigate(page as View)
   }
 
   const index = useMemo(() => indexTree(forge.tree), [forge.tree])
@@ -70,6 +78,19 @@ export default function App(): React.JSX.Element {
     navigate('tasks')
   }
 
+  // "Add sub-item" from the Board's or Timeline's detail panel continues in the Tasks tree.
+  const addChildInTasks = (id: number): void => {
+    setExpanded((prev) => {
+      const s = new Set(prev)
+      for (const a of ancestorIds(index, id)) s.add(a)
+      s.add(id)
+      return s
+    })
+    setSelectedId(id)
+    setAddTarget(id)
+    navigate('tasks')
+  }
+
   const today = forge.today?.today ?? toLocalDateString()
   const completedCount = useMemo(() => countCompleted(forge.completed), [forge.completed])
 
@@ -79,17 +100,80 @@ export default function App(): React.JSX.Element {
         <Sidebar
           view={view}
           onNavigate={navigate}
-          counts={{
-            overdue: forge.today?.overdue.length ?? 0,
-            today: forge.today?.dueToday.length ?? 0,
-            completed: completedCount
+          badges={{
+            today: [
+              { count: forge.today?.overdue.length ?? 0, title: 'Overdue', tone: 'danger', alert: true },
+              { count: forge.today?.dueToday.length ?? 0, title: 'Due today', alert: true }
+            ],
+            completed: [{ count: completedCount, title: 'Completed items', tone: 'muted' }],
+            watch: [
+              {
+                count: (forge.watch?.unwatched.length ?? 0) + (forge.watch?.toRead.length ?? 0),
+                title: 'Unwatched videos + summaries to read',
+                alert: true
+              }
+            ],
+            email: [
+              {
+                count: forge.email?.configured
+                  ? (forge.email.categories.find((c) => c.category === 'primary')?.unread ?? 0)
+                  : 0,
+                title: 'Unread in Primary',
+                alert: true
+              }
+            ],
+            money: [
+              {
+                count: moneyCheck?.available ? moneyCheck.uncategorized : 0,
+                title: 'Uncategorized transactions to sort',
+                alert: true
+              }
+            ],
+            review: [{ count: forge.review.length, title: 'Items waiting for your review', alert: true }],
+            ideas: [{ count: forge.ideaInbox, title: 'Unsorted ideas in the Inbox', alert: true }]
           }}
+          onOpenTask={openTask}
+          onFocus={() => setFocus(true)}
         />
         <main className="content">
-          {!forge.loaded ? null : view === 'today' ? (
-            <TodayView onOpenTask={openTask} />
+          {!forge.loaded ? null : view === 'brief' ? (
+            <BriefView onOpenTask={openTask} onNavigate={navigateTo} />
+          ) : view === 'today' ? (
+            <TodayView
+              onOpenTask={openTask}
+              onOpenSettings={() => navigate('settings')}
+              moneyCheck={moneyCheck}
+              onOpenMoney={() => navigate('money')}
+              onOpenCountdown={() => navigate('countdown')}
+            />
           ) : view === 'completed' ? (
             <CompletedView />
+          ) : view === 'board' ? (
+            <BoardView today={today} selectedId={selectedId} onSelect={setSelectedId} onAddChild={addChildInTasks} />
+          ) : view === 'timeline' ? (
+            <TimelineView today={today} selectedId={selectedId} onSelect={setSelectedId} onAddChild={addChildInTasks} />
+          ) : view === 'assets' ? (
+            <AssetsView />
+          ) : view === 'website' ? (
+            <WebsiteView />
+          ) : view === 'watch' ? (
+            <WatchView />
+          ) : view === 'settings' ? (
+            <SettingsView />
+          ) : view === 'email' ? (
+            <EmailView />
+          ) : view === 'money' ? (
+            <MoneyView />
+          ) : view === 'review' ? (
+            <ReviewView onOpenTask={openTask} />
+          ) : view === 'recap' ? (
+            <RecapView />
+          ) : view === 'countdown' ? (
+            <CountdownView today={today} onOpenTask={openTask} />
+          ) : view === 'ideas' ? (
+            <IdeasView onOpenTask={openTask} />
+          ) : view === 'time' ? (
+            <TimeView onOpenTask={openTask} />
           ) : (
             <TasksView
               today={today}
@@ -102,6 +186,7 @@ export default function App(): React.JSX.Element {
             />
           )}
         </main>
+        {focus && forge.loaded && <FocusView onExit={() => setFocus(false)} />}
         {forge.notice && (
           <div
             key={forge.notice.id}

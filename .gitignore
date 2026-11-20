@@ -6,3 +6,9 @@ dist/
 *.db
 *.db-shm
 *.db-wal
+website-config.json
+website-cache.json
+gmail-credentials.dpapi
+gmail-credentials.dpapi.tmp
+watch-secrets.json
+watch-secrets.json.tmp

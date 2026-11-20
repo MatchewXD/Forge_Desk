@@ -13,10 +13,18 @@ import {
   firstOccurrence,
   nextOccurrence,
   toLocalDateString,
+  parseLocalDate,
   normalizeRepoPath,
   QUEUE_STALE_SECONDS,
+  SCHEMA_VERSION,
+  WatchRepository,
   type TaskNode
 } from '../src/shared/db/index.ts'
+import { migrationSql } from '../src/shared/db/schema.ts'
+import { buildBoard, compareBoardCards, listBoardProjects } from '../src/shared/db/board.ts'
+import { buildTimeline, startOfWeek } from '../src/shared/db/timeline.ts'
+import { moreHasAlert, movePinned, parseNavPrefs, resolveNav, setPinned, type NavPageDef } from '../src/shared/db/nav.ts'
+import { recapDayLabel, recapToMarkdown, recapWeekLabel } from '../src/shared/db/recap.ts'
 
 const dir = mkdtempSync(join(tmpdir(), 'forge-desk-'))
 const dbPath = join(dir, 'test.db')
@@ -221,6 +229,119 @@ try {
   )
   assert.deepEqual(repo.listTasks({ underId: p3.id }), [])
 
+  // ---------- daily-minimum goals ("Today's N") ----------
+  {
+    const gv = repo.createTask({ title: 'Goal vision' })
+    const gp = repo.createTask({ parentId: gv.id, title: 'Goal project' })
+    const goal = repo.createTask({ parentId: gp.id, title: 'Visions, line by line' })
+    const gt1 = repo.createTask({ parentId: goal.id, title: 'Line 1' })
+    const a = repo.createTask({ parentId: gt1.id, title: 'a' })
+    const b = repo.createTask({ parentId: gt1.id, title: 'b' })
+    const gt2 = repo.createTask({ parentId: goal.id, title: 'Line 2' })
+    const c = repo.createTask({ parentId: gt2.id, title: 'c' })
+    const l3 = repo.createTask({ parentId: goal.id, title: 'Line 3' })
+    const l4 = repo.createTask({ parentId: goal.id, title: 'Line 4', deadline: today })
+    const rec = repo.createTask({ parentId: goal.id, title: 'Weekly sync', recurrence: 'weekly' })
+    repo.createTask({ parentId: goal.id, title: 'Line 6' })
+    repo.createTask({ parentId: goal.id, title: 'Line 7' })
+    const goalOf = (day: string) => {
+      const g = repo.getToday(day).goals.find((x) => x.goal.id === goal.id)
+      assert.ok(g, 'goal listed')
+      return g
+    }
+
+    // Validation: milestones and tasks only, whole number >= 1, real date
+    assert.throws(() => repo.updateTask(gp.id, { dailyMinimum: 5 }), /Only milestones and tasks/)
+    assert.throws(() => repo.updateTask(a.id, { dailyMinimum: 5 }), /Only milestones and tasks/)
+    assert.throws(() => repo.updateTask(goal.id, { dailyMinimum: 0 }), /whole number/)
+    assert.throws(() => repo.updateTask(goal.id, { dailyMinimum: 2.5 }), /whole number/)
+    assert.throws(() => repo.updateTask(goal.id, { dailyMinimum: 3, finishBy: '2026-02-30' }), /finish-by/)
+    assert.equal(repo.getTask(goal.id)!.dailyMinimum, null)
+    assert.equal(repo.getToday(today).goals.some((g) => g.goal.id === goal.id), false)
+    assert.ok(repo.getToday(today).dueToday.some((t) => t.id === l4.id)) // no goal yet: on Today as usual
+
+    const set = repo.updateTask(goal.id, { dailyMinimum: 3 })
+    assert.equal(set.dailyMinimum, 3)
+    assert.equal(set.finishBy, null)
+    const created = repo.createTask({ parentId: gp.id, title: 'Created with goal', dailyMinimum: 2, finishBy: today })
+    assert.equal(created.dailyMinimum, 2)
+    assert.equal(created.finishBy, today)
+    repo.deleteTask(created.id)
+
+    // Fresh goal: next 3 open leaves in tree order; the recurring task is skipped
+    let g = goalOf(today)
+    assert.deepEqual(g.todayItems.map((t) => t.title), ['a', 'b', 'c'])
+    assert.deepEqual(g.todayItems[0].path, ['Line 1'])
+    assert.equal(g.goal.path.join(' > '), 'Goal vision > Goal project')
+    assert.equal(g.total, 7)
+    assert.equal(g.remaining, 7)
+    assert.equal(g.doneToday, 0)
+    assert.equal(g.metToday, false)
+    assert.equal(g.streak, 0)
+    assert.equal(g.projectedFinish, addDays(today, 2)) // 3 today, 3 tomorrow, 1 the day after
+    assert.equal(g.behind, false)
+    // Items under a goal show only in the goal section, never twice; recurring ones stay
+    const tv = repo.getToday(today)
+    assert.equal([...tv.overdue, ...tv.dueToday, ...tv.upcoming].some((t) => t.id === l4.id), false)
+    assert.ok(tv.dueToday.some((t) => t.id === rec.id))
+
+    // Do more than N today: all done items stay listed, nothing open is added
+    for (const t of [a, b, c, l3]) repo.completeTask(t.id)
+    g = goalOf(today)
+    assert.deepEqual(g.todayItems.map((t) => [t.title, t.status]), [
+      ['a', 'done'], ['b', 'done'], ['c', 'done'], ['Line 3', 'done']
+    ])
+    assert.equal(g.doneToday, 4)
+    assert.equal(g.metToday, true)
+    assert.equal(g.streak, 1)
+    assert.equal(g.remaining, 3)
+    assert.equal(g.projectedFinish, addDays(today, 1))
+
+    // Tomorrow still asks for the next N (no credit carried forward); streak survives until the day ends
+    g = goalOf(addDays(today, 1))
+    assert.deepEqual(g.todayItems.map((t) => t.title), ['Line 4', 'Line 6', 'Line 7'])
+    assert.equal(g.doneToday, 0)
+    assert.equal(g.streak, 1)
+    // Missing days never pile up: still N, streak resets quietly
+    g = goalOf(addDays(today, 4))
+    assert.equal(g.todayItems.length, 3)
+    assert.equal(g.streak, 0)
+
+    // Streak across days (local dates): a, b, c done yesterday, Line 3 today
+    const yesterdayNoon = parseLocalDate(addDays(today, -1))
+    yesterdayNoon.setHours(12)
+    const setDone = db.prepare('UPDATE tasks SET completed_at = ? WHERE id = ?')
+    for (const t of [a, b, c]) setDone.run(yesterdayNoon.toISOString(), t.id)
+    g = goalOf(today)
+    assert.deepEqual(g.todayItems.map((t) => t.title), ['Line 3', 'Line 4', 'Line 6'])
+    assert.equal(g.doneToday, 1)
+    assert.equal(g.metToday, false)
+    assert.equal(g.streak, 1) // yesterday met, today not over yet
+    // 3 remaining, 2 slots today => 1 left for tomorrow
+    assert.equal(g.projectedFinish, addDays(today, 1))
+
+    // finish_by: projection passes it -> behind, with the pace needed (today counts what's done)
+    g = (repo.updateTask(goal.id, { finishBy: today }), goalOf(today))
+    assert.equal(g.finishBy, today)
+    assert.equal(g.behind, true)
+    assert.equal(g.requiredPace, 4) // 1 done + 3 remaining, all today
+    repo.updateTask(goal.id, { finishBy: addDays(today, 5) })
+    g = goalOf(today)
+    assert.equal(g.behind, false)
+    assert.equal(g.requiredPace, null)
+    repo.updateTask(goal.id, { finishBy: addDays(today, -1) })
+    g = goalOf(today)
+    assert.equal(g.behind, true)
+    assert.equal(g.requiredPace, null) // the date has passed
+
+    // Clearing the goal puts dated items back on the regular lists
+    repo.updateTask(goal.id, { dailyMinimum: null, finishBy: null })
+    assert.equal(repo.getToday(today).goals.some((x) => x.goal.id === goal.id), false)
+    assert.ok(repo.getToday(today).dueToday.some((t) => t.id === l4.id))
+    assert.equal(repo.getTask(goal.id)!.finishBy, null)
+    repo.deleteTask(gv.id)
+  }
+
   // ---------- /work-queue ----------
   {
     const qv = repo.createTask({ title: 'Queue vision' })
@@ -256,7 +377,7 @@ try {
     const at = (s: number): Date => new Date(t0.getTime() + s * 1000)
     assert.equal(repo.getQueueStatus(t0).status, 'stopped')
     assert.equal(repo.getQueueStatus(t0).alive, false)
-    assert.throws(() => repo.queueStart(13, { now: t0 }), /at most 12/)
+    assert.throws(() => repo.queueStart(17, { now: t0 }), /at most 16/)
     assert.throws(() => repo.queueStart(0, { now: t0 }), /more than 0/)
     let q = repo.queueStart(4, { now: t0 })
     assert.equal(q.status, 'idle')
@@ -307,6 +428,9 @@ try {
     assert.equal(repo.queueHeartbeat(at(710)).status, 'stopped') // heartbeats don't revive it
     assert.equal(repo.queueStart(0.5, { now: at(720) }).blockedStreak, 0) // fresh start resets
     repo.queueStop('test done', at(730))
+    // A full 16-hour workday session is allowed (QUEUE_MAX_HOURS)
+    assert.equal(repo.queueStart(16, { now: at(731) }).endsAt, new Date(at(731).getTime() + 16 * 3600_000).toISOString())
+    repo.queueStop('test done', at(732))
     // Deleting the current task doesn't break the status
     repo.queueBegin(b4.id, at(740))
     repo.deleteTask(b4.id)
@@ -348,6 +472,396 @@ try {
   mrepo.deleteTask(1) // cascades still work after the rebuild
   assert.equal(mrepo.listCompletions().length, 0)
   migrated.close()
+
+  // ---------- DB shapes left behind by parallel review branches ----------
+  // Migrations 6-14 were each written on a separate review branch, where most of them were numbered
+  // 6 (#142 daily minimums, #63 assets, #144 Watch List) or 9 (#147 email, #151 Patreon, #163
+  // countdowns, #164 Idea Vault, #165 time tracking; #166 = Patreon 9 + summaries 10), and renumbered
+  // 6-14 by the integration branches (Forge #148, #170). A real DB may have been opened with any one of
+  // those branches (its user_version, only that branch's schema); every shape must upgrade to the full
+  // schema, keep its data, and run each seed at most once.
+  {
+    assert.equal(SCHEMA_VERSION, 14)
+    const tableExists = (d: DatabaseSync, name: string): boolean =>
+      d.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name) !== undefined
+    const columnExists = (d: DatabaseSync, table: string, col: string): boolean =>
+      d.prepare('SELECT 1 FROM pragma_table_info(?) WHERE name = ?').get(table, col) !== undefined
+    const base = [6, 7, 8] // claude/integration-2026-11-19 (#148), where every "migration 9" branch started
+    const variants: { name: string; version: number; apply: number[] }[] = [
+      { name: 'v5 (main before the merges; the real DB)', version: 5, apply: [] },
+      { name: 'v6 daily minimums (#142)', version: 6, apply: [6] },
+      { name: 'v6 AI asset library (#63)', version: 6, apply: [7] },
+      { name: 'v6 Watch List (#144)', version: 6, apply: [8] },
+      { name: 'v7 daily minimums + assets', version: 7, apply: [6, 7] },
+      { name: 'v8 first integration branch (#148)', version: 8, apply: base },
+      { name: 'v9 Email (#147)', version: 9, apply: [...base, 9] },
+      { name: 'v9 Watch List Patreon (#151)', version: 9, apply: [...base, 10] },
+      { name: 'v9 Go Public countdown (#163)', version: 9, apply: [...base, 11] },
+      { name: 'v9 Idea Vault (#164)', version: 9, apply: [...base, 12] },
+      { name: 'v9 time tracking (#165)', version: 9, apply: [...base, 13] },
+      { name: 'v10 Watch List summaries (#166, on top of Patreon)', version: 10, apply: [...base, 10, 14] }
+    ]
+    const tables = [
+      'app_settings', 'asset_roots', 'assets', 'asset_tags', 'watch_channels', 'watch_videos',
+      'email_messages', 'email_category_messages', 'email_categories', 'email_sync', 'countdowns',
+      'ideas', 'idea_tags', 'idea_images', 'time_entries', 'watch_summaries', 'watch_api_usage'
+    ]
+    for (const v of variants) {
+      const p = join(dir, `variant-${v.version}-${v.apply.join('-')}.db`)
+      const raw = new DatabaseSync(p)
+      for (let n = 1; n <= 5; n++) raw.exec(migrationSql(n))
+      for (const n of v.apply) raw.exec(migrationSql(n))
+      raw.exec(`PRAGMA user_version = ${v.version}`)
+      raw.exec(`INSERT INTO tasks (id, level, title, created_at, updated_at) VALUES (1, 'vision', 'Kept', 'x', 'x')`)
+      raw.exec(`INSERT INTO tasks (id, parent_id, level, title, created_at, updated_at) VALUES (2, 1, 'project', 'Go Public', 'x', 'x')`)
+      if (v.apply.includes(6)) raw.exec('UPDATE tasks SET daily_minimum = 3 WHERE id = 1')
+      if (v.apply.includes(8)) raw.exec("UPDATE watch_channels SET title = 'Renamed by user'")
+      if (v.apply.includes(12)) raw.exec("INSERT INTO ideas (title, created_at, updated_at) VALUES ('Kept idea', 'x', 'x')")
+      if (v.apply.includes(13)) {
+        raw.exec("INSERT INTO time_entries (task_id, started_at, ended_at, created_at, updated_at) VALUES (2, '2026-11-19T10:00:00.000Z', '2026-11-19T11:00:00.000Z', 'x', 'x')")
+      }
+      if (v.apply.includes(14)) raw.exec("UPDATE watch_channels SET mode = 'summarize'")
+      raw.close()
+
+      for (let open = 0; open < 2; open++) {
+        // second open: nothing left to do, nothing re-run
+        const d = openDatabase(p)
+        try {
+          const ver = (d.prepare('PRAGMA user_version').get() as { user_version: number }).user_version
+          assert.equal(ver, SCHEMA_VERSION, v.name)
+          assert.ok(columnExists(d, 'tasks', 'daily_minimum') && columnExists(d, 'tasks', 'finish_by'), v.name)
+          assert.ok(columnExists(d, 'watch_channels', 'patreon_added_at') && columnExists(d, 'watch_videos', 'source'), v.name)
+          assert.ok(columnExists(d, 'watch_channels', 'mode'), v.name)
+          for (const t of tables) assert.ok(tableExists(d, t), `${v.name}: ${t}`)
+          const task = d.prepare('SELECT title, daily_minimum FROM tasks WHERE id = 1').get() as {
+            title: string
+            daily_minimum: number | null
+          }
+          assert.deepEqual([task.title, task.daily_minimum], [open === 0 ? 'Kept' : 'Still kept', v.apply.includes(6) ? 3 : null], v.name)
+          const channels = d.prepare('SELECT title, mode FROM watch_channels').all() as { title: string; mode: string }[]
+          assert.deepEqual(
+            channels.map((c) => [c.title, c.mode]),
+            [[v.apply.includes(8) ? 'Renamed by user' : 'Based Camp with Simone & Malcolm Collins', v.apply.includes(14) ? 'summarize' : 'watch']],
+            `${v.name}: seeded exactly once, existing row untouched`
+          )
+          // The countdown seed runs only when migration 11 runs (here: after "Go Public" exists).
+          const cds = d.prepare('SELECT title, root_id FROM countdowns').all() as { title: string; root_id: number }[]
+          assert.deepEqual(cds.map((c) => [c.title, c.root_id]), v.apply.includes(11) ? [] : [['Go Public', 2]], `${v.name}: countdown seed`)
+          assert.equal((d.prepare('SELECT count(*) AS n FROM email_sync').get() as { n: number }).n, 1, `${v.name}: email_sync row`)
+          assert.equal((d.prepare('SELECT count(*) AS n FROM ideas').get() as { n: number }).n, v.apply.includes(12) ? 1 : 0, v.name)
+          assert.equal((d.prepare('SELECT count(*) AS n FROM time_entries').get() as { n: number }).n, v.apply.includes(13) ? 1 : 0, v.name)
+          assert.equal(d.prepare('PRAGMA foreign_keys').get()!.foreign_keys, 1)
+          assert.deepEqual(d.prepare('PRAGMA foreign_key_check').all(), [], v.name)
+          // every feature's repository works on the upgraded DB
+          const r = new TaskRepository(d)
+          assert.equal(r.updateTask(1, { title: 'Still kept' }).title, 'Still kept')
+          assert.equal(new WatchRepository(d).getWatchList().channels.length, 1)
+        } finally {
+          d.close()
+        }
+      }
+    }
+
+    // A DB that never got a branch's migration but is already past it (e.g. user_version 14 from this
+    // branch with a table dropped by hand) still gets the missing schema back.
+    const p = join(dir, 'variant-missing.db')
+    const d0 = openDatabase(p)
+    d0.exec('DROP TABLE idea_images; DROP TABLE idea_tags; DROP TABLE ideas')
+    d0.close()
+    const d1 = openDatabase(p)
+    assert.ok(tableExists(d1, 'ideas') && tableExists(d1, 'idea_images'))
+    assert.equal((d1.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, SCHEMA_VERSION)
+    d1.close()
+  }
+
+  // Kanban board grouping (src/shared/db/board.ts) over a real active tree
+  {
+    const bdb = openDatabase(join(dir, 'board.db'))
+    const b = new TaskRepository(bdb)
+    const v = b.createTask({ title: 'Together Forge' })
+    const pA = b.createTask({ parentId: v.id, title: 'Go Public' })
+    const pB = b.createTask({ parentId: v.id, title: 'Other' })
+    const msA = b.createTask({ parentId: pA.id, title: 'YouTube marketing', status: 'in_progress' })
+    const low = b.createTask({ parentId: msA.id, title: 'Low', priority: 'low' })
+    const urgentLate = b.createTask({ parentId: msA.id, title: 'Urgent late', priority: 'urgent', deadline: addDays(today, 5) })
+    const urgentSoon = b.createTask({ parentId: msA.id, title: 'Urgent soon', priority: 'urgent', deadline: addDays(today, 1) })
+    const urgentNone = b.createTask({ parentId: msA.id, title: 'Urgent none', priority: 'urgent' })
+    const withSubs = b.createTask({ parentId: msA.id, title: 'Has subs', status: 'review', assignee: 'claude-code' })
+    const subDone = b.createTask({ parentId: withSubs.id, title: 'Sub done' })
+    b.createTask({ parentId: withSubs.id, title: 'Sub open', status: 'blocked' })
+    b.completeTask(subDone.id)
+    const msB = b.createTask({ parentId: pB.id, title: 'B milestone' })
+    const doneTask = b.createTask({ parentId: msB.id, title: 'Finished' })
+    b.completeTask(doneTask.id)
+
+    const tree = b.getTree({ view: 'active' })
+    const board = buildBoard(tree)
+    assert.deepEqual(
+      board.todo.map((c) => c.node.title),
+      ['Urgent soon', 'Urgent late', 'Urgent none', 'B milestone', 'Low'] // priority, then deadline (none last)
+    )
+    assert.deepEqual(board.in_progress.map((c) => c.node.id), [msA.id])
+    assert.deepEqual(board.review.map((c) => c.node.id), [withSubs.id])
+    assert.deepEqual(board.blocked.map((c) => c.node.title), ['Sub open'])
+    assert.ok(!Object.values(board).flat().some((c) => c.node.status === 'done' || c.node.level === 'project'))
+    const subsCard = board.review[0]
+    assert.deepEqual(subsCard.path, ['Go Public', 'YouTube marketing']) // vision left out
+    assert.equal(subsCard.projectId, pA.id)
+    assert.equal(subsCard.hasChildren, true)
+    assert.equal(subsCard.openDescendants, 1)
+    assert.equal(board.todo.find((c) => c.node.id === low.id)!.hasChildren, false)
+    assert.equal(board.in_progress[0].hasChildren, true)
+
+    // Project and level filters
+    const onlyB = buildBoard(tree, { projectId: pB.id })
+    assert.deepEqual(onlyB.todo.map((c) => c.node.id), [msB.id])
+    assert.equal(onlyB.blocked.length + onlyB.review.length + onlyB.in_progress.length, 0)
+    const microOnly = buildBoard(tree, { levels: ['microtask'] })
+    assert.deepEqual(microOnly.blocked.map((c) => c.node.title), ['Sub open'])
+    assert.equal(microOnly.todo.length + microOnly.review.length + microOnly.in_progress.length, 0)
+    assert.deepEqual(
+      listBoardProjects(tree).map((p) => [p.title, p.visionTitle]),
+      [['Go Public', 'Together Forge'], ['Other', 'Together Forge']]
+    )
+
+    // Assignee-filtered tree: context ancestors don't become cards, progress bar still known
+    const cc = buildBoard(b.getTree({ view: 'active', assignee: 'claude-code' }))
+    assert.deepEqual(Object.values(cc).flat().map((c) => c.node.id), [withSubs.id])
+    assert.equal(cc.review[0].hasChildren, true)
+    assert.equal(compareBoardCards(b.getTree({ rootId: urgentSoon.id })[0], b.getTree({ rootId: urgentLate.id })[0]) < 0, true)
+    assert.ok(urgentNone.id > 0)
+    bdb.close()
+  }
+
+  // Timeline (src/shared/db/timeline.ts): week grouping over a real active tree, fixed "today"
+  {
+    const T = '2026-11-19' // a Thursday; its week runs Mon 16 – Sun 22
+    assert.equal(startOfWeek(T), '2026-11-16')
+    assert.equal(startOfWeek('2026-11-16'), '2026-11-16')
+    assert.equal(startOfWeek('2026-11-22'), '2026-11-16') // Sunday ends the week
+    assert.equal(startOfWeek('2027-01-01'), '2026-12-28') // across a year boundary
+
+    const tdb = openDatabase(join(dir, 'timeline.db'))
+    try {
+      const r = new TaskRepository(tdb)
+      const v = r.createTask({ title: 'Vision' })
+      const pA = r.createTask({ parentId: v.id, title: 'Alpha', deadline: '2026-12-31' })
+      const pB = r.createTask({ parentId: v.id, title: 'Beta' })
+      const msA = r.createTask({ parentId: pA.id, title: 'MS A' }) // no deadline
+      const late = r.createTask({ parentId: msA.id, title: 'Late', deadline: '2026-11-10', assignee: 'claude-code' })
+      const sun = r.createTask({ parentId: msA.id, title: 'Sunday', deadline: '2026-11-22' })
+      const todayLow = r.createTask({ parentId: msA.id, title: 'Today low', deadline: T, priority: 'low' })
+      const todayHigh = r.createTask({ parentId: msA.id, title: 'Today high', deadline: T, priority: 'high' })
+      const nextMon = r.createTask({ parentId: msA.id, title: 'Next Monday', deadline: '2026-11-23' })
+      const far = r.createTask({ parentId: msA.id, title: 'Far', deadline: '2026-12-09' })
+      const recur = r.createTask({ parentId: msA.id, title: 'Weekly', deadline: '2026-12-02', recurrence: 'weekly' })
+      const finished = r.createTask({ parentId: msA.id, title: 'Finished', deadline: '2026-11-20' })
+      r.completeTask(finished.id)
+      const sub = r.createTask({ parentId: far.id, title: 'Far sub' })
+      const msB = r.createTask({ parentId: pB.id, title: 'MS B', deadline: '2026-11-21' })
+
+      const tl = buildTimeline(r.getTree({ view: 'active' }), T)
+      assert.deepEqual(
+        tl.groups.map((g) => [g.kind, g.weekStart, g.items.map((i) => i.node.title)]),
+        [
+          ['overdue', null, ['Late']],
+          ['this_week', '2026-11-16', ['Today high', 'Today low', 'MS B', 'Sunday']], // by date, then priority
+          ['next_week', '2026-11-23', ['Next Monday']],
+          ['later', '2026-11-30', ['Weekly']], // recurring: once, at its next deadline
+          ['later', '2026-12-07', ['Far']],
+          ['later', '2026-12-28', ['Alpha']] // projects with a deadline show too
+        ]
+      )
+      assert.ok(!tl.groups.some((g) => g.items.some((i) => i.node.id === finished.id))) // done items never show
+      // No deadline: visions left out, tree order
+      assert.deepEqual(tl.noDeadline.map((i) => i.node.title), ['MS A', 'Far sub', 'Beta'])
+      const farItem = tl.groups.flatMap((g) => g.items).find((i) => i.node.id === far.id)!
+      assert.deepEqual(farItem.path, ['Alpha', 'MS A'])
+      assert.equal(farItem.projectId, pA.id)
+      assert.equal(farItem.openDescendants, 1)
+      assert.ok(sub.id > 0 && sun.id > 0 && todayLow.id > 0 && todayHigh.id > 0 && nextMon.id > 0 && recur.id > 0)
+
+      // Completing the recurring task moves it to its next occurrence only (never listed twice)
+      r.completeTask(recur.id)
+      const afterRecur = buildTimeline(r.getTree({ view: 'active' }), T)
+      const weekly = afterRecur.groups.flatMap((g) => g.items).filter((i) => i.node.id === recur.id)
+      assert.equal(weekly.length, 1)
+      assert.ok(weekly[0].node.deadline! > '2026-12-02')
+
+      // Project filter (shared with the Board): the project itself plus everything under it
+      const onlyB = buildTimeline(r.getTree({ view: 'active' }), T, { projectId: pB.id })
+      assert.deepEqual(onlyB.groups.flatMap((g) => g.items.map((i) => i.node.id)), [msB.id])
+      assert.deepEqual(onlyB.noDeadline.map((i) => i.node.id), [pB.id])
+
+      // Assignee-filtered tree: context ancestors appear neither dated nor in "No deadline"
+      const cc = buildTimeline(r.getTree({ view: 'active', assignee: 'claude-code' }), T)
+      assert.deepEqual(cc.groups.flatMap((g) => g.items.map((i) => i.node.id)), [late.id])
+      assert.equal(cc.noDeadline.length, 0)
+    } finally {
+      tdb.close()
+    }
+  }
+  // Sidebar nav (src/shared/db/nav.ts): pinned vs "More", saved prefs, new pages, reorder, More dot
+  {
+    const pages: NavPageDef[] = [
+      { id: 'today', pinned: { unlessPage: 'brief' } },
+      { id: 'tasks', pinned: true },
+      { id: 'board', pinned: true },
+      { id: 'completed' },
+      { id: 'watch' }
+    ]
+    // Defaults: Today/Tasks/Board pinned, everything else (and anything without `pinned`) under More
+    assert.deepEqual(resolveNav(pages, null), { pinned: ['today', 'tasks', 'board'], more: ['completed', 'watch'] })
+    // A Brief page replaces Today by default; a Review page marked pinned is pinned
+    const withBrief: NavPageDef[] = [{ id: 'brief', pinned: true }, ...pages, { id: 'review', pinned: true }]
+    assert.deepEqual(resolveNav(withBrief, null), {
+      pinned: ['brief', 'tasks', 'board', 'review'],
+      more: ['today', 'completed', 'watch']
+    })
+
+    // Pin / unpin
+    let prefs = setPinned(pages, null, 'watch', true)
+    assert.deepEqual(resolveNav(pages, prefs).pinned, ['today', 'tasks', 'board', 'watch'])
+    prefs = setPinned(pages, prefs, 'today', false)
+    assert.deepEqual(resolveNav(pages, prefs), { pinned: ['tasks', 'board', 'watch'], more: ['today', 'completed'] })
+    assert.deepEqual(setPinned(pages, prefs, 'nope', true).pinned, ['tasks', 'board', 'watch']) // unknown id ignored
+
+    // Reorder: before another pinned page, or to the end; moving an unpinned page pins it there
+    prefs = movePinned(pages, prefs, 'watch', 'tasks')
+    assert.deepEqual(resolveNav(pages, prefs).pinned, ['watch', 'tasks', 'board'])
+    prefs = movePinned(pages, prefs, 'watch', null)
+    assert.deepEqual(resolveNav(pages, prefs).pinned, ['tasks', 'board', 'watch'])
+    prefs = movePinned(pages, prefs, 'completed', 'board')
+    assert.deepEqual(resolveNav(pages, prefs).pinned, ['tasks', 'completed', 'board', 'watch'])
+    assert.deepEqual(movePinned(pages, prefs, 'board', 'board').pinned, prefs.pinned) // onto itself: no change
+
+    // Saved prefs survive new pages: a new unpinned page goes to More, a new default-pinned page is
+    // appended, a page the user unpinned stays unpinned, and removed pages drop out
+    const saved = parseNavPrefs(JSON.parse(JSON.stringify(prefs)))!
+    const grown: NavPageDef[] = [...pages.filter((p) => p.id !== 'watch'), { id: 'money' }, { id: 'review', pinned: true }]
+    assert.deepEqual(resolveNav(grown, saved), {
+      pinned: ['tasks', 'completed', 'board', 'review'],
+      more: ['today', 'money']
+    })
+    // Once seen (saved again), a default-pinned page the user unpins stays unpinned
+    const unpinnedReview = setPinned(grown, saved, 'review', false)
+    assert.deepEqual(resolveNav(grown, unpinnedReview).pinned, ['tasks', 'completed', 'board'])
+
+    // Malformed stored prefs fall back to the defaults
+    assert.equal(parseNavPrefs(null), null)
+    assert.equal(parseNavPrefs({ pinned: 'tasks', known: [] }), null)
+    assert.equal(parseNavPrefs({ pinned: [1], known: [] }), null)
+
+    // More dot: only alerts on pages under More count
+    const layout = resolveNav(pages, null)
+    assert.equal(moreHasAlert(layout, { today: true }), false) // Today is pinned
+    assert.equal(moreHasAlert(layout, { watch: false, completed: undefined }), false)
+    assert.equal(moreHasAlert(layout, { watch: true }), true)
+  }
+
+
+  // Weekly recap (src/shared/db/recap.ts via TaskRepository.getWeeklyRecap), fixed "today"
+  {
+    const T = '2026-11-19' // Thursday; week Mon 16 – Sun 22
+    assert.equal(recapWeekLabel('2026-11-16'), '16–22 Nov 2026')
+    assert.equal(recapWeekLabel('2026-11-30'), '30 Nov – 6 Dec 2026')
+    assert.equal(recapWeekLabel('2025-12-29'), '29 Dec 2025 – 4 Jan 2026')
+    assert.equal(recapDayLabel('2026-11-18'), 'Wed 18 Nov')
+
+    const rdb = openDatabase(join(dir, 'recap.db'))
+    try {
+      const r = new TaskRepository(rdb)
+      const v = r.createTask({ title: 'Studio' })
+      const game = r.createTask({ parentId: v.id, title: 'Game' })
+      const proto = r.createTask({ parentId: game.id, title: 'Prototype' })
+      const move = r.createTask({ parentId: proto.id, title: 'Movement' })
+      const jump = r.createTask({ parentId: proto.id, title: 'Jump' })
+      const coyote = r.createTask({ parentId: jump.id, title: 'Coyote time' })
+      const art = r.createTask({ parentId: game.id, title: 'Art', dailyMinimum: 2 })
+      const arts = ['A1', 'A2', 'A3', 'A4', 'A5'].map((title) => r.createTask({ parentId: art.id, title }))
+      const sketch = r.createTask({ parentId: art.id, title: 'Sketch', recurrence: 'daily' })
+      const tools = r.createTask({ parentId: v.id, title: 'Tools' })
+      const old = r.createTask({ parentId: tools.id, title: 'Old' })
+      const prev = r.createTask({ parentId: old.id, title: 'Prev week' })
+      const undone = r.createTask({ parentId: old.id, title: 'Undone' })
+
+      const at = (day: string, hour = 12): string => {
+        const d = parseLocalDate(day)
+        d.setHours(hour)
+        return d.toISOString()
+      }
+      rdb.prepare('UPDATE tasks SET created_at = ?').run(at('2026-11-01'))
+      const doneOn = (id: number, day: string, hour?: number): void => {
+        r.completeTask(id)
+        rdb.prepare('UPDATE tasks SET completed_at = ? WHERE id = ?').run(at(day, hour), id)
+      }
+      doneOn(move.id, '2026-11-16')
+      doneOn(coyote.id, '2026-11-17')
+      doneOn(jump.id, '2026-11-18', 10)
+      doneOn(proto.id, '2026-11-18', 11)
+      doneOn(arts[0].id, '2026-11-17')
+      doneOn(arts[1].id, '2026-11-17')
+      doneOn(arts[2].id, '2026-11-18')
+      doneOn(arts[3].id, '2026-11-18')
+      doneOn(prev.id, '2026-11-12')
+      doneOn(undone.id, '2026-11-17')
+      r.reopenTask(undone.id) // reopening drops it from the recap
+      r.completeTask(sketch.id) // recurring: logs an occurrence, stays open
+      rdb.prepare('UPDATE task_completions SET completed_at = ? WHERE task_id = ?').run(at(T, 9), sketch.id)
+
+      const w = r.getWeeklyRecap(undefined, T)
+      assert.equal(w.weekStart, '2026-11-16')
+      assert.equal(w.weekEnd, '2026-11-22')
+      assert.equal(w.isCurrentWeek, true)
+      assert.equal(w.total, 9)
+      assert.equal(w.recurring, 1)
+      assert.deepEqual(w.byLevel, { vision: 0, project: 0, milestone: 1, task: 7, microtask: 1 })
+      assert.deepEqual(w.days.map((d) => d.count), [1, 3, 4, 1, 0, 0, 0])
+      assert.deepEqual(w.projects.map((p) => [p.title, p.vision, p.count, p.finished]), [['Game', 'Studio', 9, false]])
+      const [msProto, msArt] = w.projects[0].milestones
+      assert.equal(msProto.finished, true)
+      assert.deepEqual(msProto.items.map((i) => [i.title, i.path, i.day]), [
+        ['Movement', [], '2026-11-16'],
+        ['Coyote time', ['Jump'], '2026-11-17'],
+        ['Jump', [], '2026-11-18']
+      ])
+      assert.equal(msArt.finished, false)
+      assert.deepEqual(msArt.items.map((i) => [i.title, i.recurring]), [
+        ['A1', false], ['A2', false], ['A3', false], ['A4', false], ['Sketch', true]
+      ])
+      assert.deepEqual(w.highlights.map((h) => [h.title, h.level, h.day, h.path]), [['Prototype', 'milestone', '2026-11-18', ['Game']]])
+      assert.equal(w.streaks.length, 1)
+      const st = w.streaks[0]
+      assert.equal(st.goalId, art.id)
+      assert.deepEqual(st.days.map((d) => d.done), [0, 2, 2, 0]) // Mon–Thu; later days not yet
+      assert.equal(st.daysMet, 2)
+      assert.equal(st.doneThisWeek, 4) // the recurring Sketch never counts toward a goal
+      assert.equal(st.streak, 2) // today isn't over, so Tue + Wed still count
+
+      // Any day of the week gives the same week; another week is independent
+      assert.equal(r.getWeeklyRecap('2026-11-22', T).total, 9)
+      const last = r.getWeeklyRecap('2026-11-12', T)
+      assert.equal(last.weekStart, '2026-11-09')
+      assert.equal(last.isCurrentWeek, false)
+      assert.equal(last.total, 1)
+      assert.deepEqual(last.projects.map((p) => p.milestones.map((m) => m.items.map((i) => i.title))), [[['Prev week']]])
+      assert.deepEqual(last.streaks.map((s) => [s.title, s.daysMet, s.days.length, s.streak]), [['Art', 0, 7, 0]])
+      // A goal created later isn't listed for an earlier week
+      assert.equal(r.getWeeklyRecap('2026-10-20', T).streaks.length, 0)
+      assert.throws(() => r.getWeeklyRecap('2026-02-30', T), /Invalid date/)
+
+      const md = recapToMarkdown(w)
+      assert.ok(md.startsWith('# Week of 16–22 Nov 2026\n'))
+      assert.ok(md.includes('**9 items completed** (7 tasks, 1 micro-task, 1 milestone), including 1 recurring check-in.'))
+      assert.ok(md.includes('- Finished milestone **Prototype** (Game) on Wed 18 Nov'))
+      assert.ok(md.includes('- **Art** (2/day): met 2 of 4 days, 4 done, streak 2 days'))
+      assert.ok(md.includes('## Game\n\n### Prototype (finished)\n\n- Movement\n- Jump › Coyote time\n- Jump\n'))
+      assert.ok(md.includes('- Sketch (recurring)'))
+      assert.equal(recapToMarkdown(r.getWeeklyRecap('2026-10-20', T)), '# Week of 19–25 Oct 2026\n\nNothing completed this week.\n')
+    } finally {
+      rdb.close()
+    }
+  }
   console.log('db-smoke: all checks passed')
 } finally {
   rmSync(dir, { recursive: true, force: true })

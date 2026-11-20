@@ -12,15 +12,33 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js'
 import { z } from 'zod'
 import {
+  ASSET_KINDS,
   ASSIGNEES,
+  AssetRepository,
+  CountdownRepository,
+  IDEA_STATUSES,
+  IdeaRepository,
   LEVELS,
+  MAX_DAILY_MINIMUM,
   PRIORITIES,
   RECURRENCES,
   STATUSES,
   TaskRepository,
+  TIME_GROUPS,
+  TimeRepository,
+  WatchRepository,
+  formatDuration,
+  addDays,
   defaultDbPath,
-  openDatabase
+  recapToMarkdown,
+  openDatabase,
+  toLocalDateString
 } from '../shared/db/index.ts'
+import { WebsiteTaskboardService } from '../shared/website/index.ts'
+import { CALENDAR_MAX_RANGE_DAYS, CALENDAR_REFRESH_MS, CalendarService } from '../shared/calendar/index.ts'
+import { DpapiCredentialStore, EMAIL_CATEGORIES, EmailService } from '../shared/email/index.ts'
+import { MoneyService, getMoneyAiAccess, moneySummaryForAi } from '../shared/money/index.ts'
+import { BriefService, briefToText } from '../shared/brief/index.ts'
 
 // Who this server speaks for: authors notes when add_note gets no explicit author.
 // Set FORGE_DESK_AGENT=claude-code in Claude Code's config; Claude Desktop uses the default.
@@ -30,13 +48,41 @@ const AGENT = (ASSIGNEES as readonly string[]).includes(agentEnv ?? '') ? (agent
 const dbPath = defaultDbPath()
 const db = openDatabase(dbPath)
 const repo = new TaskRepository(db)
+const assets = new AssetRepository(db)
+const website = new WebsiteTaskboardService()
+const watch = new WatchRepository(db)
+const calendars = new CalendarService()
+const email = new EmailService(db, { credentials: new DpapiCredentialStore() })
+const countdowns = new CountdownRepository(db, repo)
+const ideas = new IdeaRepository(db)
+const time = new TimeRepository(db)
+// get_brief shows the same cards as the app, except Money: only when Matt turned on "Let Claude read
+// money summaries" (checked on every call, like get_money_summary).
+let briefMoney: MoneyService | null = null
+const brief = new BriefService(db, {
+  tasks: repo,
+  watch,
+  website,
+  calendar: calendars,
+  email,
+  money: {
+    check: async () => {
+      if (!getMoneyAiAccess(db)) return null
+      briefMoney ??= new MoneyService({ readOnly: true })
+      return briefMoney.check()
+    }
+  },
+  countdowns,
+  time,
+  ideas
+})
 
 const server = new McpServer({ name: 'forge-desk', version: '0.1.0' })
 
 /** Run a repository call and return its result as JSON (or a tool error). */
-function run(fn: () => unknown): CallToolResult {
+async function run(fn: () => unknown): Promise<CallToolResult> {
   try {
-    const result = fn()
+    const result = await fn()
     return { content: [{ type: 'text', text: JSON.stringify(result ?? { ok: true }, null, 2) }] }
   } catch (err) {
     return { isError: true, content: [{ type: 'text', text: err instanceof Error ? err.message : String(err) }] }
@@ -67,6 +113,20 @@ const recurrence = z
       'next occurrence; it never stays done. Without a deadline the first occurrence is due today.'
   )
 const date = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Use YYYY-MM-DD')
+const dailyMinimum = z
+  .number()
+  .int()
+  .min(1)
+  .max(MAX_DAILY_MINIMUM)
+  .nullable()
+  .describe(
+    "Milestones/tasks only: daily-minimum goal, N items a day (\"Today's N\" on the Today screen: the next N " +
+      'open leaf items under it, in tree order). Extra items done today earn no credit for tomorrow and ' +
+      'missed days never pile up. null clears the goal.'
+  )
+const finishBy = date
+  .nullable()
+  .describe('Milestones/tasks only: target date for finishing a daily-minimum goal (null clears it)')
 
 const HIERARCHY =
   'Hierarchy (strict, one level per step): vision > project > milestone > task > microtask. ' +
@@ -129,6 +189,7 @@ server.registerTool(
     description:
       'Get one item with its rolled-up progress, its ancestors (root first), its full subtree of children, ' +
       'its notes (oldest first) and, for recurring tasks, its log of completed occurrences. ' +
+      'dailyMinimum / finishBy show a daily-minimum goal (its progress today is in get_today.goals). ' +
       'The description plus notes are the spec for the work.',
     inputSchema: { id },
     annotations: { readOnlyHint: true }
@@ -154,7 +215,9 @@ server.registerTool(
       priority: priority.optional().describe('Default medium'),
       recurrence: recurrence.optional(),
       assignee: assignee.optional().describe("Default 'me'"),
-      repo_path: repoPath.optional()
+      repo_path: repoPath.optional(),
+      daily_minimum: dailyMinimum.optional(),
+      finish_by: finishBy.optional()
     }
   },
   (a) =>
@@ -169,7 +232,9 @@ server.registerTool(
         priority: a.priority,
         recurrence: a.recurrence,
         assignee: a.assignee,
-        repoPath: a.repo_path
+        repoPath: a.repo_path,
+        dailyMinimum: a.daily_minimum,
+        finishBy: a.finish_by
       })
     )
 )
@@ -193,10 +258,15 @@ server.registerTool(
       priority: priority.optional(),
       recurrence: recurrence.optional(),
       assignee: assignee.optional(),
-      repo_path: repoPath.optional()
+      repo_path: repoPath.optional(),
+      daily_minimum: dailyMinimum.optional(),
+      finish_by: finishBy.optional()
     }
   },
-  ({ id, repo_path, ...patch }) => run(() => repo.updateTask(id, { ...patch, repoPath: repo_path }))
+  ({ id, repo_path, daily_minimum, finish_by, ...patch }) =>
+    run(() =>
+      repo.updateTask(id, { ...patch, repoPath: repo_path, dailyMinimum: daily_minimum, finishBy: finish_by })
+    )
 )
 
 server.registerTool(
@@ -292,14 +362,609 @@ server.registerTool(
     title: "Get today's agenda",
     description:
       'The Today screen: open items that are overdue, due today, and due in the next N days (default 7), ' +
-      'each with its ancestor path. Uses the local date unless `today` is given.',
+      'each with its ancestor path. Uses the local date unless `today` is given. `goals` lists the ' +
+      "daily-minimum goals: todayItems (\"Today's N\": done today + next open items), doneToday, metToday, " +
+      'streak (days in a row the minimum was met), remaining, total, projectedFinish, and when finishBy ' +
+      'is set, behind + requiredPace (items/day needed). Items under a goal appear only in its goal entry. ' +
+      '`weekTime` = time tracked this week (Monday to today): total, today, per project.',
     inputSchema: {
       today: date.optional(),
       days: z.number().int().min(1).max(90).optional()
     },
     annotations: { readOnlyHint: true }
   },
-  (a) => run(() => repo.getToday(a.today, a.days))
+  (a) => run(() => ({ ...repo.getToday(a.today, a.days), weekTime: time.getWeekTime(a.today) }))
+)
+
+server.registerTool(
+  'get_weekly_recap',
+  {
+    title: 'Get weekly recap',
+    description:
+      'Everything completed in one week (Monday to Sunday, local dates): the week containing `date` ' +
+      '(default: this week; pass any day of an earlier week to look back). Returns total, byLevel, ' +
+      'recurring (logged occurrences of recurring tasks, included in total), days (count per day), ' +
+      'projects (tree order) > milestones > items (tasks/micro-tasks, oldest first, with path below the ' +
+      'milestone), finished flags, highlights (visions/projects/milestones finished that week), streaks ' +
+      '(daily-minimum goals: per-day done/met, daysMet, doneThisWeek, streak as of the week end or today) ' +
+      'and `markdown`: the same recap as Markdown (what the app\'s "Copy as text" button copies), ' +
+      'handy for a devlog.',
+    inputSchema: {
+      date: date.optional().describe('Any day in the wanted week (YYYY-MM-DD); default today')
+    },
+    annotations: { readOnlyHint: true }
+  },
+  (a) =>
+    run(() => {
+      const recap = repo.getWeeklyRecap(a.date)
+      return { ...recap, markdown: recapToMarkdown(recap) }
+    })
+)
+
+server.registerTool(
+  'search_assets',
+  {
+    title: 'Search AI assets',
+    description:
+      "Search Forge Desk's AI asset library: the images, videos and audio files under the scan folders " +
+      '(by default E:\Coding\Art_Projects\generated and E:\Coding\Art_Projects\Together_Forge). ' +
+      'Each result has id, path, kind, size, dimensions/duration, tags, prompt, tool, linked project and ' +
+      'notes. text matches the file name, folder, prompt, tags, notes and tool (every word must match). ' +
+      'Results are newest first unless sort says otherwise; total is the number of matches. The app keeps the ' +
+      'index current; pass rescan=true to refresh it from disk first. Folders named "Explicit" are never indexed.',
+    inputSchema: {
+      text: z.string().optional(),
+      kind: z.enum(ASSET_KINDS).optional(),
+      folder: z.string().optional().describe('Absolute folder path: only assets in it or below it'),
+      tag: z.string().optional(),
+      project_id: id.nullable().optional().describe('Linked project id; null = assets with no project'),
+      from: date.optional().describe('Modified on or after this date'),
+      to: date.optional().describe('Modified on or before this date'),
+      sort: z.enum(['newest', 'oldest', 'name']).optional(),
+      limit: z.number().int().min(1).max(500).optional().describe('Default 50'),
+      offset: z.number().int().min(0).optional(),
+      rescan: z.boolean().optional().describe('Re-read the scan folders before searching (read-only)')
+    },
+    annotations: { readOnlyHint: true }
+  },
+  (a) =>
+    run(async () => {
+      if (a.rescan) await assets.rescan()
+      return assets.search({
+        text: a.text,
+        kind: a.kind,
+        folder: a.folder,
+        tag: a.tag,
+        projectId: a.project_id,
+        from: a.from,
+        to: a.to,
+        sort: a.sort,
+        limit: a.limit ?? 50,
+        offset: a.offset
+      })
+    })
+)
+
+server.registerTool(
+  'update_asset',
+  {
+    title: 'Update AI asset',
+    description:
+      "Organize an asset from search_assets. Metadata is stored in Forge Desk's database only; the file " +
+      'itself is never changed, moved or renamed. Only the fields you pass change. tags replaces all tags; ' +
+      'add_tags / remove_tags edit them (tags are lower-cased). project_id must be a project-level item ' +
+      '(null unlinks). Setting prompt marks it as entered by hand, so auto-import never overwrites it.',
+    inputSchema: {
+      id,
+      tags: z.array(z.string()).optional(),
+      add_tags: z.array(z.string()).optional(),
+      remove_tags: z.array(z.string()).optional(),
+      prompt: z.string().optional(),
+      tool: z.string().optional().describe('The AI tool that made it, e.g. RFAB.ai'),
+      project_id: id.nullable().optional(),
+      notes: z.string().optional()
+    }
+  },
+  (a) =>
+    run(() =>
+      assets.updateAsset(a.id, {
+        tags: a.tags,
+        addTags: a.add_tags,
+        removeTags: a.remove_tags,
+        prompt: a.prompt,
+        tool: a.tool,
+        projectId: a.project_id,
+        notes: a.notes
+      })
+    )
+)
+
+server.registerTool(
+  'get_website_taskboard',
+  {
+    title: 'Get website taskboard',
+    description:
+      "Read-only report on the togetherforge.net public volunteer taskboard (Supabase, read with the site's " +
+      'public anon key; nothing is ever written to the site). Returns summary counts over work items ' +
+      '(open = ToDo, inProgress = claimed, inReview = submitted, done), progress per project and per ' +
+      'category, recent activity (claimed / submitted / completed / returned, newest first, with the ' +
+      "volunteer's public username) and the open tasks. Cached: the site is contacted at most every 5 minutes " +
+      '(refresh=true: every minute). offline=true means the site could not be reached and the data is the ' +
+      'cached copy from fetchedAt. state=unconfigured means the URL and key still need to be set on the ' +
+      'Website page in the Forge Desk app.',
+    inputSchema: {
+      refresh: z.boolean().optional().describe('Bypass the 5-minute cache (still at most once a minute)'),
+      recent_limit: z.number().int().min(0).max(60).optional().describe('Recent activity items (default 20)'),
+      open_task_limit: z.number().int().min(0).max(1000).optional().describe('Open tasks to list (default 50)')
+    },
+    annotations: { readOnlyHint: true, openWorldHint: true }
+  },
+  (a) =>
+    run(async () => {
+      const board = await website.getTaskboard({ refresh: a.refresh })
+      const { data, ...meta } = board
+      if (!data) return meta
+      const openLimit = a.open_task_limit ?? 50
+      return {
+        ...meta,
+        summary: data.summary,
+        projects: data.projects,
+        categories: data.categories,
+        recent: data.recent.slice(0, a.recent_limit ?? 20),
+        openTaskCount: data.openTasks.length,
+        openTasks: data.openTasks.slice(0, openLimit)
+      }
+    })
+)
+
+server.registerTool(
+  'get_watch_list',
+  {
+    title: 'Get watch list',
+    description:
+      "The user's Watch List: new videos from the YouTube channels he follows, that he hasn't marked watched " +
+      '(newest first; title, channel, publish date, URL, description). Videos only appear if published after ' +
+      'the channel was added, and stay until marked watched. Also returns the last few watched videos ' +
+      '(recentlyWatched) and the followed channels with their last check time / error. The Forge Desk app ' +
+      'checks the feeds while it is open, so the list can be a little behind if the app is closed. ' +
+      'Channels may also have a Patreon feed (hasPatreon): Patreon-only episodes are listed with ' +
+      "source 'patreon' and open the Patreon post; an episode that is also on YouTube is listed once, as " +
+      'the YouTube video (preferred, to support the channel). When unsure, both are listed and point at ' +
+      'each other via twin. ' +
+      "Channels in mode 'summarize' get a Claude summary of each new video instead: those videos are in " +
+      'toRead (the Read list), each with summary { status: done | pending | failed, tldr, keyPoints, ' +
+      'moments (timestamped links, only with include_descriptions), durationSeconds }. Relay the tldr and key ' +
+      "points when the user asks what's new. A video with no captions stays in unwatched with summary.status " +
+      "'no_transcript'. mark_watched marks Read list items read. summaries = model, monthly cap and spending.",
+    inputSchema: {
+      include_descriptions: z
+        .boolean()
+        .optional()
+        .describe('Include full video descriptions (default true; false keeps the answer short)')
+    },
+    annotations: { readOnlyHint: true }
+  },
+  (a) =>
+    run(() => {
+      const list = watch.getWatchList()
+      const full = a.include_descriptions !== false
+      type Video = (typeof list.unwatched)[number]
+      // Short form of a summary: what Claude needs to relay it, not the queue's internals.
+      const shortSummary = (s: Video['summary']) =>
+        s && {
+          status: s.status,
+          tldr: s.tldr,
+          keyPoints: s.keyPoints,
+          ...(full ? { moments: s.moments } : {}),
+          durationSeconds: s.durationSeconds,
+          ...(s.status === 'failed' || s.status === 'pending' ? { lastError: s.lastError } : {})
+        }
+      const shape = (v: Video) => {
+        const { description, summary, ...rest } = v
+        return { ...rest, ...(full ? { description } : {}), summary: shortSummary(summary) }
+      }
+      return {
+        ...list,
+        unwatched: list.unwatched.map(shape),
+        toRead: list.toRead.map(shape),
+        recentlyWatched: list.recentlyWatched.map(shape),
+        recentlyRead: list.recentlyRead.map(shape)
+      }
+    })
+)
+
+server.registerTool(
+  'mark_watched',
+  {
+    title: 'Mark videos watched',
+    description:
+      'Mark one or more Watch List videos as watched (by videoId from get_watch_list: a YouTube id, or ' +
+      "'patreon:…' for a Patreon episode). " +
+      'They leave the list and show under "Recently watched" in the app, where the user can undo it. ' +
+      'unwatched=true puts them back on the list instead.',
+    inputSchema: {
+      video_ids: z.array(z.string().min(1)).min(1),
+      unwatched: z.boolean().optional().describe('Undo: put the videos back on the list')
+    },
+    annotations: { idempotentHint: true }
+  },
+  (a) =>
+    run(() => (a.unwatched ? a.video_ids.map((v) => watch.markUnwatched(v)) : watch.markWatched(a.video_ids)))
+)
+
+server.registerTool(
+  'get_calendar_events',
+  {
+    title: "Get Matt's calendar events",
+    description:
+      "Matt's personal calendar (appointments, important events) from the Google Calendar feeds configured " +
+      'in Forge Desk Settings. Read-only. Returns every occurrence overlapping from..to (inclusive dates; ' +
+      'default: today and the next 6 days), with recurring events expanded. Dates and HH:MM times are in ' +
+      'America/Los_Angeles; all-day events have allDay=true and no times. If the cached copy is older than ' +
+      `${CALENDAR_REFRESH_MS / 60_000} minutes it is re-downloaded first; when offline the last good copy is ` +
+      'used and `calendars[].lastError` says why.',
+    inputSchema: {
+      from: date.optional().describe('First day (YYYY-MM-DD), default today'),
+      to: date.optional().describe(`Last day, inclusive (default from + 6 days; at most ${CALENDAR_MAX_RANGE_DAYS} days after from)`)
+    },
+    annotations: { readOnlyHint: true }
+  },
+  async (a) => {
+    if (calendars.isStale()) await calendars.refresh()
+    return run(() => {
+      const from = a.from ?? toLocalDateString()
+      const to = a.to ?? addDays(from, 6)
+      const sources = calendars.listSources()
+      return {
+        timeZone: calendars.timeZone,
+        from,
+        to,
+        // urlHint is left out on purpose: the feed address is a secret.
+        calendars: sources.map((s) => ({ name: s.name, lastFetchedAt: s.lastFetchedAt, lastError: s.lastError })),
+        events: calendars.getEvents(from, to).map(({ id: _id, calendarId: _cid, ...e }) => ({
+          ...e,
+          description: e.description && e.description.length > 500 ? `${e.description.slice(0, 500)}…` : e.description
+        })),
+        ...(sources.length === 0 ? { note: 'No calendars are configured (Forge Desk > Settings > Calendars).' } : {})
+      }
+    })
+  }
+)
+
+server.registerTool(
+  'list_emails',
+  {
+    title: 'List emails',
+    description:
+      "The user's Gmail, read-only, sorted like Gmail's tabs: category primary (default) / promotions / social / " +
+      'updates / forums (inbox mail), or starred / important. Newest first: id, sender, subject, short preview, ' +
+      'date, unread, starred, important, hasAttachments, categories. Also returns the unread and total count ' +
+      'per tab. Comes from the local cache of the newest 50 messages per tab; it is refreshed from Gmail first ' +
+      'when older than 5 minutes (or with refresh=true). offline=true means Gmail could not be reached and the ' +
+      'list is the cached copy from lastSyncAt. configured=false means the Gmail app password still needs to be ' +
+      'entered on the Email page in the Forge Desk app. Nothing is ever sent, deleted, moved or marked read.',
+    inputSchema: {
+      category: z.enum(EMAIL_CATEGORIES).optional().describe('Tab (default primary)'),
+      unread_only: z.boolean().optional(),
+      limit: z.number().int().min(1).max(200).optional().describe('Max messages (default 20)'),
+      refresh: z.boolean().optional().describe('Sync with Gmail first even if the cache is fresh')
+    },
+    annotations: { readOnlyHint: true, openWorldHint: true }
+  },
+  (a) =>
+    run(() => email.listEmails({ category: a.category, unreadOnly: a.unread_only, limit: a.limit, refresh: a.refresh }))
+)
+
+server.registerTool(
+  'get_email',
+  {
+    title: 'Get email',
+    description:
+      'One email by id (from list_emails) with its full plain-text body (HTML mail is converted to text), to/cc, ' +
+      'attachment names and an "Open in Gmail" link. Read-only: fetched with BODY.PEEK, so it stays unread in ' +
+      'Gmail. If Gmail cannot be reached, text is the cached preview and bodyError says why.',
+    inputSchema: {
+      id: z.string().regex(/^\d+$/).describe('Email id from list_emails'),
+      max_chars: z.number().int().min(100).max(200000).optional().describe('Truncate the body (default 20000)')
+    },
+    annotations: { readOnlyHint: true, openWorldHint: true }
+  },
+  (a) =>
+    run(async () => {
+      const { html: _html, ...msg } = await email.getMessage(a.id)
+      const max = a.max_chars ?? 20000
+      return msg.text.length > max ? { ...msg, text: `${msg.text.slice(0, max)}…`, truncated: true } : msg
+    })
+)
+// ---- Money: NO tools unless Matt turned on "Let Claude read money summaries" in the app ----
+// (off by default). Even then it is one read-only summary: no transactions, no account numbers.
+// The switch is checked at start (tool registration) and again on every call, so turning it off
+// takes effect immediately; turning it on needs the MCP server to restart.
+if (getMoneyAiAccess(db)) {
+  const money = new MoneyService({ readOnly: true })
+  server.registerTool(
+    'get_money_summary',
+    {
+      title: 'Get money summary',
+      description:
+        "Read-only summary of the user's personal finances from Forge Desk: account balances, cash total, " +
+        'spending this week, this month by category (with budgets), loans (owed, next payment, deferred) and ' +
+        'the number of uncategorized transactions. No individual transactions. Nothing can be changed.',
+      inputSchema: {},
+      annotations: { readOnlyHint: true }
+    },
+    () =>
+      run(async () => {
+        if (!getMoneyAiAccess(db)) throw new Error('Money access for Claude is turned off in Forge Desk (Money › Settings).')
+        return moneySummaryForAi(await money.open())
+      })
+  )
+}
+
+server.registerTool(
+  'get_brief',
+  {
+    title: 'Get the Brief',
+    description:
+      "The Brief: the same \"Since you were last here\" summary as the Forge Desk app's landing page. " +
+      'Compares against the last time the user viewed the Brief in the app (lastSeenAt; null = first visit, ' +
+      'then the last 24 hours). Each card appears only if it has something: Claude Code (items it finished / ' +
+      "handed back for review / got blocked on since then), Today's goals (daily minimums, overdue, due today), " +
+      'Calendar (today and tomorrow), Email (unread in Primary), Watch List (new videos and summaries), Website (new ' +
+      'volunteer claims/submissions/completions), Money (only if Claude has money access), Countdowns (readiness, ' +
+      'days left), Time this week, Idea Vault (new ideas, Inbox count). `text` is a ready-made ' +
+      'plain-text version. Read-only unless mark_seen=true, which records a visit now (like "Mark all seen").',
+    inputSchema: {
+      since: z.string().datetime({ offset: true }).optional().describe('ISO time to compare against instead of the last visit'),
+      mark_seen: z.boolean().optional().describe('After building it, record a visit now (default false)')
+    },
+    annotations: { readOnlyHint: false, idempotentHint: false }
+  },
+  (a) =>
+    run(async () => {
+      const b = await brief.getBrief(a.since ? { lastSeenAt: a.since } : {})
+      const markedSeenAt = a.mark_seen ? brief.markSeen() : undefined
+      return { ...b, text: briefToText(b), ...(markedSeenAt ? { markedSeenAt } : {}) }
+    })
+)
+
+server.registerTool(
+  'get_countdowns',
+  {
+    title: 'Get countdowns',
+    description:
+      'Launch countdowns (e.g. "Go Public"): each tracks one item of the task tree. Returns its readiness ' +
+      '(percent = rolled-up progress, same as the Tasks tree), a breakdown per direct child (for a project: ' +
+      'its milestones, with progress and done), the next few open items, the optional target date and ' +
+      'daysLeft (null = no date set yet).',
+    inputSchema: {},
+    annotations: { readOnlyHint: true }
+  },
+  () => run(() => countdowns.getStatuses())
+)
+
+server.registerTool(
+  'set_countdown',
+  {
+    title: 'Create or update a countdown',
+    description:
+      'With id: update that countdown (title, target_date, root_id; target_date null clears it -> "No date yet"). ' +
+      'Without id: create a countdown tracking root_id (a vision, project, milestone or task; title defaults ' +
+      'to its title). delete=true with id removes the countdown (the tracked item is not touched). ' +
+      'Returns the countdown with its current status.',
+    inputSchema: {
+      id: id.optional().describe('Countdown id (from get_countdowns) to update; omit to create'),
+      root_id: id.optional().describe('The item to track (required when creating)'),
+      title: z.string().min(1).optional(),
+      target_date: date.nullable().optional().describe('Target launch date YYYY-MM-DD, or null to clear'),
+      delete: z.boolean().optional().describe('With id: remove this countdown')
+    },
+    annotations: { idempotentHint: true }
+  },
+  (a) =>
+    run(() => {
+      if (a.delete) {
+        if (a.id === undefined) throw new Error('delete needs the countdown id')
+        countdowns.delete(a.id)
+        return { ok: true, deleted: a.id }
+      }
+      const c =
+        a.id !== undefined
+          ? countdowns.update(a.id, { title: a.title, rootId: a.root_id, targetDate: a.target_date })
+          : a.root_id !== undefined
+            ? countdowns.create({ rootId: a.root_id, title: a.title, targetDate: a.target_date })
+            : (() => {
+                throw new Error('Pass id to update a countdown, or root_id to create one')
+              })()
+      return countdowns.getStatus(c.id)
+    })
+)
+
+// ---- Idea Vault ----
+const ideaStatus = z
+  .enum(IDEA_STATUSES)
+  .describe('raw (just captured), exploring (being thought through), approved (going ahead), parked (not now)')
+const IDEA_ABOUT =
+  'The Idea Vault in Forge Desk holds ideas that are not tasks yet (game ideas, community suggestions, video ' +
+  'ideas, Forge Desk features, ...). Each idea has a title, a Markdown body, tags (lower-cased), an optional ' +
+  'linked project (a project-level item from list_tasks), a status and an Inbox flag: new ideas wait in the ' +
+  "Inbox until the user sorts them in the app. 'Turn into task' (in the app) links an idea to a task (taskId)."
+
+server.registerTool(
+  'add_idea',
+  {
+    title: 'Save an idea',
+    description:
+      IDEA_ABOUT +
+      ' Use this to save an idea whenever the user mentions one in passing. It lands in the Inbox for him to ' +
+      'sort (project / tags) unless inbox=false. Put details in body as Markdown.',
+    inputSchema: {
+      title: z.string().min(1),
+      body: z.string().optional().describe('Markdown'),
+      tags: z.array(z.string()).optional(),
+      project_id: id.nullable().optional().describe('A project-level item to link it to'),
+      status: ideaStatus.optional().describe('Default raw'),
+      inbox: z.boolean().optional().describe('Default true (wait in the Inbox to be sorted)')
+    }
+  },
+  (a) =>
+    run(() =>
+      ideas.createIdea({
+        title: a.title,
+        body: a.body,
+        tags: a.tags,
+        projectId: a.project_id,
+        status: a.status,
+        inbox: a.inbox,
+        addedBy: AGENT
+      })
+    )
+)
+
+server.registerTool(
+  'list_ideas',
+  {
+    title: 'List ideas',
+    description:
+      IDEA_ABOUT +
+      ' Search and filter ideas, newest first. text matches title, body and tags. Returns total and the ideas ' +
+      '(imageCount says how many images are attached; the images themselves are only shown in the app).',
+    inputSchema: {
+      text: z.string().optional(),
+      tag: z.string().optional(),
+      project_id: id.nullable().optional().describe('Only ideas linked to this project (null = no project)'),
+      status: z.union([ideaStatus, z.array(ideaStatus)]).optional(),
+      inbox: z.boolean().optional().describe('true = only unsorted Inbox ideas, false = only sorted ones'),
+      limit: z.number().int().min(1).max(500).optional().describe('Default 50'),
+      offset: z.number().int().min(0).optional()
+    },
+    annotations: { readOnlyHint: true }
+  },
+  (a) =>
+    run(() =>
+      ideas.search({
+        text: a.text,
+        tag: a.tag,
+        projectId: a.project_id,
+        status: a.status,
+        inbox: a.inbox,
+        limit: a.limit ?? 50,
+        offset: a.offset
+      })
+    )
+)
+
+server.registerTool(
+  'update_idea',
+  {
+    title: 'Update an idea',
+    description:
+      IDEA_ABOUT +
+      ' Only the fields you pass change. tags replaces all tags; add_tags / remove_tags edit them. ' +
+      'project_id must be a project-level item (null unlinks). inbox=false files it out of the Inbox.',
+    inputSchema: {
+      id,
+      title: z.string().min(1).optional(),
+      body: z.string().optional().describe('Markdown (replaces the whole body)'),
+      tags: z.array(z.string()).optional(),
+      add_tags: z.array(z.string()).optional(),
+      remove_tags: z.array(z.string()).optional(),
+      project_id: id.nullable().optional(),
+      status: ideaStatus.optional(),
+      inbox: z.boolean().optional()
+    }
+  },
+  (a) =>
+    run(() =>
+      ideas.updateIdea(a.id, {
+        title: a.title,
+        body: a.body,
+        tags: a.tags,
+        addTags: a.add_tags,
+        removeTags: a.remove_tags,
+        projectId: a.project_id,
+        status: a.status,
+        inbox: a.inbox
+      })
+    )
+)
+
+// ---- Time tracking ----
+server.registerTool(
+  'start_timer',
+  {
+    title: 'Start timer',
+    description:
+      "Start the user's time-tracking timer on an item (project, milestone, task or micro-task; not a vision). " +
+      'Only one timer runs at a time: a running timer on another item is stopped first (its time is kept). ' +
+      'Starting the item that is already running changes nothing. The timer shows in the Forge Desk sidebar.',
+    inputSchema: {
+      task_id: id,
+      note: z.string().optional().describe('Optional note on the time entry')
+    }
+  },
+  (a) => run(() => time.startTimer(a.task_id, { note: a.note }))
+)
+
+server.registerTool(
+  'stop_timer',
+  {
+    title: 'Stop timer',
+    description:
+      'Stop the running time-tracking timer. Returns the finished entry (item, start, end, seconds), or ' +
+      '{ running: false } if no timer was running. Also reports what is running when called with peek=true.',
+    inputSchema: {
+      peek: z.boolean().optional().describe("Don't stop anything: just return the running timer (or null)")
+    },
+    annotations: { idempotentHint: true }
+  },
+  (a) =>
+    run(() => {
+      if (a.peek) return { running: time.getRunning() }
+      const entry = time.stopTimer()
+      return entry ? { stopped: entry, duration: formatDuration(entry.seconds) } : { running: false }
+    })
+)
+
+server.registerTool(
+  'get_time_report',
+  {
+    title: 'Get time report',
+    description:
+      'Time tracked in a date range (local dates, inclusive; an entry counts on the day it started): total, ' +
+      'per day/week/month buckets, and per project › milestone › task rows (seconds include sub-items; ' +
+      'ownSeconds is time logged on the item itself). Imported Clockify time that was kept as imported shows as ' +
+      '"Clockify: <project>" rows. Defaults: this week (Monday to today), grouped by day. Also returns the ' +
+      'running timer and, with include_entries, the individual entries.',
+    inputSchema: {
+      from: date.optional().describe('First day (YYYY-MM-DD); default Monday of this week'),
+      to: date.optional().describe('Last day (YYYY-MM-DD); default today'),
+      project_id: id.optional().describe('Only this project'),
+      group_by: z.enum(TIME_GROUPS).optional(),
+      include_entries: z.boolean().optional().describe('Also list the entries (newest first, max 200)')
+    },
+    annotations: { readOnlyHint: true }
+  },
+  (a) =>
+    run(() => {
+      const today = toLocalDateString()
+      const dow = new Date().getDay()
+      const from = a.from ?? addDays(today, -((dow + 6) % 7))
+      const to = a.to ?? today
+      const report = time.getReport({ from, to, projectId: a.project_id ?? null, groupBy: a.group_by })
+      const entries = a.include_entries
+        ? time
+            .listEntries({ from, to, underId: a.project_id, limit: 200 })
+            .map(({ importClient: _c, importTask: _t, ...e }) => e)
+        : undefined
+      return {
+        ...report,
+        total: formatDuration(report.totalSeconds),
+        rows: report.rows.map((r) => ({ ...r, duration: formatDuration(r.seconds) })),
+        running: time.getRunning(),
+        entries
+      }
+    })
 )
 
 const shutdown = (): void => {

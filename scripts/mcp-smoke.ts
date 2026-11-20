@@ -2,18 +2,85 @@
 //   npm run test:mcp
 // Spawns src/mcp/server.ts exactly as Claude would and calls every tool.
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:http'
+import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
-import { toLocalDateString } from '../src/shared/db/dates.ts'
+import { addDays, toLocalDateString } from '../src/shared/db/dates.ts'
+import { WatchRepository, openDatabase } from '../src/shared/db/index.ts'
+import { CalendarService } from '../src/shared/calendar/index.ts'
+import { DpapiCredentialStore } from '../src/shared/email/index.ts'
+import { startMockImap } from './imap-mock.ts'
 
 const dir = mkdtempSync(join(tmpdir(), 'forge-desk-mcp-'))
+// A throwaway asset folder (never the real Art_Projects defaults), with a blocked subfolder.
+const assetRoot = join(dir, 'art')
+mkdirSync(join(assetRoot, 'Explicit'), { recursive: true })
+writeFileSync(join(assetRoot, 'castle.png'), Buffer.from('89504e470d0a1a0a0000000d49484452000000400000002008060000', 'hex'))
+writeFileSync(join(assetRoot, 'castle.txt'), 'a castle at dusk')
+writeFileSync(join(assetRoot, 'theme.mp3'), 'ID3')
+writeFileSync(join(assetRoot, 'Explicit', 'hidden.png'), 'x')
+
+// A local iCal feed for get_calendar_events (calendar config lives next to the database).
+const ICS = [
+  'BEGIN:VCALENDAR',
+  'VERSION:2.0',
+  'BEGIN:VEVENT',
+  'UID:appt@test',
+  'DTSTART;TZID=America/Los_Angeles:20261119T140000',
+  'DTEND;TZID=America/Los_Angeles:20261119T150000',
+  'RRULE:FREQ=WEEKLY;COUNT=2',
+  'SUMMARY:Doctor',
+  'END:VEVENT',
+  'END:VCALENDAR'
+].join('\r\n')
+let feedHits = 0
+const feed = createServer((_req, res) => {
+  feedHits++
+  res.writeHead(200, { 'content-type': 'text/calendar' }).end(ICS)
+})
+await new Promise<void>((r) => feed.listen(0, '127.0.0.1', r))
+const feedUrl = `http://127.0.0.1:${(feed.address() as AddressInfo).port}/private-secret123/basic.ics`
+new CalendarService({ dir }).addSource('Personal', feedUrl)
+
+// Email: a mock Gmail IMAP server on loopback, and credentials saved (DPAPI) next to the temp DB.
+const mockImap = await startMockImap({
+  user: 'me@gmail.com',
+  pass: 'abcdefghijklmnop',
+  messages: [
+    {
+      uid: 5,
+      msgId: '42',
+      threadId: '42',
+      from: { name: 'Mom', address: 'mom@example.com' },
+      subject: 'Dinner?',
+      date: new Date('2026-11-18T18:00:00Z'),
+      flags: [],
+      labels: ['\\Inbox'],
+      category: 'primary',
+      parts: [{ type: 'text/plain', body: 'Sunday at six?' }]
+    },
+    {
+      uid: 4,
+      msgId: '41',
+      threadId: '41',
+      from: { name: 'Shop', address: 'deals@shop.example' },
+      subject: 'Sale',
+      date: new Date('2026-11-17T18:00:00Z'),
+      flags: ['\\Seen'],
+      labels: ['\\Inbox'],
+      category: 'promotions',
+      parts: [{ type: 'text/html', body: '<p>Big <b>sale</b></p>' }]
+    }
+  ]
+})
 const transport = new StdioClientTransport({
   command: process.execPath,
   args: [resolve(import.meta.dirname, '../src/mcp/server.ts')],
-  env: { ...process.env, FORGE_DESK_DB: join(dir, 'test.db'), FORGE_DESK_AGENT: 'claude-code' } as Record<
+  env: { ...process.env, FORGE_DESK_DB: join(dir, 'test.db'), FORGE_DESK_AGENT: 'claude-code', FORGE_DESK_ASSET_ROOTS: assetRoot, FORGE_DESK_IMAP_HOST: '127.0.0.1', FORGE_DESK_IMAP_PORT: String(mockImap.port), FORGE_DESK_IMAP_INSECURE: '1' } as Record<
     string,
     string
   >,
@@ -34,16 +101,34 @@ try {
   await client.connect(transport)
   const tools = (await client.listTools()).tools.map((t) => t.name).sort()
   assert.deepEqual(tools, [
+    'add_idea',
     'add_note',
     'complete_task',
     'create_task',
+    'get_brief',
+    'get_calendar_events',
+    'get_countdowns',
+    'get_email',
     'get_queue_status',
     'get_task',
+    'get_time_report',
     'get_today',
+    'get_watch_list',
+    'get_website_taskboard',
+    'get_weekly_recap',
+    'list_emails',
+    'list_ideas',
     'list_notes',
     'list_tasks',
+    'mark_watched',
     'move_task',
+    'search_assets',
+    'set_countdown',
     'set_queue_paused',
+    'start_timer',
+    'stop_timer',
+    'update_asset',
+    'update_idea',
     'update_task'
   ])
 
@@ -100,6 +185,42 @@ try {
   assert.equal((await call('update_task', { id: rec.id, recurrence: null })).recurrence, null)
   await assert.rejects(call('update_task', { id: ms1.id, recurrence: 'daily' }), /Only tasks and micro-tasks/)
 
+  // Daily-minimum goals through create_task / update_task / get_task / get_today
+  const goalMs = await call('create_task', { title: 'Visuals', parent_id: project.id, daily_minimum: 2 })
+  assert.equal(goalMs.dailyMinimum, 2)
+  for (const t of ['L1', 'L2', 'L3']) await call('create_task', { title: t, parent_id: goalMs.id })
+  const goalSet = await call('update_task', { id: goalMs.id, finish_by: today })
+  assert.equal(goalSet.finishBy, today)
+  assert.equal((await call('get_task', { id: goalMs.id })).task.dailyMinimum, 2)
+  const g = (await call('get_today')).goals.find((x: any) => x.goal.id === goalMs.id)
+  assert.deepEqual(g.todayItems.map((t: any) => t.title), ['L1', 'L2'])
+  assert.equal(g.doneToday, 0)
+  assert.equal(g.streak, 0)
+  assert.equal(g.remaining, 3)
+  assert.equal(g.behind, true) // 3 items at 2/day can't all be done today
+  assert.equal(g.requiredPace, 3)
+  await assert.rejects(call('update_task', { id: project.id, daily_minimum: 2 }), /Only milestones and tasks/)
+  const cleared = await call('update_task', { id: goalMs.id, daily_minimum: null, finish_by: null })
+  assert.equal(cleared.dailyMinimum, null)
+  assert.equal((await call('get_today')).goals.length, 0)
+
+  // Weekly recap: 'Task' (under M2) and one 'Daily review' occurrence (under M1) were completed today
+  const recap = await call('get_weekly_recap')
+  assert.equal(recap.total, 2)
+  assert.equal(recap.recurring, 1)
+  assert.equal(recap.isCurrentWeek, true)
+  assert.equal(recap.days.length, 7)
+  assert.deepEqual(
+    recap.projects[0].milestones.map((m: any) => [m.title, m.items.map((i: any) => i.title)]),
+    [['M1', ['Daily review']], ['M2', ['Task']]]
+  )
+  assert.match(recap.markdown, /^# Week of /)
+  assert.match(recap.markdown, /- Daily review \(recurring\)/)
+  const lastWeek = await call('get_weekly_recap', { date: addDays(today, -7) })
+  assert.equal(lastWeek.total, 0)
+  assert.equal(lastWeek.isCurrentWeek, false)
+  await assert.rejects(call('get_weekly_recap', { date: '2026-02-30' }), /Invalid date|YYYY-MM-DD/)
+
   // Assignee + review + notes (the Claude Code handoff loop)
   const handoff = await call('create_task', {
     title: 'Implement thing',
@@ -148,6 +269,232 @@ try {
   assert.equal(qs.status, 'stopped') // pausing can't start a stopped runner
   assert.equal((await call('set_queue_paused', { paused: false })).paused, false)
 
+  // AI asset library
+  let found2 = await call('search_assets', {})
+  assert.equal(found2.total, 0) // nothing indexed until a scan
+  found2 = await call('search_assets', { rescan: true })
+  assert.equal(found2.total, 2) // Explicit/hidden.png never indexed
+  assert.ok(found2.assets.every((a: any) => !/explicit/i.test(a.path)))
+  const castle = (await call('search_assets', { text: 'dusk', kind: 'image' })).assets[0]
+  assert.equal(castle.name, 'castle.png')
+  assert.equal(castle.prompt, 'a castle at dusk') // imported from castle.txt
+  assert.equal(castle.width, 64)
+  const tagged = await call('update_asset', {
+    id: castle.id,
+    tags: ['Castle', 'key art'],
+    tool: 'RFAB.ai',
+    project_id: project.id,
+    notes: 'use for the store page'
+  })
+  assert.deepEqual(tagged.tags, ['castle', 'key art'])
+  assert.equal(tagged.projectTitle, 'Project')
+  assert.deepEqual((await call('update_asset', { id: castle.id, add_tags: ['hero'], remove_tags: ['castle'] })).tags, [
+    'hero',
+    'key art'
+  ])
+  assert.equal((await call('search_assets', { tag: 'key art', project_id: project.id })).total, 1)
+  assert.equal((await call('search_assets', { kind: 'audio' })).assets[0].name, 'theme.mp3')
+  await assert.rejects(call('update_asset', { id: castle.id, project_id: ms1.id }), /not a project/)
+  await assert.rejects(call('update_asset', { id: 9999, notes: 'x' }), /not found/)
+  // Website taskboard: read-only; with no config saved next to the temp DB it reports unconfigured
+  // (and never contacts the network)
+  const site = await call('get_website_taskboard')
+  assert.equal(site.state, 'unconfigured')
+  assert.equal(site.summary, undefined)
+  // Watch List: the app ingests feeds; here a second connection plays the app's part.
+  let wl = await call('get_watch_list')
+  assert.deepEqual(wl.channels.map((c: any) => c.title), ['Based Camp with Simone & Malcolm Collins'])
+  assert.equal(wl.unwatched.length, 0)
+  const appDb = openDatabase(join(dir, 'test.db'))
+  const channelId = wl.channels[0].channelId
+  new WatchRepository(appDb).ingest(channelId, [
+    {
+      videoId: 'vid1',
+      title: 'New episode',
+      description: 'Long description',
+      url: 'https://www.youtube.com/watch?v=vid1',
+      thumbnailUrl: null,
+      publishedAt: new Date(Date.now() + 60_000).toISOString(),
+      isShort: false
+    }
+  ])
+  appDb.close()
+  wl = await call('get_watch_list')
+  assert.deepEqual(wl.unwatched.map((v: any) => [v.videoId, v.title, v.description]), [['vid1', 'New episode', 'Long description']])
+  wl = await call('get_watch_list', { include_descriptions: false })
+  assert.equal(wl.unwatched[0].description, undefined)
+  const marked = await call('mark_watched', { video_ids: ['vid1'] })
+  assert.equal(marked[0].status, 'watched')
+  wl = await call('get_watch_list')
+  assert.equal(wl.unwatched.length, 0)
+  assert.deepEqual(wl.recentlyWatched.map((v: any) => v.videoId), ['vid1'])
+  assert.equal((await call('mark_watched', { video_ids: ['vid1'], unwatched: true }))[0].status, 'unwatched')
+  await assert.rejects(call('mark_watched', { video_ids: ['nope'] }), /not on the watch list/)
+  // Calendar (read-only): first call downloads the feed, expands recurrence, hides the secret address
+  const cal = await call('get_calendar_events', { from: '2026-11-19', to: '2026-11-30' })
+  assert.equal(feedHits, 1)
+  assert.equal(cal.timeZone, 'America/Los_Angeles')
+  assert.deepEqual(cal.calendars.map((c: any) => [c.name, c.lastError]), [['Personal', null]])
+  assert.deepEqual(cal.events.map((e: any) => `${e.startDate} ${e.startTime} ${e.title}`), [
+    '2026-11-19 14:00 Doctor',
+    '2026-11-26 14:00 Doctor'
+  ])
+  assert.ok(!JSON.stringify(cal).includes('secret123'))
+  const calDefault = await call('get_calendar_events')
+  assert.equal(calDefault.from, today)
+  assert.equal(feedHits, 1) // cached copy is fresh: no second download
+  await assert.rejects(call('get_calendar_events', { from: '2026-11-19', to: '2026-11-01' }), /before/)
+
+  // Email (read-only Gmail): unconfigured until the app saves an app password
+  let mail = await call('list_emails')
+  assert.equal(mail.configured, false)
+  assert.deepEqual(mail.messages, [])
+  if (process.platform === 'win32') {
+    await new DpapiCredentialStore(join(dir, 'gmail-credentials.dpapi')).save({ address: 'me@gmail.com', appPassword: 'abcdefghijklmnop' })
+    mail = await call('list_emails') // never synced: syncs first
+    assert.equal(mail.configured, true)
+    assert.equal(mail.offline, false)
+    assert.deepEqual(mail.messages.map((m: any) => [m.id, m.subject, m.unread]), [['42', 'Dinner?', true]])
+    assert.equal(mail.categories.find((c: any) => c.category === 'primary').unread, 1)
+    mail = await call('list_emails', { category: 'promotions' })
+    assert.deepEqual(mail.messages.map((m: any) => m.subject), ['Sale'])
+    assert.equal((await call('list_emails', { category: 'promotions', unread_only: true })).messages.length, 0)
+    const msg = await call('get_email', { id: '42' })
+    assert.equal(msg.text, 'Sunday at six?')
+    assert.equal(msg.html, undefined)
+    assert.match(msg.gmailUrl, /^https:\/\/mail\.google\.com\//)
+    assert.equal((await call('get_email', { id: '41' })).text, 'Big sale')
+    assert.equal((await call('get_email', { id: '42', max_chars: 100 })).truncated, undefined)
+    await assert.rejects(call('get_email', { id: '7' }), /No email with id/)
+    assert.deepEqual(mockImap.violations, [])
+    assert.deepEqual(mockImap.messages[0].flags, [], 'still unread in Gmail')
+  }
+
+  // Brief: same cards as the app; read-only unless mark_seen
+  await call('create_task', { title: 'Due for the brief', parent_id: ms1.id, deadline: today })
+  let brief = await call('get_brief')
+  assert.equal(brief.lastSeenAt, null)
+  assert.equal(brief.cards.find((c: any) => c.id === 'today').summary, '1 due today')
+  assert.equal(brief.cards.find((c: any) => c.id === 'watch').summary, '1 new · 1 unwatched')
+  assert.match(brief.text, /^Since you were last here \(first visit\)/)
+  assert.equal(brief.markedSeenAt, undefined)
+  brief = await call('get_brief', { mark_seen: true })
+  assert.equal(brief.lastSeenAt, null)
+  assert.ok(brief.markedSeenAt)
+  const markedAt = brief.markedSeenAt
+  brief = await call('get_brief')
+  assert.equal(brief.lastSeenAt, markedAt)
+  assert.equal(brief.cards.find((c: any) => c.id === 'watch'), undefined, 'nothing new since the visit')
+  assert.ok(brief.cards.some((c: any) => c.id === 'today'), 'due today is not tied to the visit')
+  brief = await call('get_brief', { since: '2000-01-01T00:00:00Z' })
+  assert.equal(brief.since, '2000-01-01T00:00:00Z')
+  await assert.rejects(call('get_brief', { since: 'yesterday' }))
+
+  // Countdowns
+  assert.deepEqual(await call('get_countdowns'), [])
+  let cdown = await call('set_countdown', { root_id: project.id })
+  assert.deepEqual([cdown.title, cdown.rootId, cdown.targetDate, cdown.daysLeft], ['Project', project.id, null, null])
+  assert.ok(Array.isArray(cdown.parts) && typeof cdown.percent === 'number')
+  const launch = new Date()
+  launch.setDate(launch.getDate() + 10)
+  cdown = await call('set_countdown', { id: cdown.id, target_date: toLocalDateString(launch), title: 'Go Public' })
+  assert.deepEqual([cdown.title, cdown.daysLeft], ['Go Public', 10])
+  cdown = await call('set_countdown', { id: cdown.id, target_date: null })
+  assert.equal(cdown.daysLeft, null)
+  assert.deepEqual((await call('get_countdowns')).map((c: any) => c.title), ['Go Public'])
+  await assert.rejects(call('set_countdown', { title: 'x' }), /root_id/)
+  await assert.rejects(call('set_countdown', { root_id: 9999 }), /not found/)
+  await call('set_countdown', { id: cdown.id, delete: true })
+  assert.deepEqual(await call('get_countdowns'), [])
+
+  // Idea Vault: add_idea lands in the Inbox, authored by this server's agent
+  const idea = await call('add_idea', { title: 'Grappling hook', body: 'Swing **between** roofs', tags: ['Mechanic'] })
+  assert.deepEqual([idea.inbox, idea.status, idea.addedBy, idea.tags], [true, 'raw', 'claude-code', ['mechanic']])
+  const filedIdea = await call('add_idea', { title: 'Vault page', project_id: project.id, status: 'exploring', inbox: false })
+  assert.equal(filedIdea.projectTitle, 'Project')
+  let ideaList = await call('list_ideas')
+  assert.equal(ideaList.total, 2)
+  assert.deepEqual(ideaList.ideas.map((i: any) => i.title), ['Vault page', 'Grappling hook'])
+  assert.deepEqual((await call('list_ideas', { inbox: true })).ideas.map((i: any) => i.id), [idea.id])
+  assert.deepEqual((await call('list_ideas', { text: 'roofs' })).ideas.map((i: any) => i.id), [idea.id])
+  assert.deepEqual((await call('list_ideas', { project_id: project.id, status: ['exploring'] })).ideas.map((i: any) => i.id), [filedIdea.id])
+  const upd = await call('update_idea', { id: idea.id, add_tags: ['Movement'], project_id: project.id, status: 'approved', inbox: false })
+  assert.deepEqual([upd.tags, upd.projectId, upd.status, upd.inbox], [['mechanic', 'movement'], project.id, 'approved', false])
+  ideaList = await call('list_ideas', { tag: 'movement' })
+  assert.deepEqual(ideaList.ideas.map((i: any) => i.id), [idea.id])
+  await assert.rejects(call('update_idea', { id: idea.id, project_id: ms1.id }), /not a project/)
+  await assert.rejects(call('update_idea', { id: 9999, title: 'x' }), /not found/)
+
+  // Time tracking
+  {
+    const timed = await call('create_task', { title: 'Timed', parent_id: ms1.id, level: 'task' })
+    assert.equal((await call('stop_timer')).running, false)
+    const started = await call('start_timer', { task_id: timed.id, note: 'from chat' })
+    assert.equal(started.entry.taskId, timed.id)
+    assert.equal(started.entry.endedAt, null)
+    assert.equal(started.entry.note, 'from chat')
+    assert.equal((await call('stop_timer', { peek: true })).running.entry.id, started.entry.id)
+    await assert.rejects(call('start_timer', { task_id: vision.id }), /can't be tracked on a vision/)
+    const stopped = await call('stop_timer')
+    assert.equal(stopped.stopped.id, started.entry.id)
+    assert.ok(stopped.stopped.endedAt)
+    assert.equal(typeof stopped.duration, 'string')
+    const report = await call('get_time_report', { include_entries: true })
+    assert.equal(report.groupBy, 'day')
+    assert.equal(report.running, null)
+    assert.equal(report.entries.length, 1)
+    assert.equal(report.rows.some((r: any) => r.taskId === timed.id), true)
+    assert.equal(typeof report.total, 'string')
+    const byMonth = await call('get_time_report', { from: '2026-01-01', to: '2026-03-31', group_by: 'month' })
+    assert.equal(byMonth.buckets.length, 3)
+    await assert.rejects(call('get_time_report', { from: '2026-02-01', to: '2026-01-01' }), /ends before/)
+    const todayView = await call('get_today')
+    assert.equal(typeof todayView.weekTime.totalSeconds, 'number')
+  }
+  // Summarize channels: summaries come with get_watch_list in short form (Read list = toRead).
+  {
+    const app = openDatabase(join(dir, 'test.db'))
+    const w = new WatchRepository(app)
+    w.ingest(channelId, [
+      {
+        videoId: 'vid2',
+        title: 'Summarized episode',
+        description: 'Desc',
+        url: 'https://www.youtube.com/watch?v=vid2',
+        thumbnailUrl: null,
+        publishedAt: new Date(Date.now() + 120_000).toISOString(),
+        isShort: false
+      }
+    ])
+    w.markWatched(['vid1']) // else switching to Summarize would queue it too
+    w.setChannelMode(channelId, 'summarize')
+    w.recordApiUsage('vid2', { model: 'claude-haiku-5-5', inputTokens: 1000, outputTokens: 200, costUsd: 0.0002 })
+    w.saveSummary(
+      'vid2',
+      { tldr: 'It is about things.', keyPoints: ['Point one', 'Point two'], moments: [{ seconds: 90, label: 'Big claim' }] },
+      { model: 'claude-haiku-5-5', durationSeconds: 600, transcriptSource: 'youtube' }
+    )
+    app.close()
+  }
+  wl = await call('get_watch_list')
+  assert.deepEqual(wl.toRead.map((v: any) => v.videoId), ['vid2'])
+  assert.ok(!wl.unwatched.some((v: any) => v.videoId === 'vid2'))
+  assert.deepEqual(wl.toRead[0].summary, {
+    status: 'done',
+    tldr: 'It is about things.',
+    keyPoints: ['Point one', 'Point two'],
+    moments: [{ seconds: 90, label: 'Big claim', url: 'https://www.youtube.com/watch?v=vid2&t=90s' }],
+    durationSeconds: 600
+  })
+  assert.equal(wl.summaries.model, 'claude-haiku-5-5')
+  assert.ok(Math.abs(wl.summaries.monthSpentUsd - 0.0002) < 1e-9)
+  wl = await call('get_watch_list', { include_descriptions: false })
+  assert.equal(wl.toRead[0].summary.moments, undefined) // short form
+  assert.equal(wl.toRead[0].summary.tldr, 'It is about things.')
+  await call('mark_watched', { video_ids: ['vid2'] })
+  wl = await call('get_watch_list')
+  assert.deepEqual([wl.toRead.length, wl.recentlyRead.map((v: any) => v.videoId)], [0, ['vid2']])
+
   // Repository rules surface as tool errors
   await assert.rejects(call('create_task', { title: 'Bad', parent_id: vision.id, level: 'task' }), /must be a project/)
   await assert.rejects(call('move_task', { id: task.id, new_parent_id: project.id }), /only be moved under a milestone/)
@@ -156,5 +503,7 @@ try {
   console.log('mcp-smoke: all checks passed')
 } finally {
   await client.close()
+  feed.close()
+  await mockImap.close()
   rmSync(dir, { recursive: true, force: true })
 }

@@ -1,4 +1,4 @@
-import type { TaskNode } from '@shared/db/model.ts'
+import type { CalendarEvent, TaskNode } from '@shared/db/model.ts'
 import { daysBetween, parseLocalDate } from '@shared/db/dates.ts'
 
 export interface IndexedNode {
@@ -82,4 +82,43 @@ export function countCompleted(nodes: TaskNode[]): number {
 
 export function formatTimestamp(iso: string): string {
   return new Date(iso).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' })
+}
+
+// Per-machine UI conveniences only; all real data lives in SQLite.
+export function loadPref<T>(key: string, fallback: T): T {
+  try {
+    const raw = localStorage.getItem(`forge:${key}`)
+    return raw ? (JSON.parse(raw) as T) : fallback
+  } catch {
+    return fallback
+  }
+}
+export function savePref(key: string, value: unknown): void {
+  try {
+    localStorage.setItem(`forge:${key}`, JSON.stringify(value))
+  } catch {
+    /* ignore */
+  }
+}
+
+/** "09:05" → "9:05 AM" */
+export function formatClock(hhmm: string): string {
+  const [h, m] = hhmm.split(':').map(Number)
+  return `${h % 12 || 12}:${String(m).padStart(2, '0')} ${h < 12 ? 'AM' : 'PM'}`
+}
+
+/** How a calendar event reads on a given day: "All day", "9:00 AM – 10:00 AM", "until 1:00 AM". */
+export function eventTimeLabel(e: CalendarEvent, day: string): string {
+  if (e.allDay || !e.startTime || !e.endTime) return 'All day'
+  const starts = e.startDate === day
+  const ends = e.endDate === day
+  if (starts && ends) return e.startTime === e.endTime ? formatClock(e.startTime) : `${formatClock(e.startTime)} – ${formatClock(e.endTime)}`
+  if (starts) return `${formatClock(e.startTime)} →`
+  if (ends) return `until ${formatClock(e.endTime)}`
+  return 'All day'
+}
+
+/** Events that cover `day` (multi-day events show on every day they span). */
+export function eventsOn(events: CalendarEvent[], day: string): CalendarEvent[] {
+  return events.filter((e) => e.startDate <= day && e.endDate >= day)
 }

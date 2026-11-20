@@ -1,13 +1,25 @@
-import type { TaskWithPath } from '@shared/db/model.ts'
+import type { CalendarEvent, GoalItem, GoalStatus, TaskWithPath } from '@shared/db/model.ts'
+import { addDays } from '@shared/db/dates.ts'
+import type { MoneyCheck } from '@shared/money/model.ts'
+import { Amount, useHideAmounts } from '../money'
 import { useForge } from '../store'
-import { longDate } from '../lib'
+import { eventTimeLabel, eventsOn, longDate } from '../lib'
+import { CountdownCard } from '../components/CountdownCard'
+import { TimerButton } from '../components/Timer'
+import { formatDuration } from '@shared/db/model.ts'
 import { AssigneeTag, CheckButton, DeadlineChip, LevelTag, PriorityDot, RecurrenceTag } from '../components/Badges'
 
-export function TodayView(props: { onOpenTask: (id: number) => void }): React.JSX.Element {
-  const { today: view, tree } = useForge()
+export function TodayView(props: {
+  onOpenTask: (id: number) => void
+  moneyCheck?: MoneyCheck | null
+  onOpenMoney?: () => void
+  onOpenSettings: () => void
+  onOpenCountdown: () => void
+}): React.JSX.Element {
+  const { today: view, tree, events, calendars, countdowns, weekTime } = useForge()
   if (!view) return <div className="view" />
 
-  const total = view.overdue.length + view.dueToday.length + view.upcoming.length
+  const total = view.overdue.length + view.dueToday.length + view.upcoming.length + view.goals.length
 
   // Group upcoming items by date.
   const upcomingByDate = new Map<string, TaskWithPath[]>()
@@ -29,10 +41,40 @@ export function TodayView(props: { onOpenTask: (id: number) => void }): React.JS
             <Stat label="Overdue" value={view.overdue.length} tone="danger" />
             <Stat label="Due today" value={view.dueToday.length} tone="accent" />
             <Stat label="Next 7 days" value={view.upcoming.length} />
+            {weekTime && (
+              <div
+                className="stat time-stat"
+                title={
+                  weekTime.byProject.length
+                    ? weekTime.byProject.map((p) => `${p.title}: ${formatDuration(p.seconds)}`).join('\n')
+                    : 'Nothing tracked this week yet'
+                }
+              >
+                <span className="stat-value">{formatDuration(weekTime.totalSeconds)}</span>
+                <span className="stat-label">Tracked this week</span>
+              </div>
+            )}
           </div>
         </header>
 
         <div className="today-scroll">
+          <CalendarSection
+            today={view.today}
+            events={events}
+            configured={calendars.length > 0}
+            onOpenSettings={props.onOpenSettings}
+          />
+          {props.moneyCheck?.available && props.onOpenMoney && <MoneyCheckCard check={props.moneyCheck} onOpen={props.onOpenMoney} />}
+          {countdowns.map((c) => (
+            <CountdownCard
+              key={c.id}
+              status={c}
+              today={view.today}
+              onOpenTask={props.onOpenTask}
+              onOpenPage={props.onOpenCountdown}
+              nextLimit={3}
+            />
+          ))}
           {total === 0 ? (
             <div className="empty">
               <h2>{tree.length === 0 ? 'Nothing here yet' : 'All clear'}</h2>
@@ -44,6 +86,16 @@ export function TodayView(props: { onOpenTask: (id: number) => void }): React.JS
             </div>
           ) : (
             <>
+              {view.goals.length > 0 && (
+                <section className="today-section goals-section">
+                  <h2 className="section-title">
+                    Daily minimums <span className="count">{view.goals.length}</span>
+                  </h2>
+                  {view.goals.map((g) => (
+                    <GoalCard key={g.goal.id} goal={g} onOpen={props.onOpenTask} />
+                  ))}
+                </section>
+              )}
               {view.overdue.length > 0 && (
                 <Section title="Overdue" tone="danger" items={view.overdue} today={view.today} onOpen={props.onOpenTask} />
               )}
@@ -73,6 +125,101 @@ export function TodayView(props: { onOpenTask: (id: number) => void }): React.JS
           )}
         </div>
       </div>
+    </div>
+  )
+}
+
+/** Read-only events from Google Calendar for today and tomorrow, styled apart from tasks. */
+function CalendarSection(props: {
+  today: string
+  events: CalendarEvent[]
+  configured: boolean
+  onOpenSettings: () => void
+}): React.JSX.Element {
+  if (!props.configured) {
+    return (
+      <p className="muted calendar-hint">
+        <button type="button" className="link-btn inline" onClick={props.onOpenSettings}>
+          Connect Google Calendar
+        </button>{' '}
+        to see your appointments here.
+      </p>
+    )
+  }
+  const tomorrow = addDays(props.today, 1)
+  const days: [string, string][] = [
+    [props.today, 'Today'],
+    [tomorrow, 'Tomorrow']
+  ]
+  const count = eventsOn(props.events, props.today).length
+  return (
+    <section className="today-section calendar-section">
+      <h2 className="section-title">
+        Calendar <span className="count">{count}</span>
+      </h2>
+      {days.map(([day, label]) => {
+        const list = eventsOn(props.events, day)
+        return (
+          <div key={day} className="date-group">
+            <h3 className="date-heading">
+              {label} · {longDate(day)}
+            </h3>
+            {list.length === 0 ? (
+              <p className="muted event-empty">No events.</p>
+            ) : (
+              list.map((e) => <EventRow key={e.id} event={e} day={day} />)
+            )}
+          </div>
+        )
+      })}
+    </section>
+  )
+}
+
+/** Small "Money check": spent this week and transactions waiting to be sorted. */
+function MoneyCheckCard(props: { check: MoneyCheck; onOpen: () => void }): React.JSX.Element {
+  const { check: c } = props
+  const [hide, setHide] = useHideAmounts()
+  return (
+    <section className="money-check" onClick={props.onOpen} title="Open Money">
+      <h2 className="section-title">Money check</h2>
+      <div className="money-check-body">
+        <span>
+          Spent this week <Amount cents={c.spentThisWeekCents} className="money-check-amt" />
+        </span>
+        {c.uncategorized > 0 ? (
+          <span className="money-check-review">
+            {c.uncategorized} new transaction{c.uncategorized === 1 ? '' : 's'} to review
+          </span>
+        ) : (
+          <span className="muted">All sorted</span>
+        )}
+        {c.lastError && <span className="money-check-warn">SimpleFIN problem — see Money</span>}
+        <button
+          type="button"
+          className="link-btn money-check-hide"
+          onClick={(e) => {
+            e.stopPropagation()
+            setHide(!hide)
+          }}
+        >
+          {hide ? 'Show amounts' : 'Hide amounts'}
+        </button>
+      </div>
+    </section>
+  )
+}
+
+function EventRow(props: { event: CalendarEvent; day: string }): React.JSX.Element {
+  const e = props.event
+  return (
+    <div className={`event-row${e.allDay ? ' all-day' : ''}`} title={e.description ?? undefined}>
+      <span className="event-time">{eventTimeLabel(e, props.day)}</span>
+      <div className="today-main">
+        <div className="today-title">{e.title}</div>
+        {e.location && <div className="today-path">{e.location}</div>}
+      </div>
+      <span className="event-cal">{e.calendarName}</span>
     </div>
   )
 }
@@ -127,10 +274,75 @@ function TodayRow(props: { task: TaskWithPath; today: string; onOpen: (id: numbe
         </div>
         {t.path.length > 0 && <div className="today-path">{t.path.join(' › ')}</div>}
       </div>
+      <TimerButton task={t} />
       <RecurrenceTag recurrence={t.recurrence} />
       <LevelTag level={t.level} />
       <PriorityDot priority={t.priority} />
       <DeadlineChip deadline={t.deadline} today={props.today} />
+    </div>
+  )
+}
+
+function GoalCard(props: { goal: GoalStatus; onOpen: (id: number) => void }): React.JSX.Element {
+  const { goal: g } = props
+  const finishByLabel = g.finishBy ? longDate(g.finishBy) : ''
+  return (
+    <div className={`goal-card${g.metToday ? ' met' : ''}`}>
+      <div className="goal-head" onClick={() => props.onOpen(g.goal.id)} title="Open in Tasks">
+        <div className="today-main">
+          <div className="today-title">Today's {g.dailyMinimum}: {g.goal.title}</div>
+          {g.goal.path.length > 0 && <div className="today-path">{g.goal.path.join(' › ')}</div>}
+        </div>
+        {g.streak > 0 && (
+          <span className="goal-streak" title="Days in a row the minimum was met">
+            {g.streak}-day streak
+          </span>
+        )}
+        <span className="goal-count">
+          {g.doneToday} of {g.dailyMinimum} done today
+        </span>
+      </div>
+      {g.todayItems.length === 0 ? (
+        <p className="muted goal-empty">Nothing left under this goal.</p>
+      ) : (
+        g.todayItems.map((t) => <GoalRow key={t.id} item={t} onOpen={props.onOpen} />)
+      )}
+      <div className="goal-foot muted">
+        {g.remaining === 0
+          ? 'Everything under this goal is done.'
+          : `${g.remaining} of ${g.total} left · on pace to finish ${longDate(g.projectedFinish!)}`}
+        {g.behind &&
+          (g.requiredPace !== null ? (
+            <span className="goal-pace">
+              {' '}
+              · To finish by {finishByLabel}, about {g.requiredPace} a day would do it.
+            </span>
+          ) : (
+            <span className="goal-pace"> · The finish-by date ({finishByLabel}) has passed; set a new one when you're ready.</span>
+          ))}
+      </div>
+    </div>
+  )
+}
+
+function GoalRow(props: { item: GoalItem; onOpen: (id: number) => void }): React.JSX.Element {
+  const { item: t } = props
+  const forge = useForge()
+  const done = t.status === 'done'
+  return (
+    <div className={`today-row goal-row${done ? ' done' : ''}`} onClick={() => props.onOpen(t.id)} title="Open in Tasks">
+      <CheckButton checked={done} onToggle={() => void (done ? forge.reopen(t) : forge.complete(t))} />
+      <div className="today-main">
+        <div className="today-title">
+          {t.title}
+          {t.status === 'in_progress' && <span className="mini-status in_progress">In progress</span>}
+          {t.status === 'blocked' && <span className="mini-status blocked">Blocked</span>}
+          {t.status === 'review' && <span className="mini-status review">Review</span>}
+        </div>
+        {t.path.length > 0 && <div className="today-path">{t.path.join(' › ')}</div>}
+      </div>
+      {!done && <TimerButton task={t} />}
+      <LevelTag level={t.level} />
     </div>
   )
 }

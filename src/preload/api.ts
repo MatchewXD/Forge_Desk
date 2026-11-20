@@ -1,16 +1,105 @@
 // The typed API the preload script exposes to the renderer as `window.forge`.
 // Type-only module: shared by preload (implementation) and renderer (consumer).
 import type {
+  Asset,
+  AssetFolder,
+  AssetRoot,
+  AssetScanResult,
+  AssetSearch,
+  AssetSearchResult,
   Assignee,
+  Status,
+  UpdateAssetInput,
+  CalendarEvent,
+  CalendarSource,
   Note,
   QueueStatus,
   CreateTaskInput,
+  CreateIdeaInput,
+  Idea,
+  IdeaImage,
+  IdeaQuery,
+  IdeaSearchResult,
+  IdeaSortUndo,
+  IdeaStatus,
+  IdeaToTaskInput,
+  UpdateIdeaInput,
   Task,
   TaskNode,
   TodayView,
   TreeOptions,
-  UpdateTaskInput
+  UpdateTaskInput,
+  WatchChannel,
+  WatchCheckResult,
+  WatchChannelMode,
+  WatchList,
+  WatchVideo,
+  ClockifyImportResult,
+  ClockifyMapping,
+  ClockifyPreview,
+  RunningTimer,
+  TimeEntryFilter,
+  TimeEntryInput,
+  TimeEntryWithPath,
+  TimeReport,
+  TimeReportQuery,
+  UpdateTimeEntryInput,
+  WeekTime,
+  WatchSummaryStats
 } from '../shared/db/model.ts'
+import type { WeeklyRecap } from '../shared/db/recap.ts'
+import type { WebsiteConfig, WebsiteTaskboard } from '../shared/website/model.ts'
+import type { EmailAccountInput, EmailList, EmailMessage, EmailSyncResult } from '../shared/email/model.ts'
+import type {
+  CategoryKind,
+  CategoryRule,
+  CsvImportResult,
+  CsvImportTarget,
+  ManualAccountInput,
+  MoneyAccount,
+  MoneyCategory,
+  MoneyCheck,
+  MoneyOverview,
+  MoneyTransaction,
+  MonthlySpending,
+  RefreshResult,
+  RuleMatch,
+  SortGroup,
+  SortUndo,
+  TransactionPage,
+  TransactionQuery,
+  UpdateAccountInput
+} from '../shared/money/model.ts'
+import type {
+  CommandRun,
+  MergePlan,
+  MergeResult,
+  ReviewBranchStatus,
+  ReviewDiff,
+  ReviewItem
+} from '../shared/review/model.ts'
+import type { Brief } from '../shared/brief/model.ts'
+import type {
+  Countdown,
+  CountdownStatus,
+  CreateCountdownInput,
+  UpdateCountdownInput
+} from '../shared/db/countdown.ts'
+
+/** The summary queue's state (main process only; mirrors SummarizerProgress in watch-summarizer.ts). */
+export interface WatchSummarizerStatus {
+  running: boolean
+  done: number
+  total: number
+  currentTitle: string | null
+  stopped: 'no_key' | 'auth' | 'cap' | 'rate' | null
+  message: string | null
+  finishedAt: string | null
+  /** An Anthropic API key is saved in Windows Credential Manager (the key itself never leaves the main process) */
+  hasApiKey: boolean
+  /** yt-dlp was found (optional; used for transcripts and catch-up when installed) */
+  hasYtDlp: boolean
+}
 
 export type IpcResult<T> = { ok: true; data: T } | { ok: false; error: string }
 
@@ -18,6 +107,8 @@ export interface ForgeApi {
   getTree(opts?: TreeOptions): Promise<TaskNode[]>
   getToday(today?: string): Promise<TodayView>
   getAncestors(id: number): Promise<Task[]>
+  /** Weekly recap for the week containing `date` (default: this week) */
+  getWeeklyRecap(date?: string): Promise<WeeklyRecap>
   createTask(input: CreateTaskInput): Promise<Task>
   updateTask(id: number, patch: UpdateTaskInput): Promise<Task>
   moveTask(id: number, newParentId: number | null, index?: number): Promise<Task>
@@ -28,14 +119,216 @@ export interface ForgeApi {
   deleteTask(id: number): Promise<void>
   dbPath(): Promise<string>
   getQueueStatus(): Promise<QueueStatus>
+  /** Saved Supabase URL + public anon key for the website taskboard, or null */
+  getWebsiteConfig(): Promise<WebsiteConfig | null>
+  /** Validate and save it (rejects service-role / secret keys) */
+  saveWebsiteConfig(config: WebsiteConfig): Promise<WebsiteConfig>
+  /** Read-only website taskboard; cached, contacts the site at most every 5 min (1 min with refresh) */
+  getWebsiteTaskboard(refresh?: boolean): Promise<WebsiteTaskboard>
+  getWatchList(): Promise<WatchList>
+  markWatched(videoId: string): Promise<WatchVideo>
+  markUnwatched(videoId: string): Promise<WatchVideo>
+  /** Resolve a channel URL / @handle over the network and follow it (current videos count as seen). */
+  addWatchChannel(input: string, hideShorts: boolean): Promise<WatchChannel>
+  removeWatchChannel(channelId: string): Promise<void>
+  setWatchHideShorts(channelId: string, hide: boolean): Promise<WatchChannel>
+  /** Check every channel's feed now (also runs on start and on a timer in the main process). */
+  checkWatchFeeds(): Promise<WatchCheckResult>
+  /** Calendar occurrences overlapping [from, to] (inclusive dates), from the cached feeds */
+  getCalendarEvents(from: string, to?: string): Promise<CalendarEvent[]>
+  listCalendars(): Promise<CalendarSource[]>
+  /** Add a feed by its secret iCal address and download it. The address is never sent back. */
+  addCalendar(name: string, url: string): Promise<CalendarSource[]>
+  renameCalendar(id: string, name: string): Promise<CalendarSource[]>
+  removeCalendar(id: string): Promise<CalendarSource[]>
+  /** Re-download every feed now */
+  refreshCalendars(): Promise<CalendarSource[]>
+  /** Fires after calendar feeds were re-downloaded or changed */
+  onCalendarChange(cb: () => void): () => void
+  email: EmailApi
+  /**
+   * Link the member's private Patreon RSS link to a channel (fetched first; stored only in
+   * watch-secrets.json in the app's data folder, never returned).
+   */
+  setWatchPatreon(channelId: string, url: string): Promise<WatchChannel>
+  /** Unlink the Patreon feed (forgets the link and the Patreon episodes) */
+  removeWatchPatreon(channelId: string): Promise<WatchChannel>
+  /**
+   * The Brief ("Since you were last here"). lastSeenAt: the visit to compare against; omit it to use
+   * the stored last visit (the page passes the value it opened with, so cards don't vanish while open).
+   */
+  getBrief(lastSeenAt?: string | null): Promise<Brief>
+  /** Record a visit now (opening the Brief, or "Mark all seen"); returns the stored time. */
+  markBriefSeen(): Promise<string>
+  /** Every countdown with readiness, per-part breakdown, next items and days left */
+  getCountdowns(today?: string): Promise<CountdownStatus[]>
+  createCountdown(input: CreateCountdownInput): Promise<Countdown>
+  updateCountdown(id: number, patch: UpdateCountdownInput): Promise<Countdown>
+  deleteCountdown(id: number): Promise<void>
+  /** Watch (Watch List) or Summarize (Read list) */
+  setWatchChannelMode(channelId: string, mode: WatchChannelMode): Promise<WatchChannel>
+  /** Summary queue state + whether an API key is saved */
+  getWatchSummarizer(): Promise<WatchSummarizerStatus>
+  /** Verify the key with Anthropic (free call), then save it to Windows Credential Manager only */
+  setAnthropicKey(key: string): Promise<WatchSummarizerStatus>
+  removeAnthropicKey(): Promise<WatchSummarizerStatus>
+  setWatchSummarySettings(patch: { model?: string; monthlyCapUsd?: number }): Promise<WatchSummaryStats>
+  /** Try a failed summary again now */
+  retryWatchSummary(videoId: string): Promise<WatchVideo>
+  /** Start the summary queue now (it also runs after every feed check) */
+  runWatchSummaries(): Promise<WatchSummarizerStatus>
+  /** Summary queue progress, pushed by the main process */
+  onWatchSummarizer(cb: (s: WatchSummarizerStatus) => void): () => void
   /** Fires when the database is changed by another process (e.g. the MCP server). */
   onExternalChange(cb: () => void): () => void
+  assets: AssetsApi
+  money: MoneyApi
+  review: ReviewApi
+  ideas: IdeasApi
+  time: TimeApi
+}
+
+/** Money (personal finances). Read-only towards the bank: SimpleFIN only ever fetches. */
+export interface MoneyApi {
+  overview(): Promise<MoneyOverview>
+  /** Today screen card (never creates the money file) */
+  check(): Promise<MoneyCheck>
+  transactions(q?: TransactionQuery): Promise<TransactionPage>
+  spending(month?: string): Promise<MonthlySpending>
+  /** learn (default true) saves a rule for the transaction's source */
+  setCategory(id: string, categoryId: number | null, learn?: boolean): Promise<MoneyTransaction>
+  sortGroups(): Promise<SortGroup[]>
+  sortGroup(sourceKey: string, categoryId: number): Promise<SortUndo>
+  undoSort(undo: SortUndo): Promise<void>
+  rules(): Promise<CategoryRule[]>
+  createRule(pattern: string, match: RuleMatch, categoryId: number): Promise<CategoryRule>
+  updateRule(id: number, patch: { pattern?: string; match?: RuleMatch; categoryId?: number }): Promise<CategoryRule>
+  deleteRule(id: number): Promise<void>
+  createCategory(name: string, kind?: CategoryKind): Promise<MoneyCategory>
+  updateCategory(id: number, patch: { name?: string; kind?: CategoryKind; budgetCents?: number | null }): Promise<MoneyCategory>
+  deleteCategory(id: number): Promise<void>
+  createAccount(input: ManualAccountInput): Promise<MoneyAccount>
+  updateAccount(id: number, patch: UpdateAccountInput): Promise<MoneyAccount>
+  deleteAccount(id: number): Promise<void>
+  /** Claim a SimpleFIN setup token (the access URL goes to Windows Credential Manager), then fetch */
+  connect(setupToken: string): Promise<RefreshResult>
+  disconnect(): Promise<void>
+  refresh(): Promise<RefreshResult>
+  /** Opens a file picker; null if cancelled */
+  importCsv(target: CsvImportTarget): Promise<CsvImportResult | null>
+  setAiAccess(on: boolean): Promise<boolean>
+  /** Delete the money file and its key (when the key is lost) */
+  reset(): Promise<void>
+  onChange(cb: () => void): () => void
+}
+
+/** Read-only Gmail. The app password never reaches the renderer after it is saved. */
+export interface EmailApi {
+  /** Cached headers + per-tab counts (no network) */
+  list(): Promise<EmailList>
+  /** One message with its body, fetched live with BODY.PEEK (stays unread in Gmail) */
+  get(id: string): Promise<EmailMessage>
+  /** Sync now (also on start and every 5 minutes) */
+  sync(): Promise<EmailSyncResult>
+  /** Log in with these details without saving them */
+  testAccount(input: EmailAccountInput): Promise<{ ok: true; address: string; mailbox: string }>
+  /** Test, then save (DPAPI-encrypted) and sync */
+  saveAccount(input: EmailAccountInput): Promise<{ address: string }>
+  /** Forget the address + app password and the cached mail */
+  removeAccount(): Promise<void>
+}
+
+/** Review & Merge page. Merging runs only from the user's click; nothing here pushes. */
+export interface ReviewApi {
+  /** Items in Review, newest first, with their parsed hand-back report */
+  list(): Promise<ReviewItem[]>
+  /** Live git state of the item's branch (base, ahead/behind, files, unmerged branches it was built on, blockers) */
+  status(taskId: number): Promise<ReviewBranchStatus>
+  /** Files changed + diff, read-only */
+  diff(taskId: number): Promise<ReviewDiff>
+  /** Exactly what Merge would run, for the confirmation dialog */
+  plan(taskId: number): Promise<MergePlan>
+  /** Merge (refuses if the branch tip isn't `expectedTip` any more) and run the checks */
+  merge(taskId: number, expectedTip: string): Promise<MergeResult>
+  /** Undo a merge made here whose checks failed */
+  undoMerge(taskId: number, mergeCommit: string): Promise<CommandRun>
+  /** Run a follow-up command that the item's report listed */
+  runFollowUp(taskId: number, command: string): Promise<CommandRun>
+  /** Queue a claude-code item to resolve merge conflicts on the same branch */
+  requestConflictFix(taskId: number, conflicts: string[]): Promise<Task>
+  sendBack(taskId: number, note: string): Promise<Task>
+  markDone(taskId: number): Promise<Task>
+}
+
+/** Idea Vault: ideas that aren't tasks yet. */
+export interface IdeasApi {
+  search(q?: IdeaQuery): Promise<IdeaSearchResult>
+  get(id: number): Promise<Idea | null>
+  /** The Inbox, oldest first (the sorting order) */
+  inbox(): Promise<Idea[]>
+  counts(): Promise<{ total: number; inbox: number }>
+  tags(): Promise<{ tag: string; count: number }[]>
+  create(input: CreateIdeaInput): Promise<Idea>
+  update(id: number, patch: UpdateIdeaInput): Promise<Idea>
+  /** Sort out of the Inbox; returns the undo record */
+  file(id: number, choice: { projectId: number | null; tags: string[]; status?: IdeaStatus }): Promise<IdeaSortUndo>
+  undoSort(undo: IdeaSortUndo): Promise<Idea>
+  delete(id: number): Promise<void>
+  images(ideaId: number): Promise<IdeaImage[]>
+  /** dataUrl: base64 data: URL of a PNG / JPEG / GIF / WebP */
+  addImage(ideaId: number, name: string, dataUrl: string): Promise<IdeaImage>
+  removeImage(imageId: number): Promise<void>
+  toTask(ideaId: number, input: IdeaToTaskInput): Promise<{ idea: Idea; task: Task }>
+}
+
+/** Time tracking (timer, entries, reports, Clockify import). */
+export interface TimeApi {
+  running(): Promise<RunningTimer | null>
+  /** Start a timer on an item; stops any other running timer first */
+  start(taskId: number): Promise<RunningTimer>
+  /** Stop the running timer (null if none was running) */
+  stop(): Promise<TimeEntryWithPath | null>
+  entries(filter?: TimeEntryFilter): Promise<TimeEntryWithPath[]>
+  addEntry(input: TimeEntryInput): Promise<TimeEntryWithPath>
+  updateEntry(id: number, patch: UpdateTimeEntryInput): Promise<TimeEntryWithPath>
+  deleteEntry(id: number): Promise<void>
+  report(query: TimeReportQuery): Promise<TimeReport>
+  week(today?: string): Promise<WeekTime>
+  /** Save dialog + write the report's entries as CSV; resolves the path, or null if cancelled */
+  exportCsv(query: TimeReportQuery): Promise<string | null>
+  /** File dialog + read a Clockify Detailed report (CSV/XLSX); null if cancelled */
+  pickClockifyFile(): Promise<ClockifyPreview | null>
+  /** Import the file read by pickClockifyFile with this project mapping */
+  importClockify(mapping: ClockifyMapping): Promise<ClockifyImportResult>
+}
+
+/** AI asset library. Files are shown via forge-asset://file/<id> and forge-asset://thumb/<id>. */
+export interface AssetsApi {
+  search(q?: AssetSearch): Promise<AssetSearchResult>
+  get(id: number): Promise<Asset | null>
+  update(id: number, patch: UpdateAssetInput): Promise<Asset>
+  /** Store dimensions/duration learned by the player */
+  setMediaInfo(id: number, info: { width?: number; height?: number; duration?: number }): Promise<Asset>
+  rescan(): Promise<AssetScanResult>
+  folders(): Promise<AssetFolder[]>
+  tags(): Promise<{ tag: string; count: number }[]>
+  projects(): Promise<{ id: number; title: string; status: Status }[]>
+  roots(): Promise<AssetRoot[]>
+  addRoot(path: string): Promise<AssetRoot[]>
+  removeRoot(path: string): Promise<AssetRoot[]>
+  /** Folder picker; null if cancelled */
+  pickFolder(): Promise<string | null>
+  showInFolder(id: number): Promise<void>
+  hasFfmpeg(): Promise<boolean>
+  /** Fires after a rescan (file watcher / roots change) changed the index. */
+  onChange(cb: () => void): () => void
 }
 
 export const CHANNELS = {
   getTree: 'tasks:getTree',
   getToday: 'tasks:getToday',
   getAncestors: 'tasks:getAncestors',
+  getWeeklyRecap: 'tasks:weeklyRecap',
   createTask: 'tasks:create',
   updateTask: 'tasks:update',
   moveTask: 'tasks:move',
@@ -46,5 +339,120 @@ export const CHANNELS = {
   deleteTask: 'tasks:delete',
   dbPath: 'app:dbPath',
   getQueueStatus: 'queue:status',
-  dbChanged: 'db:changed'
+  getWebsiteConfig: 'website:getConfig',
+  saveWebsiteConfig: 'website:saveConfig',
+  getWebsiteTaskboard: 'website:getTaskboard',
+  getWatchList: 'watch:list',
+  markWatched: 'watch:markWatched',
+  markUnwatched: 'watch:markUnwatched',
+  addWatchChannel: 'watch:addChannel',
+  removeWatchChannel: 'watch:removeChannel',
+  setWatchHideShorts: 'watch:setHideShorts',
+  checkWatchFeeds: 'watch:check',
+  setWatchPatreon: 'watch:setPatreon',
+  removeWatchPatreon: 'watch:removePatreon',
+  getBrief: 'brief:get',
+  markBriefSeen: 'brief:markSeen',
+  getCountdowns: 'countdowns:list',
+  createCountdown: 'countdowns:create',
+  updateCountdown: 'countdowns:update',
+  deleteCountdown: 'countdowns:delete',
+  setWatchChannelMode: 'watch:setMode',
+  getWatchSummarizer: 'watch:summarizer',
+  setAnthropicKey: 'watch:setApiKey',
+  removeAnthropicKey: 'watch:removeApiKey',
+  setWatchSummarySettings: 'watch:summarySettings',
+  retryWatchSummary: 'watch:retrySummary',
+  runWatchSummaries: 'watch:runSummaries',
+  watchSummarizerChanged: 'watch:summarizerChanged',
+  dbChanged: 'db:changed',
+  emailList: 'email:list',
+  emailGet: 'email:get',
+  emailSync: 'email:sync',
+  emailTestAccount: 'email:testAccount',
+  emailSaveAccount: 'email:saveAccount',
+  emailRemoveAccount: 'email:removeAccount',
+  assetsSearch: 'assets:search',
+  assetsGet: 'assets:get',
+  assetsUpdate: 'assets:update',
+  assetsSetMediaInfo: 'assets:setMediaInfo',
+  assetsRescan: 'assets:rescan',
+  assetsFolders: 'assets:folders',
+  assetsTags: 'assets:tags',
+  assetsProjects: 'assets:projects',
+  assetsRoots: 'assets:roots',
+  assetsAddRoot: 'assets:addRoot',
+  assetsRemoveRoot: 'assets:removeRoot',
+  assetsPickFolder: 'assets:pickFolder',
+  assetsShowInFolder: 'assets:showInFolder',
+  assetsFfmpeg: 'assets:ffmpeg',
+  assetsChanged: 'assets:changed',
+  getCalendarEvents: 'calendar:events',
+  listCalendars: 'calendar:list',
+  addCalendar: 'calendar:add',
+  renameCalendar: 'calendar:rename',
+  removeCalendar: 'calendar:remove',
+  refreshCalendars: 'calendar:refresh',
+  calendarChanged: 'calendar:changed',
+  moneyOverview: 'money:overview',
+  moneyCheck: 'money:check',
+  moneyTransactions: 'money:transactions',
+  moneySpending: 'money:spending',
+  moneySetCategory: 'money:setCategory',
+  moneySortGroups: 'money:sortGroups',
+  moneySortGroup: 'money:sortGroup',
+  moneyUndoSort: 'money:undoSort',
+  moneyRules: 'money:rules',
+  moneyCreateRule: 'money:createRule',
+  moneyUpdateRule: 'money:updateRule',
+  moneyDeleteRule: 'money:deleteRule',
+  moneyCreateCategory: 'money:createCategory',
+  moneyUpdateCategory: 'money:updateCategory',
+  moneyDeleteCategory: 'money:deleteCategory',
+  moneyCreateAccount: 'money:createAccount',
+  moneyUpdateAccount: 'money:updateAccount',
+  moneyDeleteAccount: 'money:deleteAccount',
+  moneyConnect: 'money:connect',
+  moneyDisconnect: 'money:disconnect',
+  moneyRefresh: 'money:refresh',
+  moneyImportCsv: 'money:importCsv',
+  moneySetAiAccess: 'money:setAiAccess',
+  moneyReset: 'money:reset',
+  moneyChanged: 'money:changed',
+  reviewList: 'review:list',
+  reviewStatus: 'review:status',
+  reviewDiff: 'review:diff',
+  reviewPlan: 'review:plan',
+  reviewMerge: 'review:merge',
+  reviewUndoMerge: 'review:undoMerge',
+  reviewRunFollowUp: 'review:runFollowUp',
+  reviewRequestConflictFix: 'review:requestConflictFix',
+  reviewSendBack: 'review:sendBack',
+  reviewMarkDone: 'review:markDone',
+  ideasSearch: 'ideas:search',
+  ideasGet: 'ideas:get',
+  ideasInbox: 'ideas:inbox',
+  ideasCounts: 'ideas:counts',
+  ideasTags: 'ideas:tags',
+  ideasCreate: 'ideas:create',
+  ideasUpdate: 'ideas:update',
+  ideasFile: 'ideas:file',
+  ideasUndoSort: 'ideas:undoSort',
+  ideasDelete: 'ideas:delete',
+  ideasImages: 'ideas:images',
+  ideasAddImage: 'ideas:addImage',
+  ideasRemoveImage: 'ideas:removeImage',
+  ideasToTask: 'ideas:toTask',
+  timeRunning: 'time:running',
+  timeStart: 'time:start',
+  timeStop: 'time:stop',
+  timeEntries: 'time:entries',
+  timeAddEntry: 'time:addEntry',
+  timeUpdateEntry: 'time:updateEntry',
+  timeDeleteEntry: 'time:deleteEntry',
+  timeReport: 'time:report',
+  timeWeek: 'time:week',
+  timeExportCsv: 'time:exportCsv',
+  timePickClockify: 'time:pickClockify',
+  timeImportClockify: 'time:importClockify'
 } as const

@@ -1,6 +1,8 @@
 import type { DatabaseSync, SQLInputValue } from 'node:sqlite'
 import {
   ASSIGNEES,
+  GOAL_LEVELS,
+  MAX_DAILY_MINIMUM,
   PRIORITIES,
   QUEUE_MAX_HOURS,
   RECURRENCES,
@@ -11,6 +13,8 @@ import {
   type Assignee,
   type Completion,
   type CreateTaskInput,
+  type GoalItem,
+  type GoalStatus,
   type ListTasksFilter,
   type Level,
   type Note,
@@ -27,7 +31,9 @@ import {
   type TreeOptions,
   type UpdateTaskInput
 } from './model.ts'
-import { addDays, firstOccurrence, isValidDate, nextOccurrence, toLocalDateString } from './dates.ts'
+import { addDays, daysBetween, firstOccurrence, isValidDate, nextOccurrence, toLocalDateString } from './dates.ts'
+import { buildWeeklyRecap, type WeeklyRecap } from './recap.ts'
+import { trackedSecondsByTask } from './time.ts'
 
 interface TaskRow {
   id: number
@@ -41,6 +47,8 @@ interface TaskRow {
   recurrence: Recurrence | null
   assignee: Assignee
   repo_path: string | null
+  daily_minimum: number | null
+  finish_by: string | null
   sort_order: number
   created_at: string
   updated_at: string
@@ -82,6 +90,8 @@ function toTask(r: TaskRow): Task {
     recurrence: r.recurrence ?? null,
     assignee: r.assignee ?? 'me',
     repoPath: r.repo_path ?? null,
+    dailyMinimum: r.daily_minimum ?? null,
+    finishBy: r.finish_by ?? null,
     sortOrder: r.sort_order,
     createdAt: r.created_at,
     updatedAt: r.updated_at,
@@ -229,7 +239,7 @@ export class TaskRepository {
     const { rootId, view = 'all', assignee } = opts
     const nodes = new Map<number, TaskNode>()
     for (const t of this.listTasks()) {
-      nodes.set(t.id, { ...t, children: [], progress: 0, leafCount: 0, leafDone: 0 })
+      nodes.set(t.id, { ...t, children: [], progress: 0, leafCount: 0, leafDone: 0, trackedSeconds: 0 })
     }
     const roots: TaskNode[] = []
     for (const n of nodes.values()) {
@@ -243,6 +253,8 @@ export class TaskRepository {
     }
     sortRec(roots)
     for (const r of roots) computeProgress(r)
+    const tracked = trackedSecondsByTask(this.db)
+    for (const r of roots) computeTracked(r, tracked)
 
     let forest = roots
     if (rootId !== undefined) {
@@ -318,14 +330,129 @@ export class TaskRepository {
       }
       return { ...t, path }
     }
+    const { goals, covered } = this.goalStatuses(today, withPath)
+    // Items under a goal show in the goal's section only, never twice.
     const open = all
-      .filter((t) => t.status !== 'done' && t.deadline && t.deadline <= horizon)
+      .filter((t) => t.status !== 'done' && t.deadline && t.deadline <= horizon && !covered.has(t.id))
       .sort(byDeadlineThenPriority)
     return {
       today,
+      goals,
       overdue: open.filter((t) => t.deadline! < today).map(withPath),
       dueToday: open.filter((t) => t.deadline === today).map(withPath),
       upcoming: open.filter((t) => t.deadline! > today).map(withPath)
+    }
+  }
+
+  /** Today's state of every open daily-minimum goal, in tree order (same as TodayView.goals). */
+  getGoals(today: string = toLocalDateString()): GoalStatus[] {
+    return this.getToday(today).goals
+  }
+
+  /**
+   * Weekly recap (Monday to Sunday) for the week containing `date` (default: this week):
+   * everything completed in it grouped by project › milestone, counts, daily-minimum streaks and
+   * highlights (finished milestones/projects). Rules in recap.ts (`buildWeeklyRecap`).
+   */
+  getWeeklyRecap(date?: string, today: string = toLocalDateString()): WeeklyRecap {
+    if (date != null && !isValidDate(date)) throw new TaskError(`Invalid date: ${date} (expected YYYY-MM-DD)`)
+    if (!isValidDate(today)) throw new TaskError(`Invalid date: ${today} (expected YYYY-MM-DD)`)
+    return buildWeeklyRecap(this.getTree(), this.listCompletions(), date ?? today, today)
+  }
+
+  /**
+   * Daily-minimum goals for `today`, plus the ids of every item under a goal (`covered`), which
+   * the regular Today lists leave out. Rules:
+   * - Today's N = items finished today under the goal + the next open leaves in tree order,
+   *   topped up to N. Extra work today earns no credit for tomorrow, and missed days never
+   *   pile up: every day asks for N again.
+   * - Days are local dates (completed_at converted to the local calendar day).
+   * - Recurring items (and their checklists) are skipped: they never stay done.
+   */
+  private goalStatuses(
+    today: string,
+    withPath: (t: Task) => TaskWithPath
+  ): { goals: GoalStatus[]; covered: Set<number> } {
+    const goals: GoalStatus[] = []
+    const covered = new Set<number>()
+    const visit = (n: TaskNode): void => {
+      if (n.dailyMinimum && n.status !== 'done') goals.push(this.goalStatus(n, today, withPath, covered))
+      for (const c of n.children) visit(c)
+    }
+    for (const r of this.getTree()) visit(r)
+    return { goals, covered }
+  }
+
+  private goalStatus(
+    goal: TaskNode,
+    today: string,
+    withPath: (t: Task) => TaskWithPath,
+    covered: Set<number>
+  ): GoalStatus {
+    const n = goal.dailyMinimum!
+    const leaves: GoalItem[] = []
+    const walk = (node: TaskNode, path: string[]): void => {
+      // Recurring items keep their place on the regular Today lists (they never stay done).
+      if (node.recurrence) return
+      if (node !== goal) covered.add(node.id)
+      if (node.children.length === 0) {
+        const { children: _c, progress: _p, leafCount: _l, leafDone: _d, isContext: _x, completions: _y, trackedSeconds: _s, ...task } = node
+        leaves.push({ ...task, path })
+        covered.add(node.id)
+        return
+      }
+      const childPath = node === goal ? path : [...path, node.title]
+      for (const c of node.children) walk(c, childPath)
+    }
+    walk(goal, [])
+
+    const doneOn = new Map<string, number>()
+    for (const l of leaves) {
+      if (l.status !== 'done' || !l.completedAt) continue
+      const day = toLocalDateString(new Date(l.completedAt))
+      doneOn.set(day, (doneOn.get(day) ?? 0) + 1)
+    }
+    const doneTodayIds = new Set(
+      leaves.filter((l) => l.status === 'done' && l.completedAt && toLocalDateString(new Date(l.completedAt)) === today).map((l) => l.id)
+    )
+    const doneToday = doneTodayIds.size
+    const open = leaves.filter((l) => l.status !== 'done')
+    const slotsToday = Math.max(0, n - doneToday)
+    const pick = new Set([...doneTodayIds, ...open.slice(0, slotsToday).map((l) => l.id)])
+    const todayItems = leaves.filter((l) => pick.has(l.id))
+
+    const metToday = doneToday >= n
+    let streak = 0
+    for (let d = metToday ? today : addDays(today, -1); (doneOn.get(d) ?? 0) >= n; d = addDays(d, -1)) streak++
+
+    const remaining = open.length
+    let projectedFinish: string | null = null
+    if (remaining > 0) {
+      const after = remaining - slotsToday
+      projectedFinish = after <= 0 ? today : addDays(today, Math.ceil(after / n))
+    }
+    const behind = !!(goal.finishBy && projectedFinish && projectedFinish > goal.finishBy)
+    let requiredPace: number | null = null
+    if (behind) {
+      // Days left including today; today's pace counts what's already done today.
+      const days = daysBetween(today, goal.finishBy!) + 1
+      requiredPace = days > 0 ? Math.ceil((remaining + doneToday) / days) : null
+    }
+
+    const { children: _c, progress: _p, leafCount: _l, leafDone: _d, isContext: _x, completions: _y, trackedSeconds: _s, ...goalTask } = goal
+    return {
+      goal: withPath(goalTask),
+      dailyMinimum: n,
+      finishBy: goal.finishBy,
+      todayItems,
+      doneToday,
+      metToday,
+      streak,
+      remaining,
+      total: leaves.length,
+      projectedFinish,
+      behind,
+      requiredPace
     }
   }
 
@@ -357,6 +484,9 @@ export class TaskRepository {
     validateFields({ status, priority, deadline: input.deadline, recurrence, assignee })
     validateRecurrence(level, recurrence)
     const repoPath = this.checkRepoPath(level, input.repoPath)
+    const dailyMinimum = input.dailyMinimum ?? null
+    const finishBy = input.finishBy || null
+    validateGoal(level, dailyMinimum, finishBy)
     let deadline = input.deadline ?? null
     if (recurrence && !deadline) deadline = firstOccurrence(recurrence, toLocalDateString())
 
@@ -368,9 +498,9 @@ export class TaskRepository {
       const result = this.db
         .prepare(
           `INSERT INTO tasks (parent_id, level, title, description, status, deadline, priority,
-                              recurrence, assignee, repo_path, sort_order, created_at, updated_at,
-                              completed_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+                              recurrence, assignee, repo_path, daily_minimum, finish_by, sort_order,
+                              created_at, updated_at, completed_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
         .run(
           parentId,
@@ -383,6 +513,8 @@ export class TaskRepository {
           recurrence,
           assignee,
           repoPath,
+          dailyMinimum,
+          finishBy,
           next.n,
           now,
           now,
@@ -436,6 +568,19 @@ export class TaskRepository {
       if (repoPath !== current.repoPath) {
         sets.push('repo_path = ?')
         params.push(repoPath)
+      }
+    }
+    if (patch.dailyMinimum !== undefined || patch.finishBy !== undefined) {
+      const dailyMinimum = patch.dailyMinimum !== undefined ? patch.dailyMinimum : current.dailyMinimum
+      const finishBy = patch.finishBy !== undefined ? patch.finishBy || null : current.finishBy
+      validateGoal(current.level, dailyMinimum, finishBy)
+      if (dailyMinimum !== current.dailyMinimum) {
+        sets.push('daily_minimum = ?')
+        params.push(dailyMinimum)
+      }
+      if (finishBy !== current.finishBy) {
+        sets.push('finish_by = ?')
+        params.push(finishBy)
       }
     }
     let deadline = patch.deadline !== undefined ? patch.deadline || null : current.deadline
@@ -581,7 +726,7 @@ export class TaskRepository {
   }
 
   /**
-   * Start a queue session for `hours` (0 < hours <= 12). Refuses if another runner is alive,
+   * Start a queue session for `hours` (0 < hours <= QUEUE_MAX_HOURS = 16). Refuses if another runner is alive,
    * unless `force` (e.g. the previous session crashed but its heartbeat is still recent).
    */
   queueStart(hours: number, opts: { force?: boolean; now?: Date } = {}): QueueStatus {
@@ -779,6 +924,14 @@ function prune(
   return out
 }
 
+/** trackedSeconds = time logged on the item plus everything under it. */
+function computeTracked(n: TaskNode, own: Map<number, number>): number {
+  let sum = own.get(n.id) ?? 0
+  for (const c of n.children) sum += computeTracked(c, own)
+  n.trackedSeconds = sum
+  return sum
+}
+
 function computeProgress(n: TaskNode): void {
   if (n.children.length === 0) {
     n.leafCount = 1
@@ -796,6 +949,20 @@ function computeProgress(n: TaskNode): void {
     n.leafDone += c.leafDone
   }
   n.progress = sum / n.children.length
+}
+
+function validateGoal(level: Level, dailyMinimum: number | null, finishBy: string | null): void {
+  if (dailyMinimum !== null) {
+    if (!Number.isInteger(dailyMinimum) || dailyMinimum < 1 || dailyMinimum > MAX_DAILY_MINIMUM) {
+      throw new TaskError(`Daily minimum must be a whole number from 1 to ${MAX_DAILY_MINIMUM} (or null)`)
+    }
+  }
+  if (finishBy !== null && !isValidDate(finishBy)) {
+    throw new TaskError(`Invalid finish-by date "${finishBy}" (expected YYYY-MM-DD)`)
+  }
+  if ((dailyMinimum !== null || finishBy !== null) && !GOAL_LEVELS.includes(level)) {
+    throw new TaskError(`Only milestones and tasks can have a daily-minimum goal, not a ${level}`)
+  }
 }
 
 function validateRecurrence(level: Level, recurrence: Recurrence | null | undefined): void {

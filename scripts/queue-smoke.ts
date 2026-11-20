@@ -58,7 +58,7 @@ try {
     repo.createTask({ parentId, title, assignee: 'claude-code', priority })
 
   // Start
-  assert.match((await q('start', '--hours', '13')).error, /at most 12/)
+  assert.match((await q('start', '--hours', '17')).error, /at most 16/)
   const started = await q('start', '--hours', '1')
   assert.equal(started.event, 'started')
   assert.match((await q('start')).error, /already idle/) // one runner at a time

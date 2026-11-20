@@ -58,7 +58,7 @@ Data is stored in `%APPDATA%\ForgeDesk\forge-desk.db` (override with the `FORGE_
 Let a Claude Code session pick up queued work by itself while you only talk to Claude in chat:
 
 1. Open a terminal in the folder that contains all your linked repos (`E:\Coding`) and start Claude Code there, with Remote Control if you want to watch it from your phone: `claude --remote-control "Work queue"`.
-2. Run `/work-queue` (4 hours) or `/work-queue 8` (max 12).
+2. Run `/work-queue` (4 hours) or `/work-queue 8` (max 16).
 3. Anything assigned to *Claude Code* under a project with a Repo path is picked up automatically, highest priority first, one at a time, each in a fresh subagent following `/next-task`. Finished items land in **Review** with a report note.
 4. The sidebar badge in Forge Desk shows whether the queue is waiting, working, paused, stopped or not responding. Claude in chat can check it (`get_queue_status`) and pause/resume it (`set_queue_paused`).
 
@@ -66,9 +66,9 @@ It never pushes or merges. It skips (blocks with a note) tasks whose repo has un
 
 ### Desktop shortcuts: Forge Workday / Forge Weekend
 
-Run `npm run install:shortcuts` once (or `npm run install:shortcuts -- -Hours 6` to change the queue length; default 8, max 12). It puts two shortcuts on the desktop, with the Forge Desk icon plus a badge:
+Run `npm run install:shortcuts` once (or `npm run install:shortcuts -- -Hours 6` to change the queue length; default 16, max 16). It puts two shortcuts on the desktop, with the Forge Desk icon plus a badge:
 
-- **Forge Workday** (amber play badge): opens the Claude desktop app and Forge Desk, then a Windows Terminal tab in `E:\Coding` running `claude --remote-control "Work queue" --permission-mode acceptEdits "/work-queue 8"`.
+- **Forge Workday** (amber play badge): opens the Claude desktop app and Forge Desk, then a Windows Terminal tab in `E:\Coding` running `claude --remote-control "Work queue" --permission-mode acceptEdits "/work-queue 16"`.
 - **Forge Weekend** (blue moon badge): opens only the Claude desktop app and Forge Desk.
 
 Anything already running is skipped (the Claude Code tab too, if a `/work-queue` runner is alive). Problems (an app not installed, `claude` not on PATH) show in a message box. The shortcuts run `tools/shortcuts/launch.ps1` from this checkout, so re-run `install:shortcuts` if the repo moves. Try it without launching anything: `powershell -ExecutionPolicy Bypass -File tools/shortcuts/launch.ps1 -Mode Workday -DryRun`.

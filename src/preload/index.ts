@@ -11,6 +11,7 @@ const api: ForgeApi = {
   getTree: (opts) => call(CHANNELS.getTree, opts),
   getToday: (today) => call(CHANNELS.getToday, today),
   getAncestors: (id) => call(CHANNELS.getAncestors, id),
+  getWeeklyRecap: (date) => call(CHANNELS.getWeeklyRecap, date),
   createTask: (input) => call(CHANNELS.createTask, input),
   updateTask: (id, patch) => call(CHANNELS.updateTask, id, patch),
   moveTask: (id, newParentId, index) => call(CHANNELS.moveTask, id, newParentId, index),
@@ -21,10 +22,153 @@ const api: ForgeApi = {
   deleteTask: (id) => call(CHANNELS.deleteTask, id),
   dbPath: () => call(CHANNELS.dbPath),
   getQueueStatus: () => call(CHANNELS.getQueueStatus),
+  getWebsiteConfig: () => call(CHANNELS.getWebsiteConfig),
+  saveWebsiteConfig: (config) => call(CHANNELS.saveWebsiteConfig, config),
+  getWebsiteTaskboard: (refresh) => call(CHANNELS.getWebsiteTaskboard, refresh),
+  getWatchList: () => call(CHANNELS.getWatchList),
+  markWatched: (videoId) => call(CHANNELS.markWatched, videoId),
+  markUnwatched: (videoId) => call(CHANNELS.markUnwatched, videoId),
+  addWatchChannel: (input, hideShorts) => call(CHANNELS.addWatchChannel, input, hideShorts),
+  removeWatchChannel: (channelId) => call(CHANNELS.removeWatchChannel, channelId),
+  setWatchHideShorts: (channelId, hide) => call(CHANNELS.setWatchHideShorts, channelId, hide),
+  checkWatchFeeds: () => call(CHANNELS.checkWatchFeeds),
+  email: {
+    list: () => call(CHANNELS.emailList),
+    get: (id) => call(CHANNELS.emailGet, id),
+    sync: () => call(CHANNELS.emailSync),
+    testAccount: (input) => call(CHANNELS.emailTestAccount, input),
+    saveAccount: (input) => call(CHANNELS.emailSaveAccount, input),
+    removeAccount: () => call(CHANNELS.emailRemoveAccount)
+  },
+  getCalendarEvents: (from, to) => call(CHANNELS.getCalendarEvents, from, to),
+  listCalendars: () => call(CHANNELS.listCalendars),
+  addCalendar: (name, url) => call(CHANNELS.addCalendar, name, url),
+  renameCalendar: (id, name) => call(CHANNELS.renameCalendar, id, name),
+  removeCalendar: (id) => call(CHANNELS.removeCalendar, id),
+  refreshCalendars: () => call(CHANNELS.refreshCalendars),
+  onCalendarChange: (cb) => {
+    const listener = (): void => cb()
+    ipcRenderer.on(CHANNELS.calendarChanged, listener)
+    return () => ipcRenderer.removeListener(CHANNELS.calendarChanged, listener)
+  },
+  setWatchPatreon: (channelId, url) => call(CHANNELS.setWatchPatreon, channelId, url),
+  removeWatchPatreon: (channelId) => call(CHANNELS.removeWatchPatreon, channelId),
+  getBrief: (lastSeenAt) => call(CHANNELS.getBrief, lastSeenAt),
+  markBriefSeen: () => call(CHANNELS.markBriefSeen),
+  getCountdowns: (today) => call(CHANNELS.getCountdowns, today),
+  createCountdown: (input) => call(CHANNELS.createCountdown, input),
+  updateCountdown: (id, patch) => call(CHANNELS.updateCountdown, id, patch),
+  deleteCountdown: (id) => call(CHANNELS.deleteCountdown, id),
+  setWatchChannelMode: (channelId, mode) => call(CHANNELS.setWatchChannelMode, channelId, mode),
+  getWatchSummarizer: () => call(CHANNELS.getWatchSummarizer),
+  setAnthropicKey: (key) => call(CHANNELS.setAnthropicKey, key),
+  removeAnthropicKey: () => call(CHANNELS.removeAnthropicKey),
+  setWatchSummarySettings: (patch) => call(CHANNELS.setWatchSummarySettings, patch),
+  retryWatchSummary: (videoId) => call(CHANNELS.retryWatchSummary, videoId),
+  runWatchSummaries: () => call(CHANNELS.runWatchSummaries),
+  onWatchSummarizer: (cb) => {
+    const listener = (_e: unknown, s: Parameters<typeof cb>[0]): void => cb(s)
+    ipcRenderer.on(CHANNELS.watchSummarizerChanged, listener)
+    return () => ipcRenderer.removeListener(CHANNELS.watchSummarizerChanged, listener)
+  },
   onExternalChange: (cb) => {
     const listener = (): void => cb()
     ipcRenderer.on(CHANNELS.dbChanged, listener)
     return () => ipcRenderer.removeListener(CHANNELS.dbChanged, listener)
+  },
+  assets: {
+    search: (q) => call(CHANNELS.assetsSearch, q),
+    get: (id) => call(CHANNELS.assetsGet, id),
+    update: (id, patch) => call(CHANNELS.assetsUpdate, id, patch),
+    setMediaInfo: (id, info) => call(CHANNELS.assetsSetMediaInfo, id, info),
+    rescan: () => call(CHANNELS.assetsRescan),
+    folders: () => call(CHANNELS.assetsFolders),
+    tags: () => call(CHANNELS.assetsTags),
+    projects: () => call(CHANNELS.assetsProjects),
+    roots: () => call(CHANNELS.assetsRoots),
+    addRoot: (path) => call(CHANNELS.assetsAddRoot, path),
+    removeRoot: (path) => call(CHANNELS.assetsRemoveRoot, path),
+    pickFolder: () => call(CHANNELS.assetsPickFolder),
+    showInFolder: (id) => call(CHANNELS.assetsShowInFolder, id),
+    hasFfmpeg: () => call(CHANNELS.assetsFfmpeg),
+    onChange: (cb) => {
+      const listener = (): void => cb()
+      ipcRenderer.on(CHANNELS.assetsChanged, listener)
+      return () => ipcRenderer.removeListener(CHANNELS.assetsChanged, listener)
+    }
+  },
+  money: {
+    overview: () => call(CHANNELS.moneyOverview),
+    check: () => call(CHANNELS.moneyCheck),
+    transactions: (q) => call(CHANNELS.moneyTransactions, q),
+    spending: (month) => call(CHANNELS.moneySpending, month),
+    setCategory: (id, categoryId, learn) => call(CHANNELS.moneySetCategory, id, categoryId, learn),
+    sortGroups: () => call(CHANNELS.moneySortGroups),
+    sortGroup: (sourceKey, categoryId) => call(CHANNELS.moneySortGroup, sourceKey, categoryId),
+    undoSort: (undo) => call(CHANNELS.moneyUndoSort, undo),
+    rules: () => call(CHANNELS.moneyRules),
+    createRule: (pattern, match, categoryId) => call(CHANNELS.moneyCreateRule, pattern, match, categoryId),
+    updateRule: (id, patch) => call(CHANNELS.moneyUpdateRule, id, patch),
+    deleteRule: (id) => call(CHANNELS.moneyDeleteRule, id),
+    createCategory: (name, kind) => call(CHANNELS.moneyCreateCategory, name, kind),
+    updateCategory: (id, patch) => call(CHANNELS.moneyUpdateCategory, id, patch),
+    deleteCategory: (id) => call(CHANNELS.moneyDeleteCategory, id),
+    createAccount: (input) => call(CHANNELS.moneyCreateAccount, input),
+    updateAccount: (id, patch) => call(CHANNELS.moneyUpdateAccount, id, patch),
+    deleteAccount: (id) => call(CHANNELS.moneyDeleteAccount, id),
+    connect: (token) => call(CHANNELS.moneyConnect, token),
+    disconnect: () => call(CHANNELS.moneyDisconnect),
+    refresh: () => call(CHANNELS.moneyRefresh),
+    importCsv: (target) => call(CHANNELS.moneyImportCsv, target),
+    setAiAccess: (on) => call(CHANNELS.moneySetAiAccess, on),
+    reset: () => call(CHANNELS.moneyReset),
+    onChange: (cb) => {
+      const listener = (): void => cb()
+      ipcRenderer.on(CHANNELS.moneyChanged, listener)
+      return () => ipcRenderer.removeListener(CHANNELS.moneyChanged, listener)
+    }
+  },
+  review: {
+    list: () => call(CHANNELS.reviewList),
+    status: (taskId) => call(CHANNELS.reviewStatus, taskId),
+    diff: (taskId) => call(CHANNELS.reviewDiff, taskId),
+    plan: (taskId) => call(CHANNELS.reviewPlan, taskId),
+    merge: (taskId, expectedTip) => call(CHANNELS.reviewMerge, taskId, expectedTip),
+    undoMerge: (taskId, mergeCommit) => call(CHANNELS.reviewUndoMerge, taskId, mergeCommit),
+    runFollowUp: (taskId, command) => call(CHANNELS.reviewRunFollowUp, taskId, command),
+    requestConflictFix: (taskId, conflicts) => call(CHANNELS.reviewRequestConflictFix, taskId, conflicts),
+    sendBack: (taskId, note) => call(CHANNELS.reviewSendBack, taskId, note),
+    markDone: (taskId) => call(CHANNELS.reviewMarkDone, taskId)
+  },
+  ideas: {
+    search: (q) => call(CHANNELS.ideasSearch, q),
+    get: (id) => call(CHANNELS.ideasGet, id),
+    inbox: () => call(CHANNELS.ideasInbox),
+    counts: () => call(CHANNELS.ideasCounts),
+    tags: () => call(CHANNELS.ideasTags),
+    create: (input) => call(CHANNELS.ideasCreate, input),
+    update: (id, patch) => call(CHANNELS.ideasUpdate, id, patch),
+    file: (id, choice) => call(CHANNELS.ideasFile, id, choice),
+    undoSort: (undo) => call(CHANNELS.ideasUndoSort, undo),
+    delete: (id) => call(CHANNELS.ideasDelete, id),
+    images: (ideaId) => call(CHANNELS.ideasImages, ideaId),
+    addImage: (ideaId, name, dataUrl) => call(CHANNELS.ideasAddImage, ideaId, name, dataUrl),
+    removeImage: (imageId) => call(CHANNELS.ideasRemoveImage, imageId),
+    toTask: (ideaId, input) => call(CHANNELS.ideasToTask, ideaId, input)
+  },
+  time: {
+    running: () => call(CHANNELS.timeRunning),
+    start: (taskId) => call(CHANNELS.timeStart, taskId),
+    stop: () => call(CHANNELS.timeStop),
+    entries: (filter) => call(CHANNELS.timeEntries, filter),
+    addEntry: (input) => call(CHANNELS.timeAddEntry, input),
+    updateEntry: (id, patch) => call(CHANNELS.timeUpdateEntry, id, patch),
+    deleteEntry: (id) => call(CHANNELS.timeDeleteEntry, id),
+    report: (query) => call(CHANNELS.timeReport, query),
+    week: (today) => call(CHANNELS.timeWeek, today),
+    exportCsv: (query) => call(CHANNELS.timeExportCsv, query),
+    pickClockifyFile: () => call(CHANNELS.timePickClockify),
+    importClockify: (mapping) => call(CHANNELS.timeImportClockify, mapping)
   }
 }
 
