@@ -21,6 +21,7 @@ import { CountdownView } from './views/CountdownView'
 import { IdeasView } from './views/IdeasView'
 import { TimeView } from './views/TimeView'
 import { FocusView } from './views/FocusView'
+import { UpdateBanner } from './components/UpdateBanner'
 import { ancestorIds, countCompleted, indexTree, loadPref, savePref } from './lib'
 import type { AddTarget } from './components/TaskTree'
 
@@ -186,6 +187,7 @@ export default function App(): React.JSX.Element {
             />
           )}
         </main>
+        <UpdateBanner />
         {focus && forge.loaded && <FocusView onExit={() => setFocus(false)} />}
         {forge.notice && (
           <div

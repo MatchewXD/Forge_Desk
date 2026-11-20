@@ -1,5 +1,6 @@
 // Types for the Review & Merge page (Forge #160). Renderer-safe: types only, no Node imports.
 import type { Assignee, Task } from '../db/model.ts'
+import type { VersionBump } from '../update/model.ts'
 
 /** The hand-back report a /next-task run leaves as a note, parsed. */
 export interface ReviewReport {
@@ -89,6 +90,11 @@ export interface MergePlan {
   /** Commands, in order, as they will run */
   steps: string[]
   verification: string[]
+  /**
+   * The semver-minor bump of package.json (+ package-lock.json) that is amended into the merge
+   * commit, from the base branch's version; null when the repo has no package.json version.
+   */
+  versionBump: VersionBump | null
   /** Reasons merging is refused right now (dirty tree, queue busy, …) */
   blockers: string[]
   /** Things to know before confirming (unmerged branches it was built on, …) */
@@ -114,6 +120,8 @@ export interface MergeResult {
   branch: string | null
   /** The merge commit (short hash) when the merge went in */
   mergeCommit: string | null
+  /** package.json version after the merge's bump (null when nothing was bumped) */
+  version: string | null
   /** Conflicting files (outcome 'conflict'); the merge was aborted */
   conflicts: string[]
   runs: CommandRun[]

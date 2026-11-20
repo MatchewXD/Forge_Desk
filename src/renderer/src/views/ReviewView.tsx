@@ -420,6 +420,12 @@ function MergeDialog({ item, onClose }: { item: ReviewItem; onClose: () => void 
             ))}
             <p>This will run, in order (stopping at the first failure). Nothing is pushed.</p>
             <pre className="plan-steps">{plan.steps.join('\n')}</pre>
+            {plan.versionBump && (
+              <p className="muted">
+                The version goes from {plan.versionBump.from} to {plan.versionBump.to} (semver minor), amended into the
+                merge commit, so the installed app knows a newer build is ready.
+              </p>
+            )}
             <p className="muted">
               On a conflict the merge is aborted and everything is left as it was. If a check fails the merge stays
               (local only) and you can undo it here. On success the item is marked done.
@@ -457,6 +463,12 @@ function MergeDialog({ item, onClose }: { item: ReviewItem; onClose: () => void 
               </ul>
             )}
             <RunLog runs={[...result.runs, ...extra]} />
+            {result.outcome === 'merged' && result.version && (
+              <p className="muted">
+                The version is now {result.version}. For Forge Desk itself, the installed app then offers to rebuild and
+                install it.
+              </p>
+            )}
             {note && <div className="review-flag ok">{note}</div>}
             <div className="review-actions">
               {result.outcome === 'conflict' && !note && (

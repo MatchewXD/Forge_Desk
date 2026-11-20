@@ -30,11 +30,12 @@ A personal Windows desktop app for managing all of my projects in one place: lon
 - `npm run dist` — build the Windows installer: `dist/Forge-Desk-Setup-<version>.exe` (unpacked app in `dist/win-unpacked/`)
 - `npm run test:queue` — end-to-end test of the `/work-queue` runner script against throwaway git repos and a temp database
 - `npm run test:review` — Review & Merge module: report/CLAUDE.md parsing, branch status, merge plan, refusals, clean merge, conflict, failing checks + undo, send back, never pushing — against throwaway git repos (with a bare origin) and a temp database
+- `npm run test:update` — versions + "newer Forge Desk is ready": semver compare/bump, package.json/lock rewriting, and `UpdateService` (base-branch version, refusals, a rebuild with a fake `dist` script that streams output and finds the installer) against a throwaway checkout
 - `npm run install:commands` — install/refresh the user-level Claude Code commands (`/next-task`, `/work-queue`) from `tools/claude-code/` into `~/.claude/commands/` (`install:next-task` is an alias)
 - `npm run install:shortcuts [-- -Hours N]` — create/refresh the **Forge Workday** / **Forge Weekend** desktop shortcuts (see Phase 1.9). Windows PowerShell 5.1, no build step
 - `npm run queue -- <start|wait|done|stop|status>` — the `/work-queue` runner (`scripts/queue.ts`); `npm run queue:wait` = `queue wait`. Normally called by the `/work-queue` session, not by hand
 
-**Verification commands:** `npm run typecheck`, `npm run test:db`, `npm run test:assets`, `npm run test:watch`, `npm run test:brief`, `npm run test:countdown`, `npm run test:ideas`, `npm run test:time`, `npm run test:mcp`, `npm run test:queue`, `npm run test:website`, `npm run test:calendar`, `npm run test:email`, `npm run test:money`, `npm run test:review`, `npm run build` (the Review page runs exactly this line's commands after a merge; keep it on one line)
+**Verification commands:** `npm run typecheck`, `npm run test:db`, `npm run test:assets`, `npm run test:watch`, `npm run test:brief`, `npm run test:countdown`, `npm run test:ideas`, `npm run test:time`, `npm run test:mcp`, `npm run test:queue`, `npm run test:website`, `npm run test:calendar`, `npm run test:email`, `npm run test:money`, `npm run test:review`, `npm run test:update`, `npm run build` (the Review page runs exactly this line's commands after a merge; keep it on one line)
 
 ## Layout
 
@@ -105,6 +106,12 @@ src/
     git.ts          `git -C <repo> …` helpers (argument lists, no shell) + runCommand() for checks
     service.ts      ReviewService: list items in Review, branch status, merge plan, merge, undo, follow-ups
     index.ts        Public entry point (Node-only)
+  shared/update/    Versions + "A newer Forge Desk is ready" (Forge #175) — NO Electron or React imports
+    model.ts        Types (UpdateStatus, VersionBump, …), installerFileName(). Renderer-safe.
+    version.ts      Pure semver: parseSemver, compareVersions, isNewer, bumpMinor. Renderer-safe.
+    package-version.ts  Read/rewrite package.json + package-lock.json versions (format kept); bumpRepoVersion()
+    service.ts      UpdateService: checkout's base-branch version vs the running app; rebuild (`npm run dist`)
+    index.ts        Public entry point (Node-only)
   shared/brief/     The Brief ("Since you were last here") — NO Electron or React imports
     model.ts        Types, timeAgo(), briefToText(). Renderer-safe.
     cards.ts        One BriefCardProvider per card + BRIEF_CARDS (page order). Add new cards here.
@@ -139,13 +146,14 @@ electron-builder.yml  Windows installer config (NSIS, per-user) — `npm run dis
 - **Runtime npm dependencies of the main process must be bundled** (the installer ships no `node_modules`): `@anthropic-ai/sdk` is listed in `electron.vite.config.ts` › `main.build.externalizeDeps.exclude`. Add any new one there too.
 - **All business rules live in `TaskRepository`** (assets: `AssetRepository`; Watch List: `WatchRepository`; countdowns: `CountdownRepository`; Idea Vault: `IdeaRepository`; time tracking: `TimeRepository`), never in IPC handlers or UI. The app and the MCP server must behave identically, so anything both need goes in `src/shared/db`.
 - `src/shared/db` uses only erasable TypeScript (no enums, no parameter properties, no namespaces) and `.ts` extensions on relative imports, so it runs directly under `node` with type stripping as well as through Vite.
-- The renderer may import **only** `db/model.ts`, `db/dates.ts`, `db/board.ts`, `db/timeline.ts`, `db/nav.ts`, `db/recap.ts`, `db/countdown.ts`, `db/markdown.ts`, `website/model.ts`, `email/model.ts`, `email/sanitize.ts`, `money/model.ts`, `review/model.ts` and `brief/model.ts` from shared (types/pure helpers; each must also be listed in `tsconfig.web.json`). Never import an `index.ts`, `repository.ts`, `assets.ts` or `service.ts`, or anything in `shared/calendar`, into renderer code.
+- The renderer may import **only** `db/model.ts`, `db/dates.ts`, `db/board.ts`, `db/timeline.ts`, `db/nav.ts`, `db/recap.ts`, `db/countdown.ts`, `db/markdown.ts`, `website/model.ts`, `email/model.ts`, `email/sanitize.ts`, `money/model.ts`, `review/model.ts`, `update/model.ts`, `update/version.ts` and `brief/model.ts` from shared (types/pure helpers; each must also be listed in `tsconfig.web.json`). Never import an `index.ts`, `repository.ts`, `assets.ts` or `service.ts`, or anything in `shared/calendar`, into renderer code.
 - Calendar rules live in `CalendarService` (`src/shared/calendar`), the calendar counterpart of `TaskRepository`; the main process and the MCP server only wrap it.
 - `src/shared/website` and `src/shared/brief` follow the same erasable-TypeScript / `.ts`-import rules. The website module is **strictly read-only** towards the site: GET requests to `/rest/v1/` only, `apikey` header only (no Bearer), and only a public anon / `sb_publishable_` key is accepted.
 - `src/shared/email` follows the same rules and is **strictly read-only** towards Gmail: `ImapClient.command()` runs `assertReadOnly()` on every command (only CAPABILITY / LOGIN / LIST / EXAMINE / UID SEARCH / UID FETCH with `BODY.PEEK` / NOOP / LOGOUT; never SELECT, STORE, COPY, MOVE, EXPUNGE, APPEND, CREATE, DELETE, RENAME, CLOSE, non-PEEK `BODY[]` or `RFC822`). The address + app password live only in the DPAPI file, never in the DB, logs, errors or (after saving) the renderer.
 - `src/shared/money` follows the same rules, plus the Money security rules in Phase 1.13 (read-only towards the bank, secrets only in Credential Manager, money data only in the encrypted file, no MCP access unless switched on). Money business rules live in `MoneyRepository`.
 - Deadlines are local calendar dates stored as `YYYY-MM-DD` text. Timestamps (`created_at`, etc.) are ISO strings.
 - Schema changes: append a new migration to `schema.ts`; never edit a shipped one.
+- **Versions (Forge #175):** don't change `version` in package.json on a task branch. Merging from the Review page bumps the semver-minor version (package.json + package-lock.json, amended into the merge commit), which is what tells the installed app a newer build is ready. **In every /next-task hand-back report for this repo**, add this point under "Needs your attention": "Merge from the Review page so the version gets its minor bump (if merging by hand, bump the minor version in package.json and package-lock.json in the merge commit), then rebuild and install from the banner in the installed app." Write it without backticks: backticked npm commands there become follow-up buttons on the Review page.
 
 ## Data model
 
@@ -287,7 +295,7 @@ Data/UI: `assignee` field and filter (Tasks page), `review` status, append-only 
 - The installed app uses the same database as dev and the MCP server (`%APPDATA%\ForgeDesk\forge-desk.db`, via `defaultDbPath()`). Install and uninstall never touch it.
 - Only `out/**` and `package.json` ship (`!node_modules/**`): the main and preload bundles need only Electron and Node built-ins, and React is compiled into the renderer bundle. The main process's one runtime npm dependency, `@anthropic-ai/sdk` (Watch List summaries), is bundled into `out/main` (`externalizeDeps.exclude` in `electron.vite.config.ts`), so the exclusion still holds; bundle any new one the same way, or remove the exclusion.
 - `electronDist` reuses `node_modules/electron/dist`, so builds don't re-download Electron.
-- **Updating:** bump `version` in package.json, run `npm run dist`, then run the new Setup exe over the old install. The same `appId` makes it an in-place upgrade. There is no auto-update.
+- **Updating:** merging from the Review page bumps the minor version; the installed app then shows "A newer Forge Desk is ready" and its button runs `npm run dist` in the checkout and starts the new Setup exe (see **Versions + rebuild notice** below). By hand: bump `version`, run `npm run dist`, run the new Setup exe over the old install. The same `appId` makes it an in-place upgrade. There is no download/auto-update.
 - Unsigned: Windows SmartScreen shows "Windows protected your PC" on first run; click *More info › Run anyway*.
 
 ### Phase 1.8 — /next-task in every repo (done)
@@ -393,9 +401,18 @@ Sidebar **Review** page (`views/ReviewView.tsx`, rules in `src/shared/review/ser
   - **Conflict:** `git merge --abort`, switch back to the branch that was checked out, note on the item; the dialog offers **Ask Claude Code to resolve**, which creates a claude-code item next to it (same parent and level, high priority) telling it to merge the base into the *existing* branch, resolve, verify and commit there (no merging into base, no push).
   - **Checks fail:** the merge stays (local only), the item stays in Review with a note and the failing output; **Undo merge** does `git reset --keep HEAD^1`, only while the base is checked out, HEAD is still that merge commit and the tree is clean.
   - **Success:** note "Merged `<branch>` into `<base>` as `<hash>`", item marked done, checkout left on the base branch. Follow-up commands from the report's "Needs your attention" (backticked `npm …`/`node …`/`npx …` etc., never git) are offered as buttons; each runs only after a confirm, and only commands parsed from that report can be run.
+- **Version bump** (Forge #175): when the base branch's package.json has a semver `version`, the merge bumps the minor version (`0.1.0` → `0.2.0`) in package.json and package-lock.json (root + `packages[""]`; indentation/line endings kept) and amends it into the merge commit (`git add` + `git commit --amend --no-edit`), so there is still one merge commit and **Undo merge** takes the bump out too. Shown in the dialog's steps (`MergePlan.versionBump`) and in the result/note ("Version bumped to …"; `MergeResult.version`). Repos without a package.json version are merged as before.
 - **Send back:** your note + status `todo`. **Mark done without merging:** note + complete.
 - **Never pushes.** There is no push button; pushing stays manual. `test:review` checks a bare origin is untouched.
 - One merge/follow-up at a time per repo (in-process lock). Git runs with argument lists (`spawnSync('git', ['-C', repo, …])`), `GIT_TERMINAL_PROMPT=0`; checks and follow-ups run through the shell in the repo folder (20-min timeout, output capped).
+
+### Versions + rebuild notice (Forge #175)
+Merging used to leave the installed app on its old build. Now:
+- **Sidebar footer** shows the real version and build date: `v<version> · built <date>` (hover: full time). Both are baked into the renderer bundle at build time (`__APP_VERSION__` / `__BUILD_DATE__`, `define` in `electron.vite.config.ts`, declared in `src/renderer/src/env.d.ts`).
+- **Version bumps** happen on merge from the Review page (see Phase 1.14 and Conventions › Versions).
+- **"A newer Forge Desk is ready. Rebuild and install?"** (`components/UpdateBanner.tsx`, floating card top-right): the main process's `UpdateService` compares `app.getVersion()` with the package.json version committed on the **checkout's base branch** (`git show main:package.json`, whatever is checked out) — at start (after 5 s), every `UPDATE_CHECK_MINUTES` (30) and after a Review-page merge. Checkout = `FORGE_DESK_CHECKOUT`, else `E:\Coding\Forge_Desk`. Only the installed app checks (`app.isPackaged`; `FORGE_DESK_UPDATE_CHECK=1` turns it on in dev for testing).
+- **Rebuild and install** runs `npm run dist` in the checkout with live output in the banner, then starts `dist/Forge-Desk-Setup-<version>.exe` (detached) and quits Forge Desk after 2 s so the installer can replace it. Refused (button disabled, reasons listed, "Check again") while the checkout isn't on its base branch, has uncommitted changes, or has no `node_modules`. It never pulls, pushes, switches branches or edits files in the checkout (`dist/` and `out/` are build output). One build at a time.
+- **Not now** (or ×) hides the banner for that version (localStorage `forge:updateDismissed`); a later version shows it again.
 
 ### Brief — "Since you were last here" (done)
 Sidebar **Brief** page, the landing page (the app always opens on it): a one-screen summary of what changed since Matt last looked, whatever the time of day. MCP `get_brief` gives Claude in chat the same summary.

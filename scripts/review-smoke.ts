@@ -4,7 +4,8 @@
 // unmerged branches it was built on), the merge plan, refusals (dirty tree, queue busy in the repo,
 // branch moved), a clean merge (--no-ff, checks run, item done, follow-up commands), a conflict
 // (aborted, everything as it was, "Ask Claude Code to resolve"), failing checks (+ undo), send back,
-// mark done, and that nothing is ever pushed.
+// mark done, the semver-minor version bump amended into each merge commit (Forge #175), and that
+// nothing is ever pushed.
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
@@ -111,7 +112,17 @@ try {
   write(work, 'followup.mjs', "import { writeFileSync } from 'node:fs'\nwriteFileSync('followup-ran.txt', 'yes')\n")
   write(work, '.gitignore', 'followup-ran.txt\n')
   write(work, 'shared.txt', 'line 1\n')
+  write(work, 'package.json', '{\n  "name": "alpha",\n  "version": "0.1.0",\n  "private": true\n}\n')
+  write(
+    work,
+    'package-lock.json',
+    '{\n  "name": "alpha",\n  "version": "0.1.0",\n  "lockfileVersion": 3,\n  "packages": {\n    "": {\n      "name": "alpha",\n      "version": "0.1.0"\n    }\n  }\n}\n'
+  )
   commitAll(work, 'init')
+  const versions = (): string[] => {
+    const lock = JSON.parse(readFileSync(join(work, 'package-lock.json'), 'utf8'))
+    return [JSON.parse(readFileSync(join(work, 'package.json'), 'utf8')).version, lock.version, lock.packages[''].version]
+  }
   g(work, 'remote', 'add', 'origin', remote)
   g(work, 'push', '-q', 'origin', 'main')
   g(work, 'fetch', '-q', 'origin')
@@ -188,9 +199,13 @@ try {
     const p = review.planMerge(tB.id)
     assert.deepEqual(p.blockers, [])
     assert.equal(p.tip, hB)
-    assert.equal(p.steps.length, 2, 'already on main: merge + one check')
+    assert.equal(p.steps.length, 5, 'already on main: merge + version bump (3 lines) + one check')
     assert.match(p.steps[0], /^git -C .* merge --no-ff --no-edit -m "Merge claude\/task-b \(Forge #\d+: Task B\)" claude\/task-b$/)
-    assert.equal(p.steps[1], `cd "${work}" && node check.mjs`)
+    assert.deepEqual(p.versionBump, { from: '0.1.0', to: '0.2.0', files: ['package.json', 'package-lock.json'] })
+    assert.match(p.steps[1], /bump version 0\.1\.0 → 0\.2\.0 in package\.json, package-lock\.json/)
+    assert.match(p.steps[2], / add -- package\.json package-lock\.json$/)
+    assert.match(p.steps[3], / commit --amend --no-edit$/)
+    assert.equal(p.steps[4], `cd "${work}" && node check.mjs`)
     assert.ok(p.warnings.some((w) => w.includes('claude/task-a') && w.includes(`#${tA.id}`)))
     assert.ok(!p.steps.some((s) => /\bpush\b/.test(s)))
   })
@@ -250,6 +265,14 @@ try {
     assert.equal(g(work, 'rev-parse', '--abbrev-ref', 'HEAD'), 'main')
     assert.equal(g(work, 'rev-list', '--parents', '-n', '1', 'HEAD').split(' ').length, 3, 'a merge commit')
     assert.equal(r.mergeCommit, g(work, 'rev-parse', '--short', 'HEAD'))
+    // The minor bump is amended into the merge commit itself, formatting kept.
+    assert.equal(r.version, '0.2.0')
+    assert.deepEqual(versions(), ['0.2.0', '0.2.0', '0.2.0'])
+    assert.equal(readFileSync(join(work, 'package.json'), 'utf8'), '{\n  "name": "alpha",\n  "version": "0.2.0",\n  "private": true\n}\n')
+    assert.deepEqual(g(work, 'diff', '--name-only', 'HEAD^1', 'HEAD').split('\n').sort(), ['e.txt', 'package-lock.json', 'package.json'])
+    assert.equal(g(work, 'status', '--porcelain'), '')
+    assert.match(r.message, /Version bumped to 0\.2\.0/)
+    assert.match(repo.listNotes(tE.id).at(-1)!.text, /Version bumped to 0\.2\.0/)
     assert.equal(repo.getTask(tE.id)!.status, 'done')
     assert.ok(repo.listNotes(tE.id).at(-1)!.text.includes(r.mergeCommit!))
     assert.deepEqual(r.followUps, ['node followup.mjs'])
@@ -265,12 +288,14 @@ try {
     const r = await review.merge(tD.id, hD)
     assert.equal(r.outcome, 'verify-failed')
     assert.match(r.runs.at(-1)!.output, /BREAK exists/)
+    assert.equal(r.version, '0.3.0')
     assert.equal(repo.getTask(tD.id)!.status, 'review')
     assert.match(repo.listNotes(tD.id).at(-1)!.text, /failed/)
     assert.throws(() => review.undoMerge(tD.id, 'deadbee'), /no longer the merge commit/)
     review.undoMerge(tD.id, r.mergeCommit!)
     assert.equal(g(work, 'rev-parse', 'HEAD'), before)
     assert.equal(g(work, 'status', '--porcelain'), '')
+    assert.deepEqual(versions(), ['0.2.0', '0.2.0', '0.2.0'], 'undo takes the bump out too')
   })
 
   await test('dependent branches: merging A first clears B’s warning', async () => {
@@ -278,6 +303,7 @@ try {
     assert.deepEqual(review.status(tB.id).dependsOn, [])
     assert.equal(review.planMerge(tB.id).warnings.some((w) => w.includes('claude/task-a')), false)
     assert.equal((await review.merge(tB.id, hB)).outcome, 'merged')
+    assert.deepEqual(versions(), ['0.4.0', '0.4.0', '0.4.0'], 'one minor bump per merge')
     const again = review.planMerge(tA.id)
     assert.match(again.blockers.join(' '), /already merged/)
   })
@@ -291,6 +317,10 @@ try {
     assert.equal(d.status, 'done')
     assert.match(repo.listNotes(tC.id).at(-1)!.text, /without merging/)
     assert.deepEqual(review.listItems().map((i) => i.task.id), [tD.id])
+  })
+
+  await test('no package.json version: no bump planned', () => {
+    assert.equal(review.versionBump(work, 'no-such-branch'), null)
   })
 
   await test('nothing was pushed', () => {

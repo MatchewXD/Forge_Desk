@@ -79,6 +79,7 @@ import type {
   ReviewItem
 } from '../shared/review/model.ts'
 import type { Brief } from '../shared/brief/model.ts'
+import type { UpdateBuildResult, UpdateStatus } from '../shared/update/model.ts'
 import type {
   Countdown,
   CountdownStatus,
@@ -184,6 +185,7 @@ export interface ForgeApi {
   assets: AssetsApi
   money: MoneyApi
   review: ReviewApi
+  update: UpdateApi
   ideas: IdeasApi
   time: TimeApi
 }
@@ -258,6 +260,23 @@ export interface ReviewApi {
   requestConflictFix(taskId: number, conflicts: string[]): Promise<Task>
   sendBack(taskId: number, note: string): Promise<Task>
   markDone(taskId: number): Promise<Task>
+}
+
+/** "A newer Forge Desk is ready" (Forge #175): the installed app vs the checkout's base branch. */
+export interface UpdateApi {
+  /** Last check (the main process checks at start, every 30 min and after a merge) */
+  status(): Promise<UpdateStatus>
+  /** Check again now */
+  check(): Promise<UpdateStatus>
+  /**
+   * Run `npm run dist` in the checkout (output arrives through onOutput), then launch the new
+   * installer and quit so it can replace the app. Resolves with the result (only failures are seen).
+   */
+  rebuild(): Promise<UpdateBuildResult>
+  /** Pushed after each check */
+  onStatus(cb: (s: UpdateStatus) => void): () => void
+  /** Build output, as it arrives */
+  onOutput(cb: (chunk: string) => void): () => void
 }
 
 /** Idea Vault: ideas that aren't tasks yet. */
@@ -429,6 +448,11 @@ export const CHANNELS = {
   reviewRequestConflictFix: 'review:requestConflictFix',
   reviewSendBack: 'review:sendBack',
   reviewMarkDone: 'review:markDone',
+  updateStatus: 'update:status',
+  updateCheck: 'update:check',
+  updateRebuild: 'update:rebuild',
+  updateChanged: 'update:changed',
+  updateOutput: 'update:output',
   ideasSearch: 'ideas:search',
   ideasGet: 'ideas:get',
   ideasInbox: 'ideas:inbox',

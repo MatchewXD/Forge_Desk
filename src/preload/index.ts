@@ -140,6 +140,21 @@ const api: ForgeApi = {
     sendBack: (taskId, note) => call(CHANNELS.reviewSendBack, taskId, note),
     markDone: (taskId) => call(CHANNELS.reviewMarkDone, taskId)
   },
+  update: {
+    status: () => call(CHANNELS.updateStatus),
+    check: () => call(CHANNELS.updateCheck),
+    rebuild: () => call(CHANNELS.updateRebuild),
+    onStatus: (cb) => {
+      const listener = (_e: unknown, s: Parameters<typeof cb>[0]): void => cb(s)
+      ipcRenderer.on(CHANNELS.updateChanged, listener)
+      return () => ipcRenderer.removeListener(CHANNELS.updateChanged, listener)
+    },
+    onOutput: (cb) => {
+      const listener = (_e: unknown, chunk: string): void => cb(chunk)
+      ipcRenderer.on(CHANNELS.updateOutput, listener)
+      return () => ipcRenderer.removeListener(CHANNELS.updateOutput, listener)
+    }
+  },
   ideas: {
     search: (q) => call(CHANNELS.ideasSearch, q),
     get: (id) => call(CHANNELS.ideasGet, id),

@@ -6,6 +6,13 @@ import { QueueBadge } from './QueueBadge'
 import { loadPref, savePref } from '../lib'
 import { TimerBadge } from './Timer'
 
+/** Sidebar footer: when this bundle was built (Forge #175). */
+const BUILD_DATE_LABEL = new Date(__BUILD_DATE__).toLocaleDateString(undefined, {
+  month: 'short',
+  day: 'numeric',
+  year: 'numeric'
+})
+
 export const VIEWS = ['brief', 'today', 'tasks', 'review', 'board', 'timeline', 'completed', 'assets', 'website', 'watch', 'settings', 'email', 'money', 'recap', 'countdown', 'ideas', 'time'] as const
 export type View = (typeof VIEWS)[number]
 
@@ -264,7 +271,9 @@ export function Sidebar(props: {
       <div className="sidebar-bottom">
         <TimerBadge onOpen={props.onOpenTask} onFocus={props.onFocus} />
         <QueueBadge />
-        <div className="sidebar-footer">v0.1 · Phase 1</div>
+        <div className="sidebar-footer" title={`Forge Desk ${__APP_VERSION__}, built ${new Date(__BUILD_DATE__).toLocaleString()}`}>
+          v{__APP_VERSION__} · built {BUILD_DATE_LABEL}
+        </div>
       </div>
       {menu && menuItem && (
         <div
