@@ -38,6 +38,7 @@ src/
     dates.ts        Local-date helpers (YYYY-MM-DD). Renderer-safe.
     board.ts        Kanban board model: columns, card grouping/sorting over an active tree. Renderer-safe.
     timeline.ts     Timeline model: dated items grouped by week, plus "no deadline". Renderer-safe.
+    nav.ts          Sidebar model: pinned pages vs the "More" menu, saved pin order. Renderer-safe.
     schema.ts       Migrations, keyed off PRAGMA user_version
     connection.ts   openDatabase(), defaultDbPath() (WAL + busy_timeout for multi-process use)
     repository.ts   TaskRepository: all reads/writes and business rules
@@ -83,7 +84,7 @@ src/
                     Watch List feed timer, email sync timer, Money IPC + auto-refresh timer; assets.ts =
                     forge-asset:// protocol, thumbnail cache, asset file watcher, asset IPC
   preload/          contextBridge exposing a typed `window.forge` API
-  renderer/         React UI (sidebar, Tasks tree, Today screen, Board, Timeline, Completed archive, AI Assets,
+  renderer/         React UI (sidebar with pinned pages + More, Tasks tree, Today screen, Board, Timeline, Completed archive, AI Assets,
                     Website page, Watch List, Email, Money, Settings (calendars), detail panel)
 scripts/            Node scripts run directly with Node's type stripping: tests (*-smoke.ts), queue.ts
                     (the /work-queue runner), install-commands.ts, make-icon.py
@@ -103,7 +104,7 @@ electron-builder.yml  Windows installer config (NSIS, per-user) — `npm run dis
 
 - **All business rules live in `TaskRepository`** (assets: `AssetRepository`; Watch List: `WatchRepository`), never in IPC handlers or UI. The app and the MCP server must behave identically, so anything both need goes in `src/shared/db`.
 - `src/shared/db` uses only erasable TypeScript (no enums, no parameter properties, no namespaces) and `.ts` extensions on relative imports, so it runs directly under `node` with type stripping as well as through Vite.
-- The renderer may import **only** `db/model.ts`, `db/dates.ts`, `db/board.ts`, `db/timeline.ts`, `website/model.ts`, `email/model.ts`, `email/sanitize.ts` and `money/model.ts` from shared (types/pure helpers; each must also be listed in `tsconfig.web.json`). Never import an `index.ts`, `repository.ts`, `assets.ts` or `service.ts`, or anything in `shared/calendar`, into renderer code.
+- The renderer may import **only** `db/model.ts`, `db/dates.ts`, `db/board.ts`, `db/timeline.ts`, `db/nav.ts`, `website/model.ts`, `email/model.ts`, `email/sanitize.ts` and `money/model.ts` from shared (types/pure helpers; each must also be listed in `tsconfig.web.json`). Never import an `index.ts`, `repository.ts`, `assets.ts` or `service.ts`, or anything in `shared/calendar`, into renderer code.
 - Calendar rules live in `CalendarService` (`src/shared/calendar`), the calendar counterpart of `TaskRepository`; the main process and the MCP server only wrap it.
 - `src/shared/website` follows the same erasable-TypeScript / `.ts`-import rules. It is **strictly read-only** towards the site: GET requests to `/rest/v1/` only, `apikey` header only (no Bearer), and only a public anon / `sb_publishable_` key is accepted.
 - `src/shared/email` follows the same rules and is **strictly read-only** towards Gmail: `ImapClient.command()` runs `assertReadOnly()` on every command (only CAPABILITY / LOGIN / LIST / EXAMINE / UID SEARCH / UID FETCH with `BODY.PEEK` / NOOP / LOGOUT; never SELECT, STORE, COPY, MOVE, EXPUNGE, APPEND, CREATE, DELETE, RENAME, CLOSE, non-PEEK `BODY[]` or `RFC822`). The address + app password live only in the DPAPI file, never in the DB, logs, errors or (after saving) the renderer.
@@ -322,6 +323,13 @@ Sidebar **Money** page: Matt's **personal** accounts (Wells Fargo checking, BECU
 - **CSV import** (`csv.ts`): Wells Fargo (no header: date, amount, *, check#, description), BECU (`Date, No., Description, Debit, Credit`; debits become negative), or any header with Date + Description/Payee + Amount or Debit/Credit. Identical lines in one file get `#1`, `#2`…, so re-importing (or overlapping files) adds nothing.
 - **Refresh:** automatic when the last success is ≥ 6 h old (`AUTO_REFRESH_HOURS`; checked 15 s after start and every 30 min, only once money data exists; after a failure it waits an hour); manual **Refresh** allowed once the last attempt is ≥ 15 min old. First fetch asks for 90 days, later ones from 14 days before the last success. Pending transactions are skipped. Relay accounts (org/domain/name matches `relay`/`relayfi`) are dropped before storing and listed as skipped.
 - **UI** (`views/MoneyView.tsx`, helpers in `money.tsx`): tabs Overview (stats, accounts with type/hide/balance edit for manual+CSV, loans with payment history and deferral settings, income vs $60k, spending by category with click-to-set budgets, add manual account / "Add student loan"), Transactions (search, account/category/date filters, per-row category picker), Sort, Rules & categories (view/edit/delete rules; add/rename/retype/delete categories), Settings (connect/disconnect SimpleFIN, CSV import, Claude access switch, privacy + delete data). **Hide amounts** (remembered per machine) blurs every amount until clicked, on the Money page and the Today card.
+
+### Sidebar: pinned pages + "More" (done)
+The sidebar shows only **pinned** pages; the rest sit in a collapsible **More** section below them (`components/Sidebar.tsx`, model in `src/shared/db/nav.ts`, covered in `test:db`).
+- **Adding a page:** add it to `NAV` in `Sidebar.tsx`. It goes under More unless it has `pinned: true` (or `pinned: { unlessPage: 'x' }` = pinned until page `x` exists). Defaults today: Today (yields to a future `brief` page), Tasks, Board. When Brief / Review pages are added, give them `pinned: true`.
+- **Pin / unpin:** hover pin icon on any row, or right-click › Pin / Unpin (pinned rows also get Move up / Move down). **Reorder:** drag pinned rows; dragging a More row into the pinned list pins it there, dragging a pinned row onto More unpins it.
+- **Saved** in localStorage as `forge:nav` = `{ pinned: [ids in order], known: [every page id at save time] }` (only written once the user changes something; until then defaults apply). `resolveNav()` keeps the saved order, drops ids of removed pages, and gives pages not in `known` their default (default-pinned ones are appended). More's open/closed state is `forge:navMoreOpen`.
+- **Badges** are passed from `App.tsx` as `badges: { [view]: NavBadge[] }` (`count`, `title`, `tone`, `alert`) and show on rows in either section. The More button shows a dot while collapsed if any page under More has a badge with `alert` and a count > 0 (`moreHasAlert()`); the Completed count is not an alert. If the open page is under More and More is collapsed, the More button is highlighted.
 
 ### Phase 2 — Kanban + timeline views
 **Board (done)** — sidebar **Board** page (`src/renderer/src/views/BoardView.tsx`, model in `src/shared/db/board.ts`):

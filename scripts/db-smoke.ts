@@ -23,6 +23,7 @@ import {
 import { migrationSql } from '../src/shared/db/schema.ts'
 import { buildBoard, compareBoardCards, listBoardProjects } from '../src/shared/db/board.ts'
 import { buildTimeline, startOfWeek } from '../src/shared/db/timeline.ts'
+import { moreHasAlert, movePinned, parseNavPrefs, resolveNav, setPinned, type NavPageDef } from '../src/shared/db/nav.ts'
 
 const dir = mkdtempSync(join(tmpdir(), 'forge-desk-'))
 const dbPath = join(dir, 'test.db')
@@ -660,6 +661,64 @@ try {
       tdb.close()
     }
   }
+  // Sidebar nav (src/shared/db/nav.ts): pinned vs "More", saved prefs, new pages, reorder, More dot
+  {
+    const pages: NavPageDef[] = [
+      { id: 'today', pinned: { unlessPage: 'brief' } },
+      { id: 'tasks', pinned: true },
+      { id: 'board', pinned: true },
+      { id: 'completed' },
+      { id: 'watch' }
+    ]
+    // Defaults: Today/Tasks/Board pinned, everything else (and anything without `pinned`) under More
+    assert.deepEqual(resolveNav(pages, null), { pinned: ['today', 'tasks', 'board'], more: ['completed', 'watch'] })
+    // A Brief page replaces Today by default; a Review page marked pinned is pinned
+    const withBrief: NavPageDef[] = [{ id: 'brief', pinned: true }, ...pages, { id: 'review', pinned: true }]
+    assert.deepEqual(resolveNav(withBrief, null), {
+      pinned: ['brief', 'tasks', 'board', 'review'],
+      more: ['today', 'completed', 'watch']
+    })
+
+    // Pin / unpin
+    let prefs = setPinned(pages, null, 'watch', true)
+    assert.deepEqual(resolveNav(pages, prefs).pinned, ['today', 'tasks', 'board', 'watch'])
+    prefs = setPinned(pages, prefs, 'today', false)
+    assert.deepEqual(resolveNav(pages, prefs), { pinned: ['tasks', 'board', 'watch'], more: ['today', 'completed'] })
+    assert.deepEqual(setPinned(pages, prefs, 'nope', true).pinned, ['tasks', 'board', 'watch']) // unknown id ignored
+
+    // Reorder: before another pinned page, or to the end; moving an unpinned page pins it there
+    prefs = movePinned(pages, prefs, 'watch', 'tasks')
+    assert.deepEqual(resolveNav(pages, prefs).pinned, ['watch', 'tasks', 'board'])
+    prefs = movePinned(pages, prefs, 'watch', null)
+    assert.deepEqual(resolveNav(pages, prefs).pinned, ['tasks', 'board', 'watch'])
+    prefs = movePinned(pages, prefs, 'completed', 'board')
+    assert.deepEqual(resolveNav(pages, prefs).pinned, ['tasks', 'completed', 'board', 'watch'])
+    assert.deepEqual(movePinned(pages, prefs, 'board', 'board').pinned, prefs.pinned) // onto itself: no change
+
+    // Saved prefs survive new pages: a new unpinned page goes to More, a new default-pinned page is
+    // appended, a page the user unpinned stays unpinned, and removed pages drop out
+    const saved = parseNavPrefs(JSON.parse(JSON.stringify(prefs)))!
+    const grown: NavPageDef[] = [...pages.filter((p) => p.id !== 'watch'), { id: 'money' }, { id: 'review', pinned: true }]
+    assert.deepEqual(resolveNav(grown, saved), {
+      pinned: ['tasks', 'completed', 'board', 'review'],
+      more: ['today', 'money']
+    })
+    // Once seen (saved again), a default-pinned page the user unpins stays unpinned
+    const unpinnedReview = setPinned(grown, saved, 'review', false)
+    assert.deepEqual(resolveNav(grown, unpinnedReview).pinned, ['tasks', 'completed', 'board'])
+
+    // Malformed stored prefs fall back to the defaults
+    assert.equal(parseNavPrefs(null), null)
+    assert.equal(parseNavPrefs({ pinned: 'tasks', known: [] }), null)
+    assert.equal(parseNavPrefs({ pinned: [1], known: [] }), null)
+
+    // More dot: only alerts on pages under More count
+    const layout = resolveNav(pages, null)
+    assert.equal(moreHasAlert(layout, { today: true }), false) // Today is pinned
+    assert.equal(moreHasAlert(layout, { watch: false, completed: undefined }), false)
+    assert.equal(moreHasAlert(layout, { watch: true }), true)
+  }
+
   console.log('db-smoke: all checks passed')
 } finally {
   rmSync(dir, { recursive: true, force: true })

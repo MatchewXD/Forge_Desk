@@ -85,13 +85,29 @@ export default function App(): React.JSX.Element {
         <Sidebar
           view={view}
           onNavigate={navigate}
-          counts={{
-            overdue: forge.today?.overdue.length ?? 0,
-            today: forge.today?.dueToday.length ?? 0,
-            completed: completedCount,
-            watch: forge.watch?.unwatched.length ?? 0,
-            email: forge.email?.configured ? (forge.email.categories.find((c) => c.category === 'primary')?.unread ?? 0) : 0,
-            money: moneyCheck?.available ? moneyCheck.uncategorized : 0
+          badges={{
+            today: [
+              { count: forge.today?.overdue.length ?? 0, title: 'Overdue', tone: 'danger', alert: true },
+              { count: forge.today?.dueToday.length ?? 0, title: 'Due today', alert: true }
+            ],
+            completed: [{ count: completedCount, title: 'Completed items', tone: 'muted' }],
+            watch: [{ count: forge.watch?.unwatched.length ?? 0, title: 'Unwatched videos', alert: true }],
+            email: [
+              {
+                count: forge.email?.configured
+                  ? (forge.email.categories.find((c) => c.category === 'primary')?.unread ?? 0)
+                  : 0,
+                title: 'Unread in Primary',
+                alert: true
+              }
+            ],
+            money: [
+              {
+                count: moneyCheck?.available ? moneyCheck.uncategorized : 0,
+                title: 'Uncategorized transactions to sort',
+                alert: true
+              }
+            ]
           }}
         />
         <main className="content">
