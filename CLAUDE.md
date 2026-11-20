@@ -21,6 +21,7 @@ A personal Windows desktop app for managing all of my projects in one place: lon
 - `npm run test:website` — tests the read-only website taskboard module (config validation, summary, GET-only requests, cache/offline) with a fake fetch; never contacts the real site
 - `npm run test:calendar` — tests the calendar module (iCal parsing, recurrence, time zones, feed cache/offline, secret handling) in plain Node; no network
 - `npm run test:email` — Email page: read-only IMAP client (command guard, parser), MIME decoding, HTML sanitizer, `EmailService` sync/cache/offline against a mock Gmail IMAP server (`scripts/imap-mock.ts`), and the DPAPI credential store; never contacts Gmail
+- `npm run test:money` — Money: encryption round-trip, SimpleFIN client against a mock server on 127.0.0.1 (claim + fetch, Relay skipped, throttling), rules/Sort mode, CSV fixtures + dedupe, loans, and the MCP server (no money tools when disabled; the read-only summary when enabled, via a throwaway Credential Manager prefix that is deleted afterwards). Never contacts SimpleFIN or touches the real money data
 - `npm run mcp` — run the MCP server on stdio (normally launched by Claude, not by hand)
 - `npm run dist` — build the Windows installer: `dist/Forge-Desk-Setup-<version>.exe` (unpacked app in `dist/win-unpacked/`)
 - `npm run test:queue` — end-to-end test of the `/work-queue` runner script against throwaway git repos and a temp database
@@ -65,14 +66,25 @@ src/
     credentials.ts  DpapiCredentialStore (Windows DPAPI via PowerShell) / MemoryCredentialStore (tests)
     service.ts      EmailService: account test/save/remove, sync into the SQLite cache, getMessage (live)
     index.ts        Public entry point (Node-only)
-  mcp/server.ts     MCP server (stdio). Thin wrappers over TaskRepository / AssetRepository /
-                    WatchRepository / WebsiteTaskboardService / CalendarService / EmailService (tool list below)
+  shared/money/     Money (personal finances) — NO Electron or React imports; Node-only except model.ts
+    model.ts        Types, constants, pure helpers (normalizeSource, formatCents, weekStart). Renderer-safe.
+    store.ts        Encrypted money file: AES-256-GCM over gzipped JSON, atomic write; defaultMoneyPath()
+    secrets.ts      SecretStore: Windows Credential Manager via PowerShell P/Invoke (+ MemorySecretStore for tests)
+    simplefin.ts    SimpleFIN Bridge client: setup token claim, GET /accounts, parsing, Relay filter, scrub()
+    csv.ts          Bank CSV parsing: Wells Fargo, BECU, generic header-based
+    repository.ts   MoneyRepository: in-memory SQLite + all money rules (accounts, rules, Sort, summaries)
+    service.ts      MoneyService: open/decrypt, connect, refresh throttling, CSV import, reset
+    ai-access.ts    The off-by-default "Claude may read money summaries" switch + the summary itself
+    index.ts        Public entry point (Node-only)
+  mcp/server.ts     MCP server (stdio). Thin wrappers over TaskRepository / AssetRepository / WatchRepository /
+                    WebsiteTaskboardService / CalendarService / EmailService / MoneyService (tool list below;
+                    get_money_summary only if enabled)
   main/             Electron main process: window, IPC handlers -> repositories, external-change watcher,
-                    Watch List feed timer, email sync timer; assets.ts = forge-asset:// protocol, thumbnail cache, asset file
-                    watcher, asset IPC
+                    Watch List feed timer, email sync timer, Money IPC + auto-refresh timer; assets.ts =
+                    forge-asset:// protocol, thumbnail cache, asset file watcher, asset IPC
   preload/          contextBridge exposing a typed `window.forge` API
   renderer/         React UI (sidebar, Tasks tree, Today screen, Board, Timeline, Completed archive, AI Assets,
-                    Website page, Watch List, Email, Settings (calendars), detail panel)
+                    Website page, Watch List, Email, Money, Settings (calendars), detail panel)
 scripts/            Node scripts run directly with Node's type stripping: tests (*-smoke.ts), queue.ts
                     (the /work-queue runner), install-commands.ts, make-icon.py
 tools/claude-code/  Source of the user-level /next-task and /work-queue commands (installed to
@@ -91,10 +103,11 @@ electron-builder.yml  Windows installer config (NSIS, per-user) — `npm run dis
 
 - **All business rules live in `TaskRepository`** (assets: `AssetRepository`; Watch List: `WatchRepository`), never in IPC handlers or UI. The app and the MCP server must behave identically, so anything both need goes in `src/shared/db`.
 - `src/shared/db` uses only erasable TypeScript (no enums, no parameter properties, no namespaces) and `.ts` extensions on relative imports, so it runs directly under `node` with type stripping as well as through Vite.
-- The renderer may import **only** `db/model.ts`, `db/dates.ts`, `db/board.ts`, `db/timeline.ts`, `website/model.ts`, `email/model.ts` and `email/sanitize.ts` from shared (types/pure helpers; each must also be listed in `tsconfig.web.json`). Never import an `index.ts`, `repository.ts`, `assets.ts` or `service.ts`, or anything in `shared/calendar`, into renderer code.
+- The renderer may import **only** `db/model.ts`, `db/dates.ts`, `db/board.ts`, `db/timeline.ts`, `website/model.ts`, `email/model.ts`, `email/sanitize.ts` and `money/model.ts` from shared (types/pure helpers; each must also be listed in `tsconfig.web.json`). Never import an `index.ts`, `repository.ts`, `assets.ts` or `service.ts`, or anything in `shared/calendar`, into renderer code.
 - Calendar rules live in `CalendarService` (`src/shared/calendar`), the calendar counterpart of `TaskRepository`; the main process and the MCP server only wrap it.
 - `src/shared/website` follows the same erasable-TypeScript / `.ts`-import rules. It is **strictly read-only** towards the site: GET requests to `/rest/v1/` only, `apikey` header only (no Bearer), and only a public anon / `sb_publishable_` key is accepted.
 - `src/shared/email` follows the same rules and is **strictly read-only** towards Gmail: `ImapClient.command()` runs `assertReadOnly()` on every command (only CAPABILITY / LOGIN / LIST / EXAMINE / UID SEARCH / UID FETCH with `BODY.PEEK` / NOOP / LOGOUT; never SELECT, STORE, COPY, MOVE, EXPUNGE, APPEND, CREATE, DELETE, RENAME, CLOSE, non-PEEK `BODY[]` or `RFC822`). The address + app password live only in the DPAPI file, never in the DB, logs, errors or (after saving) the renderer.
+- `src/shared/money` follows the same rules, plus the Money security rules in Phase 1.13 (read-only towards the bank, secrets only in Credential Manager, money data only in the encrypted file, no MCP access unless switched on). Money business rules live in `MoneyRepository`.
 - Deadlines are local calendar dates stored as `YYYY-MM-DD` text. Timestamps (`created_at`, etc.) are ISO strings.
 - Schema changes: append a new migration to `schema.ts`; never edit a shipped one.
 
@@ -184,6 +197,7 @@ Tools (thin wrappers over `TaskRepository` — no logic of their own; tool args 
 - `set_queue_paused` — pause/resume the runner (takes effect between tasks; can't start a stopped one)
 - `search_assets` — search the AI asset library (text / kind / folder / tag / project_id / from / to / sort / limit / offset; `rescan: true` refreshes the index from disk first)
 - `update_asset` — set tags (or add_tags / remove_tags), prompt, tool, project_id (a project-level item; null unlinks), notes
+- `get_money_summary` — **only registered when Money › Settings › "Let Claude read money summaries" is on (off by default)**; read-only balances, totals, spending by category, loans, uncategorized count. No transactions. See Phase 1.13
 
 How it fits together:
 - Runs as TypeScript directly (`node src/mcp/server.ts`, Node >= 22.18 type stripping) — no build step. `src/mcp/package.json` marks it ESM.
@@ -285,6 +299,29 @@ Sidebar **Email** page: Matt's Gmail, **read-only**, sorted into Gmail's own tab
 - **Reading:** `getMessage` fetches BODYSTRUCTURE, then only the text/plain and text/html parts (up to 2 MB each, never attachments). HTML is shown with `emailSrcDoc()` in an `<iframe sandbox="allow-popups allow-popups-to-escape-sandbox">` (no scripts, no same-origin) whose own CSP is `default-src 'none'` and `img-src data:`, so remote images (tracking pixels) are blocked until *Load images*. The app CSP allows `img-src https: http:` only so that button can work (a srcdoc frame is also bound by its parent's CSP). `sanitizeEmailHtml()` also strips scripts, frames, forms, meta/base/link, `on*` handlers and `javascript:`/non-image `data:` URLs. Links open in the default browser (the window-open handler now only opens http(s)/mailto). Also *Show as text*, attachment names/sizes, and *Open in Gmail* (`gmailUrl()`: `#all/<thread id in hex>` with `authuser=<address>`).
 - **Search** (`filterEmails`): every word must match sender name/address, subject or preview, across all loaded mail (all tabs); results show their tabs.
 - **MCP:** `list_emails`, `get_email` (read-only; the MCP server syncs itself when its cache is stale, using the same DPAPI file). Tests point `FORGE_DESK_IMAP_HOST` / `_PORT` / `_INSECURE=1` at the mock server; plain TCP is refused for anything but loopback.
+
+### Phase 1.13 — Money (done)
+Sidebar **Money** page: Matt's **personal** accounts (Wells Fargo checking, BECU car loan) via SimpleFIN Bridge, a manual student loan, CSV import, rules-based categorization, and a "Money check" on Today. Relay (business) is never included; every account has `ledger = 'personal'` so a business ledger could be added later as its own ledger/file without mixing.
+
+**Security (critical):**
+- **Read-only.** `simplefin.ts` makes exactly two kinds of request: one `POST` to the claim URL decoded from the setup token (when connecting), and `GET <access URL>/accounts?start-date=…`. https only (a `http://localhost` mock is allowed only with the test-only `allowInsecureLocalhost`). Nothing in Forge Desk can move money.
+- **Secrets only in Windows Credential Manager** (`secrets.ts`): generic credentials `ForgeDesk/SimpleFIN access URL` and `ForgeDesk/Money data key` (prefix overridable with `FORGE_DESK_CRED_PREFIX`, which tests use). PowerShell + P/Invoke `CredReadW/CredWriteW/CredDeleteW`, run with `-EncodedCommand`; secret values go over stdin/stdout (base64), never on a command line. Errors are passed through `scrub()` so the access URL never lands in a message, log or the stored `lastError`.
+- **Separate encrypted file**: `money.fdm` next to the task board DB (`%APPDATA%\ForgeDesk\money.fdm`; `FORGE_DESK_MONEY_DB` overrides). Format `FDMONEY1 | IV | GCM tag | AES-256-GCM(gzip(JSON of every table))`, key = 32 random bytes kept only in Credential Manager. The working copy is an **in-memory** SQLite DB (`MoneyRepository`); every change re-encrypts the whole snapshot and writes it atomically (temp + rename). Nothing money-related is in `forge-desk.db` except the AI-access switch. If the key is missing the page shows "locked" with **Reset money data** (never silently re-creates).
+- **No MCP/AI access by default.** `app_settings.money_ai_access` (`'1'` = on; no migration needed, the table is from migration 7). Off → the MCP server registers **no** money tools. On → one read-only tool, `get_money_summary` (`moneySummaryForAi()`: formatted balances/totals/spending/loans, no transactions or descriptions); the MCP server opens the money file with `MoneyService({ readOnly: true })`, which can't write or create a key. The switch is re-checked on every call (turning it off is immediate; turning it on needs an MCP restart).
+- Data never leaves the machine except the SimpleFIN fetch. The renderer CSP is unchanged (no new hosts).
+
+**Data (inside the encrypted file):** `accounts` (`source` simplefin/csv/manual, `ledger`, `external_id` (SimpleFIN id), `org`, `name`, `kind` checking/savings/credit/loan/other (inferred from the name on first sight, editable), `balance_cents`, `available_cents`, `balance_date`, `payment_cents` (manual monthly payment), `deferred` + `deferred_note`, `hidden`), `categories` (`name`, `kind` expense/income/transfer, optional monthly `budget_cents`; 14 defaults seeded), `transactions` (`id` = `sfin:<acct>:<id>` or `csv:<acct>:<date>|<cents>|<DESC>#n` — the dedupe key; `posted_date` local date; `amount_cents`; `description`/`payee`/`memo`; `source_key` = `normalizeSource()`; `category_id`; `categorized_by` rule/manual/null), `rules` (`pattern`, `match` source/contains, `category_id`, `learned`), `meta` (lastRefreshAt, lastAttemptAt, lastError, skippedAccounts). Amounts are integer cents; loans/credit are negative as the bank reports them.
+
+**Rules (`MoneyRepository`):**
+- **Never guess.** A transaction gets a category only from a saved rule (exact `source` rule first; else the longest `contains` rule; equally long rules with different categories = ambiguous = uncategorized), or by hand. Everything else is **Uncategorized**. `recategorize()` re-applies rules after every import/refresh/rule change but never touches `manual` ones.
+- `normalizeSource()` upper-cases, strips bank prefixes ("PURCHASE AUTHORIZED ON 11/02", "SQ *", …), `CARD 1234` and any token containing digits: "HAGGEN #1234 BELLINGHAM WA" → "HAGGEN BELLINGHAM WA".
+- Recategorizing a transaction by hand saves a learned `source` rule (unless "Remember for this source" is off), which also sorts other uncategorized ones from that source.
+- **Sort mode** (`sortGroups()`/`sortGroup()`/`undoSort()`): uncategorized transactions grouped by source, most transactions first then largest total; one card at a time (bank description, count, total, date range, expandable list), category quick buttons (keys 1–9) + "New category…"; picking sorts the group, saves the rule, shows the next; Skip (S, moves it to the end), Undo last (U / Ctrl+Z, restores the previous rule), "Group i of N", "All sorted!".
+- **Spending** = outflows on visible non-loan accounts that are uncategorized or in an `expense` category (net of refunds within a category). Transfer/Income categories and loan accounts never count. Monthly spending by category with optional budgets; "Money check" on Today = spent Monday–today + uncategorized count (also the sidebar badge).
+- **Loans:** payments = positive transactions on the loan account; next payment estimated monthly from the history (amount = last payment or `payment_cents`), rolled forward past today, marked "estimated". Deferred loans show their note ("Deferred until income ≥ $60k/yr"), are excluded from "Loan payments / month", and the page shows year-to-date Income-category income vs $60k with a straight-line projection.
+- **CSV import** (`csv.ts`): Wells Fargo (no header: date, amount, *, check#, description), BECU (`Date, No., Description, Debit, Credit`; debits become negative), or any header with Date + Description/Payee + Amount or Debit/Credit. Identical lines in one file get `#1`, `#2`…, so re-importing (or overlapping files) adds nothing.
+- **Refresh:** automatic when the last success is ≥ 6 h old (`AUTO_REFRESH_HOURS`; checked 15 s after start and every 30 min, only once money data exists; after a failure it waits an hour); manual **Refresh** allowed once the last attempt is ≥ 15 min old. First fetch asks for 90 days, later ones from 14 days before the last success. Pending transactions are skipped. Relay accounts (org/domain/name matches `relay`/`relayfi`) are dropped before storing and listed as skipped.
+- **UI** (`views/MoneyView.tsx`, helpers in `money.tsx`): tabs Overview (stats, accounts with type/hide/balance edit for manual+CSV, loans with payment history and deferral settings, income vs $60k, spending by category with click-to-set budgets, add manual account / "Add student loan"), Transactions (search, account/category/date filters, per-row category picker), Sort, Rules & categories (view/edit/delete rules; add/rename/retype/delete categories), Settings (connect/disconnect SimpleFIN, CSV import, Claude access switch, privacy + delete data). **Hide amounts** (remembered per machine) blurs every amount until clicked, on the Money page and the Today card.
 
 ### Phase 2 — Kanban + timeline views
 **Board (done)** — sidebar **Board** page (`src/renderer/src/views/BoardView.tsx`, model in `src/shared/db/board.ts`):

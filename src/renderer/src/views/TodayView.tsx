@@ -1,10 +1,17 @@
 import type { CalendarEvent, GoalItem, GoalStatus, TaskWithPath } from '@shared/db/model.ts'
 import { addDays } from '@shared/db/dates.ts'
+import type { MoneyCheck } from '@shared/money/model.ts'
+import { Amount, useHideAmounts } from '../money'
 import { useForge } from '../store'
 import { eventTimeLabel, eventsOn, longDate } from '../lib'
 import { AssigneeTag, CheckButton, DeadlineChip, LevelTag, PriorityDot, RecurrenceTag } from '../components/Badges'
 
-export function TodayView(props: { onOpenTask: (id: number) => void; onOpenSettings: () => void }): React.JSX.Element {
+export function TodayView(props: {
+  onOpenTask: (id: number) => void
+  moneyCheck?: MoneyCheck | null
+  onOpenMoney?: () => void
+  onOpenSettings: () => void
+}): React.JSX.Element {
   const { today: view, tree, events, calendars } = useForge()
   if (!view) return <div className="view" />
 
@@ -40,6 +47,7 @@ export function TodayView(props: { onOpenTask: (id: number) => void; onOpenSetti
             configured={calendars.length > 0}
             onOpenSettings={props.onOpenSettings}
           />
+          {props.moneyCheck?.available && props.onOpenMoney && <MoneyCheckCard check={props.moneyCheck} onOpen={props.onOpenMoney} />}
           {total === 0 ? (
             <div className="empty">
               <h2>{tree.length === 0 ? 'Nothing here yet' : 'All clear'}</h2>
@@ -137,6 +145,40 @@ function CalendarSection(props: {
           </div>
         )
       })}
+    </section>
+  )
+}
+
+/** Small "Money check": spent this week and transactions waiting to be sorted. */
+function MoneyCheckCard(props: { check: MoneyCheck; onOpen: () => void }): React.JSX.Element {
+  const { check: c } = props
+  const [hide, setHide] = useHideAmounts()
+  return (
+    <section className="money-check" onClick={props.onOpen} title="Open Money">
+      <h2 className="section-title">Money check</h2>
+      <div className="money-check-body">
+        <span>
+          Spent this week <Amount cents={c.spentThisWeekCents} className="money-check-amt" />
+        </span>
+        {c.uncategorized > 0 ? (
+          <span className="money-check-review">
+            {c.uncategorized} new transaction{c.uncategorized === 1 ? '' : 's'} to review
+          </span>
+        ) : (
+          <span className="muted">All sorted</span>
+        )}
+        {c.lastError && <span className="money-check-warn">SimpleFIN problem — see Money</span>}
+        <button
+          type="button"
+          className="link-btn money-check-hide"
+          onClick={(e) => {
+            e.stopPropagation()
+            setHide(!hide)
+          }}
+        >
+          {hide ? 'Show amounts' : 'Hide amounts'}
+        </button>
+      </div>
     </section>
   )
 }

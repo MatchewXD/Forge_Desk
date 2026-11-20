@@ -1,4 +1,5 @@
-import { app, BrowserWindow, ipcMain, shell } from 'electron'
+import { app, BrowserWindow, dialog, ipcMain, shell } from 'electron'
+import { readFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
 import {
@@ -25,6 +26,18 @@ import {
   type EmailAccountInput,
   type EmailSyncResult
 } from '../shared/email/index.ts'
+import {
+  MoneyService,
+  getMoneyAiAccess,
+  setMoneyAiAccess,
+  type CsvImportTarget,
+  type ManualAccountInput,
+  type RuleMatch,
+  type CategoryKind,
+  type SortUndo,
+  type TransactionQuery,
+  type UpdateAccountInput
+} from '../shared/money/index.ts'
 import { CHANNELS, type IpcResult } from '../preload/api'
 import { registerAssetScheme, setupAssets } from './assets'
 // Multi-size .ico (16-256px) used for the window and taskbar; `?asset` copies it next to the
@@ -38,6 +51,8 @@ let calendars: CalendarService
 let mainWindow: BrowserWindow | null = null
 let website: WebsiteTaskboardService
 let email: EmailService
+// Money data: separate encrypted file + Windows Credential Manager (see src/shared/money).
+const money = new MoneyService()
 
 // The forge-asset:// scheme (asset files + thumbnails) must be registered before 'ready'.
 registerAssetScheme()
@@ -90,6 +105,79 @@ function scheduleEmailSync(): void {
   setInterval(() => {
     syncEmail().catch((err) => console.error('[email] sync failed:', err instanceof Error ? err.message : err))
   }, EMAIL_REFRESH_MINUTES * 60_000)
+}
+
+// ---- Money ----
+const MONEY_AUTO_CHECK_MS = 30 * 60_000
+
+function moneyChanged(): void {
+  mainWindow?.webContents.send(CHANNELS.moneyChanged)
+}
+
+/** IPC for a money call that changes data: tells the renderer to reload afterwards. */
+function moneyWrite<A extends unknown[], T>(channel: string, fn: (...args: A) => T | Promise<T>): void {
+  handle(channel, async (...args: A) => {
+    try {
+      return await fn(...args)
+    } finally {
+      moneyChanged()
+    }
+  })
+}
+
+function scheduleMoneyRefresh(): void {
+  const tick = (): void => {
+    // Only once Money has been set up, so a fresh install never touches Credential Manager.
+    if (!money.hasData()) return
+    void money.autoRefreshIfDue().then((r) => r && moneyChanged())
+  }
+  setTimeout(tick, 15_000)
+  setInterval(tick, MONEY_AUTO_CHECK_MS)
+}
+
+function registerMoneyIpc(): void {
+  const repo = (): ReturnType<MoneyService['open']> => money.open()
+  handle(CHANNELS.moneyOverview, () => money.overview(getMoneyAiAccess(db)))
+  handle(CHANNELS.moneyCheck, () => money.check())
+  handle(CHANNELS.moneyTransactions, async (q?: TransactionQuery) => (await repo()).queryTransactions(q))
+  handle(CHANNELS.moneySpending, async (month?: string) => (await repo()).monthlySpending(month))
+  handle(CHANNELS.moneySortGroups, async () => (await repo()).sortGroups())
+  handle(CHANNELS.moneyRules, async () => (await repo()).listRules())
+  moneyWrite(CHANNELS.moneySetCategory, async (id: string, categoryId: number | null, learn?: boolean) =>
+    (await repo()).setTransactionCategory(id, categoryId, { learn })
+  )
+  moneyWrite(CHANNELS.moneySortGroup, async (sourceKey: string, categoryId: number) => (await repo()).sortGroup(sourceKey, categoryId))
+  moneyWrite(CHANNELS.moneyUndoSort, async (undo: SortUndo) => (await repo()).undoSort(undo))
+  moneyWrite(CHANNELS.moneyCreateRule, async (pattern: string, match: RuleMatch, categoryId: number) =>
+    (await repo()).createRule(pattern, match, categoryId)
+  )
+  moneyWrite(CHANNELS.moneyUpdateRule, async (id: number, patch: { pattern?: string; match?: RuleMatch; categoryId?: number }) =>
+    (await repo()).updateRule(id, patch)
+  )
+  moneyWrite(CHANNELS.moneyDeleteRule, async (id: number) => (await repo()).deleteRule(id))
+  moneyWrite(CHANNELS.moneyCreateCategory, async (name: string, kind?: CategoryKind) => (await repo()).createCategory(name, kind))
+  moneyWrite(CHANNELS.moneyUpdateCategory, async (id: number, patch: { name?: string; kind?: CategoryKind; budgetCents?: number | null }) =>
+    (await repo()).updateCategory(id, patch)
+  )
+  moneyWrite(CHANNELS.moneyDeleteCategory, async (id: number) => (await repo()).deleteCategory(id))
+  moneyWrite(CHANNELS.moneyCreateAccount, async (input: ManualAccountInput) => (await repo()).createManualAccount(input))
+  moneyWrite(CHANNELS.moneyUpdateAccount, async (id: number, patch: UpdateAccountInput) => (await repo()).updateAccount(id, patch))
+  moneyWrite(CHANNELS.moneyDeleteAccount, async (id: number) => (await repo()).deleteAccount(id))
+  moneyWrite(CHANNELS.moneyConnect, (token: string) => money.connect(token))
+  moneyWrite(CHANNELS.moneyDisconnect, () => money.disconnect())
+  moneyWrite(CHANNELS.moneyRefresh, () => money.refresh())
+  moneyWrite(CHANNELS.moneyReset, () => money.reset())
+  moneyWrite(CHANNELS.moneySetAiAccess, (on: boolean) => setMoneyAiAccess(db, on))
+  moneyWrite(CHANNELS.moneyImportCsv, async (target: CsvImportTarget) => {
+    const opts = {
+      title: 'Import bank CSV',
+      properties: ['openFile' as const],
+      filters: [{ name: 'CSV', extensions: ['csv'] }]
+    }
+    const pick = mainWindow ? await dialog.showOpenDialog(mainWindow, opts) : await dialog.showOpenDialog(opts)
+    if (pick.canceled || !pick.filePaths[0]) return null
+    return money.importCsv(await readFile(pick.filePaths[0], 'utf8'), target)
+  })
 }
 
 function registerIpc(dbPath: string): void {
@@ -242,6 +330,7 @@ app.whenReady().then(() => {
   calendars = new CalendarService()
   email = new EmailService(db, { credentials: new DpapiCredentialStore() })
   registerIpc(dbPath)
+  registerMoneyIpc()
   setupAssets({
     assets: new AssetRepository(db),
     tasks: repo,
@@ -254,6 +343,7 @@ app.whenReady().then(() => {
   scheduleWatchChecks()
   scheduleCalendarRefresh()
   scheduleEmailSync()
+  scheduleMoneyRefresh()
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow()

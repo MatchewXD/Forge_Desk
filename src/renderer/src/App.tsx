@@ -12,6 +12,8 @@ import { WebsiteView } from './views/WebsiteView'
 import { WatchView } from './views/WatchView'
 import { SettingsView } from './views/SettingsView'
 import { EmailView } from './views/EmailView'
+import { MoneyView } from './views/MoneyView'
+import { useMoneyCheck } from './money'
 import { ancestorIds, countCompleted, indexTree, loadPref, savePref } from './lib'
 import type { AddTarget } from './components/TaskTree'
 
@@ -19,6 +21,7 @@ export type ExpandedUpdate = Set<number> | ((prev: Set<number>) => Set<number>)
 
 export default function App(): React.JSX.Element {
   const forge = useForgeData()
+  const moneyCheck = useMoneyCheck()
   const [view, setView] = useState<View>(() => loadPref<View>('view', 'today'))
   const [expanded, setExpandedState] = useState<Set<number>>(() => new Set(loadPref<number[]>('expanded', [])))
   const [selectedId, setSelectedId] = useState<number | null>(null)
@@ -87,12 +90,18 @@ export default function App(): React.JSX.Element {
             today: forge.today?.dueToday.length ?? 0,
             completed: completedCount,
             watch: forge.watch?.unwatched.length ?? 0,
-            email: forge.email?.configured ? (forge.email.categories.find((c) => c.category === 'primary')?.unread ?? 0) : 0
+            email: forge.email?.configured ? (forge.email.categories.find((c) => c.category === 'primary')?.unread ?? 0) : 0,
+            money: moneyCheck?.available ? moneyCheck.uncategorized : 0
           }}
         />
         <main className="content">
           {!forge.loaded ? null : view === 'today' ? (
-            <TodayView onOpenTask={openTask} onOpenSettings={() => navigate('settings')} />
+            <TodayView
+              onOpenTask={openTask}
+              onOpenSettings={() => navigate('settings')}
+              moneyCheck={moneyCheck}
+              onOpenMoney={() => navigate('money')}
+            />
           ) : view === 'completed' ? (
             <CompletedView />
           ) : view === 'board' ? (
@@ -109,6 +118,8 @@ export default function App(): React.JSX.Element {
             <SettingsView />
           ) : view === 'email' ? (
             <EmailView />
+          ) : view === 'money' ? (
+            <MoneyView />
           ) : (
             <TasksView
               today={today}
