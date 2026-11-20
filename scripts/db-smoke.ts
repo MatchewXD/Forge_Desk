@@ -483,7 +483,7 @@ try {
   // those branches (its user_version, only that branch's schema); every shape must upgrade to the full
   // schema, keep its data, and run each seed at most once.
   {
-    assert.equal(SCHEMA_VERSION, 14)
+    assert.equal(SCHEMA_VERSION, 15)
     const tableExists = (d: DatabaseSync, name: string): boolean =>
       d.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name) !== undefined
     const columnExists = (d: DatabaseSync, table: string, col: string): boolean =>
@@ -534,6 +534,7 @@ try {
           assert.ok(columnExists(d, 'tasks', 'daily_minimum') && columnExists(d, 'tasks', 'finish_by'), v.name)
           assert.ok(columnExists(d, 'watch_channels', 'patreon_added_at') && columnExists(d, 'watch_videos', 'source'), v.name)
           assert.ok(columnExists(d, 'watch_channels', 'mode'), v.name)
+          assert.ok(columnExists(d, 'queue_state', 'shutdown_when_done') && columnExists(d, 'queue_state', 'last_task_id'), v.name)
           for (const t of tables) assert.ok(tableExists(d, t), `${v.name}: ${t}`)
           const task = d.prepare('SELECT title, daily_minimum FROM tasks WHERE id = 1').get() as {
             title: string
@@ -574,6 +575,18 @@ try {
     assert.ok(tableExists(d1, 'ideas') && tableExists(d1, 'idea_images'))
     assert.equal((d1.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, SCHEMA_VERSION)
     d1.close()
+
+    // 15 (Forge #183): a DB at user_version 15 from another branch's migration 15 (no shutdown
+    // columns) still gets them; queue status reads them (off by default).
+    const p15 = join(dir, 'variant-15-other.db')
+    const d2 = openDatabase(p15)
+    d2.exec('ALTER TABLE queue_state DROP COLUMN last_task_id; ALTER TABLE queue_state DROP COLUMN shutdown_at; ALTER TABLE queue_state DROP COLUMN shutdown_when_done')
+    d2.close()
+    const d3 = openDatabase(p15)
+    assert.ok(columnExists(d3, 'queue_state', 'shutdown_when_done') && columnExists(d3, 'queue_state', 'shutdown_at'))
+    const qs15 = new TaskRepository(d3).getQueueStatus()
+    assert.deepEqual([qs15.shutdownWhenDone, qs15.shutdownAt, qs15.lastTaskId], [false, null, null])
+    d3.close()
   }
 
   // Kanban board grouping (src/shared/db/board.ts) over a real active tree

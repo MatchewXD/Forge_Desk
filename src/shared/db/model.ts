@@ -248,6 +248,23 @@ export interface QueueStatus {
   stoppedReason: string | null
   /** Tasks in a row that ended blocked; the runner stops at 3 */
   blockedStreak: number
+  /**
+   * "Shut down the PC when done": when the session reaches its time limit (and no task is running)
+   * the runner schedules a Windows shutdown with a 5-minute warning. Off by default.
+   */
+  shutdownWhenDone: boolean
+  /** When the scheduled shutdown happens (ISO), or null if none was scheduled this session */
+  shutdownAt: string | null
+  /** The last task this session handled (gets the "shutting down" note) */
+  lastTaskId: number | null
+}
+
+/** Warning before a scheduled shutdown (`shutdown /s /t 300`); Matt can cancel it with `shutdown /a`. */
+export const QUEUE_SHUTDOWN_DELAY_SECONDS = 300
+
+/** Time of day for "Shutting down at 11:58 PM" (local time, used by the app and the runner). */
+export function formatQueueTime(iso: string, locale?: string): string {
+  return new Date(iso).toLocaleTimeString(locale, { hour: 'numeric', minute: '2-digit' })
 }
 
 /** A queue pick: the task plus the project (and repo) it belongs to. */

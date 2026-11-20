@@ -306,6 +306,7 @@ function registerIpc(dbPath: string): void {
   handle(CHANNELS.deleteTask, (id: number) => repo.deleteTask(id))
   handle(CHANNELS.dbPath, () => dbPath)
   handle(CHANNELS.getQueueStatus, () => repo.getQueueStatus())
+  handle(CHANNELS.setQueueShutdownWhenDone, (on: boolean) => repo.setQueueShutdownWhenDone(on))
   // Website taskboard (read-only, from Supabase): the main process does the fetching and caching.
   handle(CHANNELS.getWebsiteConfig, () => website.getConfig())
   handle(CHANNELS.saveWebsiteConfig, (input: WebsiteConfig) => website.saveConfig(input))

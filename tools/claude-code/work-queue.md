@@ -1,6 +1,6 @@
 ---
 description: Work through Forge Desk items assigned to claude-code in every linked repo, one at a time, for up to N hours
-argument-hint: "[hours] (default 4, max 16)"
+argument-hint: "[hours] [shutdown] (default 4, max 16; shutdown = turn the PC off when done)"
 allowed-tools: Agent, mcp__forge-desk__get_queue_status, mcp__forge-desk__get_task, Bash(node {{FORGE_DESK}}/scripts/queue.ts:*)
 ---
 
@@ -26,12 +26,16 @@ Arguments: `$ARGUMENTS`
 
 - If the `mcp__forge-desk__*` tools aren't available, stop and tell Matt to enable the `forge-desk` MCP
   server (`/mcp`). The task subagents need it.
-- Hours: `$ARGUMENTS` if it's a number, else 4. It must be more than 0 and at most 16, otherwise say so
-  and stop.
-- Run `Q start --hours <hours>`. If it prints `{"error": …}` (e.g. another queue is already running),
+- Hours: the number in `$ARGUMENTS` if there is one, else 4. It must be more than 0 and at most 16,
+  otherwise say so and stop.
+- **Shut down when done:** on only if `$ARGUMENTS` contains the word `shutdown` (e.g. `/work-queue 8
+  shutdown`); off otherwise. Then add `--shutdown` to the start command.
+- Run `Q start --hours <hours>` (plus `--shutdown` if on). If it prints `{"error": …}` (e.g. another queue is already running),
   tell Matt the error and stop. Only use `--force` if Matt explicitly says the old session is gone.
 - Say, in one line: the queue is running until `<endsAt as local time>` from `<current folder>`, and
-  Claude in chat can check it with `get_queue_status` or pause it with `set_queue_paused`.
+  Claude in chat can check it with `get_queue_status` or pause it with `set_queue_paused`. If
+  `shutdownWhenDone` is true, add: the PC will shut down (5-minute warning, cancel with `shutdown /a`)
+  when the time limit is reached; Claude in chat can turn that off with `set_queue_shutdown_when_done`.
 
 ## 2. Loop
 
@@ -77,6 +81,10 @@ If the subagent said a tool or permission was **denied**, every task will fail t
 `Q stop "permission denied: <what>"`, go to **3**, and tell Matt exactly what to allow. Otherwise go
 back to **a**.
 
+**Shutdown.** You never run a shutdown command yourself: `Q wait` and `Q done` schedule it when the
+session reaches its time limit with "shut down when done" on (only between tasks, never mid-task),
+and then their JSON has `shutdownAt` (or `shutdownError` if Windows refused). Mention it in **3**.
+
 Rules for the whole loop:
 - One task at a time. Never start a second subagent before `Q done` for the first.
 - Don't run git, build or test commands in the repos yourself, and don't edit files. That is the
@@ -91,4 +99,6 @@ Rules for the whole loop:
 Make sure the queue is recorded as stopped. `Q status` must show `"status": "stopped"`; if not, run
 `Q stop "<reason>"`. Then give Matt a short summary: why it stopped (time limit, 3 blocked in a row, or
 stopped by Matt), and a list of the tasks handled this session (#id, title, final status, branch).
+If the last JSON had `shutdownAt`, say "Shutting down this PC at <shutdownAt as local time> (cancel with
+`shutdown /a`)."; if it had `shutdownError`, say the shutdown couldn't be scheduled and why.
 Everything is waiting in Forge Desk: items in **Review** are ready for him to check.

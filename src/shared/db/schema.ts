@@ -399,6 +399,17 @@ const MIGRATIONS: (string | Migration)[] = [
   );
   CREATE INDEX idx_watch_api_usage_at ON watch_api_usage(at);
   `
+  },
+  // 15: /work-queue "shut down the PC when done" (Forge #183): the switch, when the shutdown was
+  // scheduled (null = not scheduled), and the last task the runner handled (for the note).
+  // Written while other review branches are open, so it carries a present() check too.
+  {
+    present: (db) => hasColumn(db, 'queue_state', 'shutdown_when_done'),
+    sql: `
+  ALTER TABLE queue_state ADD COLUMN shutdown_when_done INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE queue_state ADD COLUMN shutdown_at TEXT;
+  ALTER TABLE queue_state ADD COLUMN last_task_id INTEGER REFERENCES tasks(id) ON DELETE SET NULL;
+  `
   }
 ]
 

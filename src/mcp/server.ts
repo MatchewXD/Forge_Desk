@@ -357,6 +357,23 @@ server.registerTool(
 )
 
 server.registerTool(
+  'set_queue_shutdown_when_done',
+  {
+    title: 'Shut down the PC when the work queue is done',
+    description:
+      'Switch "shut down the PC when done" on (on=true) or off for the current /work-queue run. When the ' +
+      'run reaches its time limit and no task is running, the runner schedules a Windows shutdown with a ' +
+      '5-minute warning (Matt can cancel it with `shutdown /a`); it never shuts down mid-task, and never ' +
+      'when the run stops for another reason (stopped by Matt, 3 blocked in a row). get_queue_status shows ' +
+      'shutdownWhenDone and, once scheduled, shutdownAt. Fails if the queue is stopped (start it with ' +
+      '"/work-queue <hours> shutdown" in Claude Code).',
+    inputSchema: { on: z.boolean() },
+    annotations: { idempotentHint: true }
+  },
+  (a) => run(() => repo.setQueueShutdownWhenDone(a.on))
+)
+
+server.registerTool(
   'get_today',
   {
     title: "Get today's agenda",

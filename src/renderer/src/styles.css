@@ -402,6 +402,22 @@ textarea {
 .queue-badge.tone-bad { border-color: rgba(239, 93, 93, 0.4); color: var(--danger); }
 .queue-badge.tone-bad .queue-dot { background: var(--danger); }
 .queue-badge.tone-off { color: var(--muted); }
+.queue-box {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.queue-shutdown {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 10px;
+  font-size: 11px;
+  color: var(--muted);
+  cursor: pointer;
+}
+.queue-shutdown input { margin: 0; }
 @keyframes queue-pulse {
   50% { opacity: 0.35; }
 }

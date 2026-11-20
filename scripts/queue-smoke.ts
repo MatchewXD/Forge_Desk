@@ -3,7 +3,8 @@
 //   npm run test:queue
 // Covers: empty queue, a task queued while waiting, priority across two projects, a dirty repo,
 // a repo outside the session folder, the /next-task brief (incl. the [setup] rule), pause/resume,
-// 3 blocked in a row, and the time limit.
+// 3 blocked in a row, the time limit, and "shut down when done" (against a stub shutdown command:
+// FORGE_DESK_SHUTDOWN_CMD is set for every runner call, so the real `shutdown` never runs).
 import assert from 'node:assert/strict'
 import { execFile, execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
@@ -18,7 +19,24 @@ const root = mkdtempSync(join(tmpdir(), 'forge-queue-'))
 const session = join(root, 'Coding') // the folder /work-queue is started from
 const outside = join(root, 'Elsewhere')
 const dbPath = join(root, 'queue.db')
-const env = { ...process.env, FORGE_DESK_DB: dbPath, FORGE_DESK_QUEUE_POLL_SECONDS: '1' }
+// Stub `shutdown`: appends its arguments as one JSON line to shutdown.log (or fails, for the error case).
+const shutdownStub = join(root, 'shutdown-stub.mjs')
+const shutdownLog = join(root, 'shutdown.log')
+writeFileSync(
+  shutdownStub,
+  `import { appendFileSync } from 'node:fs'
+if (process.env.FORGE_TEST_SHUTDOWN_FAIL) { console.error('Access is denied.'); process.exit(1) }
+appendFileSync(${JSON.stringify(shutdownLog)}, JSON.stringify(process.argv.slice(2)) + '\\n')
+`
+)
+const env: NodeJS.ProcessEnv = {
+  ...process.env,
+  FORGE_DESK_DB: dbPath,
+  FORGE_DESK_QUEUE_POLL_SECONDS: '1',
+  FORGE_DESK_SHUTDOWN_CMD: JSON.stringify([process.execPath, shutdownStub])
+}
+const shutdownCalls = (): string[][] =>
+  existsSync(shutdownLog) ? readFileSync(shutdownLog, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []
 
 const git = (cwd: string, ...a: string[]): string => execFileSync('git', a, { cwd, encoding: 'utf8' })
 function makeRepo(dir: string): string {
@@ -183,6 +201,78 @@ try {
   assert.equal(repo.getTask(dirty2.id)!.status, 'todo') // not picked up after the limit
   st = await q('status')
   assert.equal(st.stoppedReason, 'time limit reached')
+  assert.equal(st.shutdownWhenDone, false) // off by default...
+  assert.equal(st.shutdownAt, null)
+  assert.deepEqual(shutdownCalls(), []) // ...so the time limit didn't shut anything down
+
+  // ---- "Shut down the PC when done" ----
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
+  const SHUTDOWN_ARGS = ['/s', '/t', '300', '/c', 'Forge Desk work queue finished']
+  repo.updateTask(dirty2.id, { status: 'blocked' }) // out of the way
+  const minutesFromNow = (iso: string): number => (Date.parse(iso) - Date.now()) / 60000
+
+  // Time limit reached while a task is running: nothing happens mid-task; `done` shuts down after it
+  const lateTask = todo(mA.id, 'runs past the time limit', 'urgent')
+  const s0 = await q('start', '--hours', String(3 / 3600), '--shutdown')
+  assert.deepEqual([s0.event, s0.shutdownWhenDone], ['started', true])
+  w = await q('wait', '--max-seconds', '5')
+  assert.equal(w.taskId, lateTask.id)
+  await sleep(3200) // the limit passes while the "subagent" works
+  assert.equal(repo.getQueueStatus().status, 'running')
+  assert.equal(repo.queueShutdownDue(), false) // never mid-task
+  assert.deepEqual(shutdownCalls(), [])
+  repo.updateTask(lateTask.id, { status: 'review' })
+  d = await q('done', String(lateTask.id))
+  assert.deepEqual([d.next, d.reason], ['stop', 'time limit reached'])
+  assert.ok(d.shutdownAt && Math.abs(minutesFromNow(d.shutdownAt) - 5) < 0.5, 'about 5 minutes from now')
+  assert.deepEqual(shutdownCalls(), [SHUTDOWN_ARGS])
+  st = await q('status')
+  assert.deepEqual([st.status, st.shutdownWhenDone, st.shutdownAt, st.lastTaskId], ['stopped', true, d.shutdownAt, lateTask.id])
+  const shutNote = repo.listNotes(lateTask.id).at(-1)!
+  assert.equal(shutNote.author, 'claude-code')
+  assert.match(shutNote.text, /^Work queue finished \(time limit reached\)\. Shutting down this PC at \d{1,2}:\d{2} [AP]M.*`shutdown \/a`/)
+  // the session's next `wait` (or a second `done`) doesn't schedule it twice
+  w = await q('wait', '--max-seconds', '2')
+  assert.equal(w.event, 'stopped')
+  assert.equal(w.shutdownAt, undefined)
+  assert.equal(shutdownCalls().length, 1)
+
+  // Time limit reached while waiting (queue empty): `wait` shuts down; no task this session, no note
+  rmSync(shutdownLog)
+  await q('start', '--hours', String(1 / 3600), '--shutdown')
+  await sleep(1200)
+  w = await q('wait', '--max-seconds', '5')
+  assert.deepEqual([w.event, w.reason], ['stopped', 'time limit reached'])
+  assert.ok(w.shutdownAt)
+  assert.deepEqual(shutdownCalls(), [SHUTDOWN_ARGS])
+  assert.equal((await q('status')).lastTaskId, null)
+
+  // Switched on during the run (the badge / MCP switch), then stopped for another reason: no shutdown
+  rmSync(shutdownLog)
+  await q('start', '--hours', '1')
+  assert.equal(repo.setQueueShutdownWhenDone(true).shutdownWhenDone, true)
+  await q('stop', 'stopped by Matt')
+  w = await q('wait', '--max-seconds', '2')
+  assert.equal(w.event, 'stopped')
+  assert.equal(w.shutdownAt, undefined)
+  assert.deepEqual(shutdownCalls(), [])
+  assert.throws(() => repo.setQueueShutdownWhenDone(true), /work queue is stopped/)
+  // ...or switched on and off again before the limit: no shutdown
+  await q('start', '--hours', String(1 / 3600), '--shutdown')
+  repo.setQueueShutdownWhenDone(false)
+  await sleep(1200)
+  w = await q('wait', '--max-seconds', '5')
+  assert.deepEqual([w.reason, w.shutdownAt], ['time limit reached', undefined])
+  assert.deepEqual(shutdownCalls(), [])
+
+  // The shutdown command fails: reported, not recorded as scheduled
+  await q('start', '--hours', String(1 / 3600), '--shutdown')
+  await sleep(1200)
+  env.FORGE_TEST_SHUTDOWN_FAIL = '1'
+  w = await q('wait', '--max-seconds', '5')
+  delete env.FORGE_TEST_SHUTDOWN_FAIL
+  assert.match(w.shutdownError, /couldn't schedule the shutdown: Access is denied\./)
+  assert.equal((await q('status')).shutdownAt, null)
 
   console.log('queue-smoke: all checks passed')
 } finally {

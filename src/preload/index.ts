@@ -22,6 +22,7 @@ const api: ForgeApi = {
   deleteTask: (id) => call(CHANNELS.deleteTask, id),
   dbPath: () => call(CHANNELS.dbPath),
   getQueueStatus: () => call(CHANNELS.getQueueStatus),
+  setQueueShutdownWhenDone: (on) => call(CHANNELS.setQueueShutdownWhenDone, on),
   getWebsiteConfig: () => call(CHANNELS.getWebsiteConfig),
   saveWebsiteConfig: (config) => call(CHANNELS.saveWebsiteConfig, config),
   getWebsiteTaskboard: (refresh) => call(CHANNELS.getWebsiteTaskboard, refresh),

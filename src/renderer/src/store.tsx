@@ -47,6 +47,8 @@ export interface ForgeData {
   version: number
   /** /work-queue runner status (null until first load) */
   queue: QueueStatus | null
+  /** Switch "shut down the PC when done" for the running /work-queue session */
+  setQueueShutdownWhenDone: (on: boolean) => Promise<void>
   /** Items in Review, newest first (Review & Merge page + sidebar badge) */
   review: ReviewItem[]
   listNotes: (taskId: number) => Promise<Note[]>
@@ -372,6 +374,10 @@ export function useForgeData(): ForgeData {
   return {
     tree,
     queue,
+    setQueueShutdownWhenDone: async (on) => {
+      const q = await run(() => api.setQueueShutdownWhenDone(on))
+      if (q) setQueue(q)
+    },
     review,
     timer,
     weekTime,
