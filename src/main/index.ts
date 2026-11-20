@@ -523,10 +523,21 @@ app.whenReady().then(() => {
   calendars = new CalendarService()
   email = new EmailService(db, { credentials: new DpapiCredentialStore() })
   review = new ReviewService(repo)
-  brief = new BriefService(db, { tasks: repo, watch, website })
   countdowns = new CountdownRepository(db, repo)
   ideas = new IdeaRepository(db)
   time = new TimeRepository(db)
+  // The Brief reads every feature (each source optional; Money respects "Hide amounts" in the UI).
+  brief = new BriefService(db, {
+    tasks: repo,
+    watch,
+    website,
+    calendar: calendars,
+    email,
+    money,
+    countdowns,
+    time,
+    ideas
+  })
   keyStore = new WindowsCredentialStore()
   summarizer = new WatchSummarizer({
     repo: watch,

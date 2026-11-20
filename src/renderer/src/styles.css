@@ -3123,6 +3123,15 @@ input[type='date']::-webkit-calendar-picker-indicator {
   border-radius: var(--radius);
   overflow: hidden;
 }
+/* A money card while "Hide amounts" is on: blurred until clicked */
+.brief-card.brief-blurred .brief-card-summary,
+.brief-card.brief-blurred .brief-lines {
+  filter: blur(6px);
+  user-select: none;
+}
+.brief-card.brief-blurred {
+  cursor: pointer;
+}
 .brief-card-head {
   display: flex;
   align-items: center;

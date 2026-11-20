@@ -53,10 +53,29 @@ const website = new WebsiteTaskboardService()
 const watch = new WatchRepository(db)
 const calendars = new CalendarService()
 const email = new EmailService(db, { credentials: new DpapiCredentialStore() })
-const brief = new BriefService(db, { tasks: repo, watch, website })
 const countdowns = new CountdownRepository(db, repo)
 const ideas = new IdeaRepository(db)
 const time = new TimeRepository(db)
+// get_brief shows the same cards as the app, except Money: only when Matt turned on "Let Claude read
+// money summaries" (checked on every call, like get_money_summary).
+let briefMoney: MoneyService | null = null
+const brief = new BriefService(db, {
+  tasks: repo,
+  watch,
+  website,
+  calendar: calendars,
+  email,
+  money: {
+    check: async () => {
+      if (!getMoneyAiAccess(db)) return null
+      briefMoney ??= new MoneyService({ readOnly: true })
+      return briefMoney.check()
+    }
+  },
+  countdowns,
+  time,
+  ideas
+})
 
 const server = new McpServer({ name: 'forge-desk', version: '0.1.0' })
 
@@ -691,7 +710,9 @@ server.registerTool(
       'Compares against the last time the user viewed the Brief in the app (lastSeenAt; null = first visit, ' +
       'then the last 24 hours). Each card appears only if it has something: Claude Code (items it finished / ' +
       "handed back for review / got blocked on since then), Today's goals (daily minimums, overdue, due today), " +
-      'Watch List (new videos), Website (new volunteer claims/submissions/completions). `text` is a ready-made ' +
+      'Calendar (today and tomorrow), Email (unread in Primary), Watch List (new videos and summaries), Website (new ' +
+      'volunteer claims/submissions/completions), Money (only if Claude has money access), Countdowns (readiness, ' +
+      'days left), Time this week, Idea Vault (new ideas, Inbox count). `text` is a ready-made ' +
       'plain-text version. Read-only unless mark_seen=true, which records a visit now (like "Mark all seen").',
     inputSchema: {
       since: z.string().datetime({ offset: true }).optional().describe('ISO time to compare against instead of the last visit'),

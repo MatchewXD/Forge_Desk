@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { timeAgo, type Brief, type BriefCard, type BriefLine } from '@shared/brief/model.ts'
 import { useForge } from '../store'
 import { loadPref, savePref } from '../lib'
+import { useHideAmounts } from '../money'
 
 const api = window.forge
 
@@ -130,8 +131,21 @@ function Card(props: {
   onNavigate: (page: string) => void
 }): React.JSX.Element {
   const { card, collapsed } = props
+  // Money amounts follow the Money page's "Hide amounts" setting: blurred until clicked.
+  const [hideAmounts] = useHideAmounts()
+  const [shown, setShown] = useState(false)
+  const blur = Boolean(card.sensitive) && hideAmounts && !shown
   return (
-    <section className={`brief-card${collapsed ? ' collapsed' : ''}`}>
+    <section
+      className={`brief-card${collapsed ? ' collapsed' : ''}${blur ? ' brief-blurred' : ''}`}
+      onClickCapture={(e) => {
+        if (!blur) return
+        e.stopPropagation()
+        e.preventDefault()
+        setShown(true)
+      }}
+      title={blur ? 'Amounts hidden: click to show' : undefined}
+    >
       <header className="brief-card-head">
         <button
           type="button"

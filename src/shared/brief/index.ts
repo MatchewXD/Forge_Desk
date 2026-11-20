@@ -7,7 +7,24 @@ export {
   todayCard,
   watchCard,
   websiteCard,
+  calendarCard,
+  emailCard,
+  moneyCard,
+  countdownCard,
+  timeCard,
+  ideasCard,
   type BriefCardProvider,
   type BriefContext
 } from './cards.ts'
-export { BriefService, type BriefServiceOptions, type GetBriefOptions, type WebsiteSource } from './service.ts'
+export {
+  BriefService,
+  type BriefServiceOptions,
+  type CalendarSourceLike,
+  type CountdownSourceLike,
+  type EmailSourceLike,
+  type GetBriefOptions,
+  type IdeaSourceLike,
+  type MoneySourceLike,
+  type TimeSourceLike,
+  type WebsiteSource
+} from './service.ts'

@@ -10,7 +10,11 @@
 // renderer needs no change unless the card links to a new page id.
 import type { TaskRepository } from '../db/repository.ts'
 import type { WatchRepository } from '../db/watch-repository.ts'
-import type { Task } from '../db/model.ts'
+import { formatDuration, type CalendarEvent, type Idea, type Task, type WeekTime } from '../db/model.ts'
+import type { CountdownStatus } from '../db/countdown.ts'
+import { addDays } from '../db/dates.ts'
+import type { EmailList } from '../email/model.ts'
+import { formatCents, type MoneyCheck } from '../money/model.ts'
 import type { ActivityKind, WebsiteTaskboard } from '../website/model.ts'
 import { BRIEF_MAX_LINES, type BriefCard, type BriefLine } from './model.ts'
 
@@ -24,6 +28,18 @@ export interface BriefContext {
   watch: WatchRepository
   /** The website taskboard (cached copy), or null when it isn't available */
   website: WebsiteTaskboard | null
+  // Optional sources (null/undefined = not available here; that card is then left out):
+  /** Calendar occurrences for today and tomorrow */
+  calendarEvents?: CalendarEvent[] | null
+  /** The cached Gmail headers */
+  email?: EmailList | null
+  /** The Money check (null when Money isn't set up, or over MCP when Claude has no money access) */
+  money?: MoneyCheck | null
+  countdowns?: CountdownStatus[] | null
+  /** Time tracked this week */
+  weekTime?: WeekTime | null
+  /** Idea Vault: Inbox count and the newest ideas */
+  ideas?: { inbox: number; newest: Idea[] } | null
 }
 
 export interface BriefCardProvider {
@@ -109,14 +125,23 @@ export const watchCard: BriefCardProvider = {
   id: 'watch',
   title: 'Watch List',
   build(ctx) {
-    const { unwatched } = ctx.watch.getWatchList()
+    const { unwatched, toRead } = ctx.watch.getWatchList()
     const fresh = unwatched.filter((v) => after(v.firstSeenAt, ctx.since))
-    if (!fresh.length) return null
-    return body(
-      'watch',
-      `${fresh.length} new · ${unwatched.length} unwatched`,
-      fresh.map((v) => ({ text: v.title, detail: v.channelTitle, url: v.url }))
-    )
+    // Summaries waiting on the Read list (Summarize channels, Forge #166)
+    const freshRead = toRead.filter((v) => after(v.firstSeenAt, ctx.since))
+    if (!fresh.length && !freshRead.length) return null
+    const parts = [
+      fresh.length ? `${fresh.length} new · ${unwatched.length} unwatched` : '',
+      freshRead.length ? `${freshRead.length} new to read` : ''
+    ].filter(Boolean)
+    return body('watch', parts.join(' · '), [
+      ...fresh.map((v) => ({ text: v.title, detail: v.channelTitle, url: v.url })),
+      ...freshRead.map((v) => ({
+        text: v.title,
+        detail: v.summary?.tldr ? `${v.channelTitle} · ${v.summary.tldr}` : `${v.channelTitle} · summary`,
+        url: v.url
+      }))
+    ])
   }
 }
 
@@ -154,9 +179,145 @@ export const websiteCard: BriefCardProvider = {
   }
 }
 
-/**
- * Every card, in page order. Calendar, Email, Money and the Go Public countdown get a provider
- * here once those features exist on this branch (see the header comment for how).
- */
-export const BRIEF_CARDS: BriefCardProvider[] = [claudeCodeCard, todayCard, watchCard, websiteCard]
+/** "09:05" -> "9:05 AM" */
+function clock(hhmm: string): string {
+  const [h, m] = hhmm.split(':').map(Number)
+  return `${h % 12 || 12}:${String(m).padStart(2, '0')} ${h < 12 ? 'AM' : 'PM'}`
+}
 
+/** Calendar: today's and tomorrow's events (read-only Google Calendar feeds). */
+export const calendarCard: BriefCardProvider = {
+  id: 'calendar',
+  title: 'Calendar',
+  build(ctx) {
+    const events = ctx.calendarEvents
+    if (!events?.length) return null
+    const tomorrow = addDays(ctx.today, 1)
+    const on = (day: string): CalendarEvent[] => events.filter((e) => e.startDate <= day && e.endDate >= day)
+    const today = on(ctx.today)
+    const next = on(tomorrow)
+    if (!today.length && !next.length) return null
+    const line = (e: CalendarEvent, label: string): BriefLine => ({
+      text: `${e.allDay || !e.startTime ? 'All day' : clock(e.startTime)} ${e.title}`,
+      detail: [label, e.location].filter(Boolean).join(' · ')
+    })
+    return body('today', `${today.length} today · ${next.length} tomorrow`, [
+      ...today.map((e) => line(e, 'Today')),
+      ...next.map((e) => line(e, 'Tomorrow'))
+    ])
+  }
+}
+
+/** Email: unread mail in Gmail's Primary tab, newest first (from the local cache). */
+export const emailCard: BriefCardProvider = {
+  id: 'email',
+  title: 'Email',
+  build(ctx) {
+    const mail = ctx.email
+    if (!mail?.configured) return null
+    const unread = mail.categories.find((c) => c.category === 'primary')?.unread ?? 0
+    if (unread === 0) return null
+    const msgs = mail.messages.filter((m) => m.unread && m.categories.includes('primary'))
+    return body(
+      'email',
+      `${unread} unread in Primary${mail.offline ? ' (offline copy)' : ''}`,
+      msgs.map((m) => ({ text: m.subject || '(no subject)', detail: m.fromName || m.fromAddress })),
+      { more: Math.max(0, unread - Math.min(msgs.length, BRIEF_MAX_LINES)) }
+    )
+  }
+}
+
+/** Money: spending this week and transactions to sort. The app blurs it when "Hide amounts" is on. */
+export const moneyCard: BriefCardProvider = {
+  id: 'money',
+  title: 'Money',
+  build(ctx) {
+    const m = ctx.money
+    if (!m?.available) return null
+    if (m.spentThisWeekCents === 0 && m.uncategorized === 0 && !m.lastError) return null
+    const lines: BriefLine[] = [{ text: `Spent this week: ${formatCents(m.spentThisWeekCents)}` }]
+    if (m.uncategorized > 0) {
+      lines.push({ text: `${m.uncategorized} transaction${m.uncategorized === 1 ? '' : 's'} to sort`, tone: 'warn' })
+    }
+    if (m.lastError) lines.push({ text: 'SimpleFIN problem — see Money', tone: 'danger' })
+    const summary = [`${formatCents(m.spentThisWeekCents)} this week`, m.uncategorized ? `${m.uncategorized} to sort` : '']
+      .filter(Boolean)
+      .join(' · ')
+    return body('money', summary, lines, { sensitive: true })
+  }
+}
+
+/** Countdowns (Go Public, …): readiness and days left. */
+export const countdownCard: BriefCardProvider = {
+  id: 'countdown',
+  title: 'Countdown',
+  build(ctx) {
+    const list = ctx.countdowns
+    if (!list?.length) return null
+    const left = (c: CountdownStatus): string =>
+      c.daysLeft == null
+        ? 'No date yet'
+        : c.daysLeft >= 0
+          ? `${c.daysLeft} day${c.daysLeft === 1 ? '' : 's'} left`
+          : `${-c.daysLeft} day${c.daysLeft === -1 ? '' : 's'} past the date`
+    const first = list[0]
+    return body(
+      'countdown',
+      `${first.title}: ${first.percent}% ready${first.daysLeft != null ? ` · ${left(first)}` : ''}`,
+      list.map((c) => ({
+        text: `${c.title}: ${c.percent}% ready`,
+        detail: `${c.partsDone} of ${c.parts.length} parts done · ${left(c)}`,
+        tone: c.complete ? 'good' : c.daysLeft != null && c.daysLeft < 0 ? 'danger' : 'normal'
+      }))
+    )
+  }
+}
+
+/** Time tracked this week (Monday to today), per project. */
+export const timeCard: BriefCardProvider = {
+  id: 'time',
+  title: 'Time this week',
+  build(ctx) {
+    const w = ctx.weekTime
+    if (!w || w.totalSeconds <= 0) return null
+    return body(
+      'time',
+      `${formatDuration(w.totalSeconds)} this week · ${formatDuration(w.todaySeconds)} today`,
+      w.byProject.map((p) => ({ text: p.title, detail: formatDuration(p.seconds) }))
+    )
+  }
+}
+
+const ADDED_BY: Record<Idea['addedBy'], string> = { me: 'You', claude: 'Claude', 'claude-code': 'Claude Code' }
+
+/** Idea Vault: ideas saved since the last visit, and how many wait in the Inbox. */
+export const ideasCard: BriefCardProvider = {
+  id: 'ideas',
+  title: 'Idea Vault',
+  build(ctx) {
+    const v = ctx.ideas
+    if (!v) return null
+    const fresh = v.newest.filter((i) => after(i.createdAt, ctx.since))
+    if (!fresh.length && v.inbox === 0) return null
+    const parts = [fresh.length ? `${fresh.length} new` : '', v.inbox ? `${v.inbox} in the Inbox` : ''].filter(Boolean)
+    return body(
+      'ideas',
+      parts.join(' · '),
+      fresh.map((i) => ({ text: i.title, detail: `Added by ${ADDED_BY[i.addedBy]}` }))
+    )
+  }
+}
+
+/** Every card, in page order. */
+export const BRIEF_CARDS: BriefCardProvider[] = [
+  claudeCodeCard,
+  todayCard,
+  calendarCard,
+  emailCard,
+  watchCard,
+  websiteCard,
+  moneyCard,
+  countdownCard,
+  timeCard,
+  ideasCard
+]

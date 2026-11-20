@@ -1,7 +1,11 @@
 // Node-only: builds the Brief ("Since you were last here") from the repositories, and keeps the
 // last-visit time in app_settings so the app and the MCP server share it.
 import type { DatabaseSync } from 'node:sqlite'
-import { toLocalDateString } from '../db/dates.ts'
+import { addDays, toLocalDateString } from '../db/dates.ts'
+import type { CalendarEvent, Idea, WeekTime } from '../db/model.ts'
+import type { CountdownStatus } from '../db/countdown.ts'
+import type { EmailList } from '../email/model.ts'
+import type { MoneyCheck } from '../money/model.ts'
 import type { TaskRepository } from '../db/repository.ts'
 import type { WatchRepository } from '../db/watch-repository.ts'
 import type { WebsiteTaskboard } from '../website/model.ts'
@@ -13,11 +17,40 @@ export interface WebsiteSource {
   getTaskboard(opts?: { refresh?: boolean }): Promise<WebsiteTaskboard>
 }
 
+/** The other features' data, each optional (no source = no card). Structural, so tests can fake them. */
+export interface CalendarSourceLike {
+  /** Occurrences overlapping [from, to] (inclusive local dates), from the cached feeds */
+  getEvents(from: string, to: string): CalendarEvent[]
+}
+export interface EmailSourceLike {
+  getList(): Promise<EmailList>
+}
+export interface MoneySourceLike {
+  /** null = not available here (e.g. the MCP server while Claude has no money access) */
+  check(): Promise<MoneyCheck | null>
+}
+export interface CountdownSourceLike {
+  getStatuses(today: string): CountdownStatus[]
+}
+export interface TimeSourceLike {
+  getWeekTime(today: string): WeekTime
+}
+export interface IdeaSourceLike {
+  counts(): { inbox: number }
+  search(q: { limit?: number }): { ideas: Idea[] }
+}
+
 export interface BriefServiceOptions {
   tasks: TaskRepository
   watch: WatchRepository
   /** Optional: no website card without it */
   website?: WebsiteSource | null
+  calendar?: CalendarSourceLike | null
+  email?: EmailSourceLike | null
+  money?: MoneySourceLike | null
+  countdowns?: CountdownSourceLike | null
+  time?: TimeSourceLike | null
+  ideas?: IdeaSourceLike | null
   /** Cards to build (default BRIEF_CARDS) */
   providers?: BriefCardProvider[]
   /** Don't hold the Brief up longer than this for the website (default 4 s); its card is skipped instead */
@@ -72,7 +105,7 @@ export class BriefService {
       today,
       tasks: this.opts.tasks,
       watch: this.opts.watch,
-      website: await this.loadWebsite()
+      ...(await this.loadSources(today))
     }
     const cards: BriefCard[] = []
     for (const p of this.opts.providers ?? BRIEF_CARDS) {
@@ -91,6 +124,49 @@ export class BriefService {
       }
     }
     return { lastSeenAt, since, generatedAt: now.toISOString(), today, cards }
+  }
+
+  /**
+   * Every optional source, loaded side by side. A source that fails (or, for the async ones, takes
+   * longer than the timeout) just leaves its card out; it never holds up or breaks the Brief.
+   */
+  private async loadSources(today: string): Promise<Omit<BriefContext, 'since' | 'now' | 'today' | 'tasks' | 'watch'>> {
+    const o = this.opts
+    const sync = <T>(fn: (() => T) | null): T | null => {
+      if (!fn) return null
+      try {
+        return fn()
+      } catch {
+        return null
+      }
+    }
+    const timed = (p: Promise<unknown> | null): Promise<unknown> => (p ? this.withTimeout(p) : Promise.resolve(null))
+    const [website, email, money] = await Promise.all([
+      this.loadWebsite(),
+      timed(o.email ? o.email.getList() : null),
+      timed(o.money ? o.money.check() : null)
+    ])
+    return {
+      website,
+      email: email as EmailList | null,
+      money: money as MoneyCheck | null,
+      calendarEvents: sync(o.calendar ? () => o.calendar!.getEvents(today, addDays(today, 1)) : null),
+      countdowns: sync(o.countdowns ? () => o.countdowns!.getStatuses(today) : null),
+      weekTime: sync(o.time ? () => o.time!.getWeekTime(today) : null),
+      ideas: sync(o.ideas ? () => ({ inbox: o.ideas!.counts().inbox, newest: o.ideas!.search({ limit: 50 }).ideas }) : null)
+    }
+  }
+
+  private async withTimeout<T>(p: Promise<T>): Promise<T | null> {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const timeout = new Promise<null>((resolve) => {
+      timer = setTimeout(() => resolve(null), this.opts.websiteTimeoutMs ?? 4000)
+    })
+    try {
+      return await Promise.race([p.catch(() => null), timeout])
+    } finally {
+      clearTimeout(timer)
+    }
   }
 
   private async loadWebsite(): Promise<WebsiteTaskboard | null> {

@@ -249,6 +249,106 @@ try {
   assert.equal(big.more, 6)
   assert.match(big.summary, new RegExp(`^${BRIEF_MAX_LINES + 4} finished`))
 
+  // ---- cards for the other features (Forge #170), from fake sources ----
+  {
+    const day = toLocalDateString()
+    const tomorrow = addDays(day, 1)
+    const ev = (title: string, d: string, startTime: string | null) => ({
+      id: `${title}-${d}`,
+      calendarId: 'c',
+      calendarName: 'Personal',
+      title,
+      location: null,
+      description: null,
+      allDay: startTime === null,
+      startDate: d,
+      endDate: d,
+      startTime,
+      endTime: startTime,
+      start: d,
+      end: d,
+      recurring: false
+    })
+    const freshIso = new Date().toISOString()
+    const full = new BriefService(db, {
+      tasks,
+      watch,
+      calendar: { getEvents: () => [ev('Dentist', day, '14:30'), ev('Holiday', tomorrow, null)] },
+      email: {
+        getList: async () => ({
+          configured: true,
+          address: 'me@gmail.com',
+          lastSyncAt: freshIso,
+          lastAttemptAt: freshIso,
+          error: null,
+          offline: false,
+          categories: [{ category: 'primary', unread: 3, total: 10 }],
+          messages: [
+            { id: '1', threadId: '1', fromName: 'Mom', fromAddress: 'mom@x', subject: 'Dinner?', preview: '', date: freshIso, unread: true, starred: false, important: false, hasAttachments: false, categories: ['primary'] },
+            { id: '2', threadId: '2', fromName: 'Shop', fromAddress: 'shop@x', subject: 'Sale', preview: '', date: freshIso, unread: true, starred: false, important: false, hasAttachments: false, categories: ['promotions'] }
+          ]
+        }) as never
+      },
+      money: {
+        check: async () => ({ available: true, weekStart: day, spentThisWeekCents: 12345, uncategorized: 2, lastRefreshAt: null, lastError: null })
+      },
+      countdowns: {
+        getStatuses: () => [{ title: 'Go Public', percent: 42, complete: false, daysLeft: 10, partsDone: 1, parts: [{}, {}, {}] }] as never
+      },
+      time: {
+        getWeekTime: () => ({ weekStart: day, today: day, totalSeconds: 5400, todaySeconds: 1800, byProject: [{ projectId: 1, title: 'Game', seconds: 5400 }] })
+      },
+      ideas: {
+        counts: () => ({ inbox: 2 }),
+        search: () => ({ ideas: [{ title: 'New idea', createdAt: freshIso, addedBy: 'claude' }, { title: 'Old idea', createdAt: '2020-01-01T00:00:00Z', addedBy: 'me' }] as never })
+      }
+    })
+    const fb = await full.getBrief({ lastSeenAt: new Date(Date.now() - HOUR).toISOString() })
+    const cal = card(fb, 'calendar')!
+    assert.equal(cal.summary, '1 today · 1 tomorrow')
+    assert.deepEqual(cal.lines.map((l) => [l.text, l.detail]), [['2:30 PM Dentist', 'Today'], ['All day Holiday', 'Tomorrow']])
+    const mail = card(fb, 'email')!
+    assert.equal(mail.summary, '3 unread in Primary')
+    assert.deepEqual(mail.lines.map((l) => [l.text, l.detail]), [['Dinner?', 'Mom']]) // Promotions left out
+    assert.equal(mail.more, 2)
+    const money = card(fb, 'money')!
+    assert.equal(money.sensitive, true)
+    assert.equal(money.summary, '$123.45 this week · 2 to sort')
+    assert.equal(card(fb, 'countdown')!.summary, 'Go Public: 42% ready · 10 days left')
+    assert.equal(card(fb, 'time')!.summary, '1h 30m this week · 30m today')
+    const ideaCard = card(fb, 'ideas')!
+    assert.equal(ideaCard.summary, '1 new · 2 in the Inbox')
+    assert.deepEqual(ideaCard.lines.map((l) => l.text), ['New idea'])
+    assert.deepEqual(
+      fb.cards.map((c) => c.id).filter((id) => ['calendar', 'email', 'money', 'countdown', 'time', 'ideas'].includes(id)),
+      ['calendar', 'email', 'money', 'countdown', 'time', 'ideas'],
+      'page order'
+    )
+
+    // Sources that have nothing, aren't set up, or fail just leave their card out
+    const quietAll = new BriefService(db, {
+      tasks,
+      watch,
+      calendar: { getEvents: () => [] },
+      email: { getList: async () => ({ configured: false, categories: [], messages: [] }) as never },
+      money: { check: async () => null }, // e.g. MCP without money access
+      countdowns: {
+        getStatuses: () => {
+          throw new Error('db gone')
+        }
+      },
+      time: { getWeekTime: () => ({ weekStart: day, today: day, totalSeconds: 0, todaySeconds: 0, byProject: [] }) },
+      ideas: { counts: () => ({ inbox: 0 }), search: () => ({ ideas: [] }) }
+    })
+    const qb = await quietAll.getBrief({ lastSeenAt: new Date(Date.now() - HOUR).toISOString() })
+    for (const id of ['calendar', 'email', 'money', 'countdown', 'time', 'ideas']) assert.equal(card(qb, id), undefined, id)
+    // A slow email source doesn't hold the Brief up
+    const slowMail = new BriefService(db, { tasks, watch, websiteTimeoutMs: 50, email: { getList: () => new Promise(() => {}) } })
+    const t0 = Date.now()
+    assert.equal(card(await slowMail.getBrief(), 'email'), undefined)
+    assert.ok(Date.now() - t0 < 2000)
+  }
+
   // ---- text form ----
   const text = briefToText(b, Date.parse(b.generatedAt))
   assert.match(text, /^Since you were last here \(/)
