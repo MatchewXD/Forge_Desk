@@ -450,6 +450,12 @@ try {
     await assert.rejects(call('get_time_report', { from: '2026-02-01', to: '2026-01-01' }), /ends before/)
     const todayView = await call('get_today')
     assert.equal(typeof todayView.weekTime.totalSeconds, 'number')
+    // The weekly recap includes the week's tracked time (per project › milestone)
+    const recapTime = (await call('get_weekly_recap')).time
+    assert.equal(recapTime.entryCount, 1)
+    assert.equal(recapTime.projects.length, 1)
+    assert.equal(recapTime.projects[0].milestones[0].milestoneId, ms1.id)
+    assert.equal(typeof recapTime.projects[0].milestones[0].seconds, 'number')
   }
   // Summarize channels: summaries come with get_watch_list in short form (Read list = toRead).
   {

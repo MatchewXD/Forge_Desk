@@ -1,7 +1,7 @@
 // Weekly recap model: everything completed in one week (Monday to Sunday), grouped by
 // project › milestone, with counts, daily-minimum streaks and highlights, plus a Markdown export.
 // Pure module (types + functions over an already-loaded tree): safe to import from the renderer.
-import { LEVEL_LABELS, type Assignee, type Completion, type Level, type TaskNode } from './model.ts'
+import { LEVEL_LABELS, formatDuration, type Assignee, type Completion, type Level, type TaskNode, type TimeEntry } from './model.ts'
 import { addDays, parseLocalDate, toLocalDateString } from './dates.ts'
 import { startOfWeek } from './timeline.ts'
 
@@ -71,6 +71,32 @@ export interface RecapStreak {
   streak: number
 }
 
+/** Tracked time under one milestone (or logged directly on the project: `milestoneId` null). */
+export interface RecapTimeMilestone {
+  milestoneId: number | null
+  /** The milestone's title, or "(project itself)" */
+  title: string
+  seconds: number
+}
+
+/** Tracked time under one project, or one group of time that has no project (Clockify, deleted). */
+export interface RecapTimeProject {
+  /** null = Clockify time kept as imported, or time on a deleted item */
+  projectId: number | null
+  title: string
+  seconds: number
+  /** Most time first; time logged on the project itself is a `milestoneId: null` row */
+  milestones: RecapTimeMilestone[]
+}
+
+/** Time tracked in the week (entries count on the local day they started; a running timer up to now). */
+export interface RecapTime {
+  totalSeconds: number
+  entryCount: number
+  /** Most time first */
+  projects: RecapTimeProject[]
+}
+
 export interface WeeklyRecap {
   /** Monday (YYYY-MM-DD) */
   weekStart: string
@@ -92,6 +118,8 @@ export interface WeeklyRecap {
   highlights: RecapHighlight[]
   /** Daily-minimum goals that were active this week, in tree order */
   streaks: RecapStreak[]
+  /** Time tracked in the week: total, per project and per milestone */
+  time: RecapTime
 }
 
 const localDay = (iso: string): string => toLocalDateString(new Date(iso))
@@ -100,12 +128,15 @@ const localDay = (iso: string): string => toLocalDateString(new Date(iso))
  * Build the recap for the week containing `date` from the full tree (getTree(), view 'all') and
  * the completion log of recurring tasks. Days are local calendar days, as on the Today screen.
  * A done item counts on the day of its `completed_at`; reopening an item drops it.
+ * `timeEntries` are the week's time entries (TimeRepository.listEntries({ from, to })); entries
+ * that started outside the week are ignored.
  */
 export function buildWeeklyRecap(
   tree: TaskNode[],
   completions: Completion[],
   date: string,
-  today: string = toLocalDateString()
+  today: string = toLocalDateString(),
+  timeEntries: TimeEntry[] = []
 ): WeeklyRecap {
   const weekStart = startOfWeek(date)
   const weekEnd = addDays(weekStart, 6)
@@ -224,7 +255,46 @@ export function buildWeeklyRecap(
     days,
     projects: projectList,
     highlights,
-    streaks: goalStreaks(tree, weekStart, weekEnd, today)
+    streaks: goalStreaks(tree, weekStart, weekEnd, today),
+    time: weekTime(timeEntries.filter((e) => inWeek(localDay(e.startedAt))), info)
+  }
+}
+
+/** Sum the week's entries per project › milestone (time on a micro-task counts for its milestone). */
+function weekTime(entries: TimeEntry[], info: Map<number, { node: TaskNode; ancestors: TaskNode[] }>): RecapTime {
+  const projects = new Map<string, RecapTimeProject & { ms: Map<number | null, RecapTimeMilestone> }>()
+  let total = 0
+  for (const e of entries) {
+    total += e.seconds
+    const i = e.taskId !== null ? info.get(e.taskId) : undefined
+    const chain = i ? [...i.ancestors, i.node] : []
+    const project = chain.find((n) => n.level === 'project')
+    const milestone = chain.find((n) => n.level === 'milestone')
+    const title = project ? project.title : e.importProject ? `Clockify: ${e.importProject}` : '(deleted item)'
+    const key = project ? `p${project.id}` : title
+    let p = projects.get(key)
+    if (!p) {
+      p = { projectId: project?.id ?? null, title, seconds: 0, milestones: [], ms: new Map() }
+      projects.set(key, p)
+    }
+    p.seconds += e.seconds
+    if (!project) continue
+    const mid = milestone?.id ?? null
+    let m = p.ms.get(mid)
+    if (!m) {
+      m = { milestoneId: mid, title: milestone ? milestone.title : '(project itself)', seconds: 0 }
+      p.ms.set(mid, m)
+    }
+    m.seconds += e.seconds
+  }
+  const most = (a: { seconds: number; title: string }, b: { seconds: number; title: string }): number =>
+    b.seconds - a.seconds || a.title.localeCompare(b.title)
+  return {
+    totalSeconds: total,
+    entryCount: entries.length,
+    projects: [...projects.values()]
+      .map(({ ms, ...p }) => ({ ...p, milestones: [...ms.values()].sort(most) }))
+      .sort(most)
   }
 }
 
@@ -314,9 +384,20 @@ const plural = (n: number, word: string): string => `${n} ${word}${n === 1 ? '' 
 /** Markdown version of the recap (the "Copy as text" button), meant to seed a devlog. */
 export function recapToMarkdown(r: WeeklyRecap): string {
   const lines: string[] = [`# Week of ${recapWeekLabel(r.weekStart)}`, '']
+  const time = r.time
+  const timeLines = (): void => {
+    if (time.entryCount === 0) return
+    lines.push('## Time tracked', '', `**${formatDuration(time.totalSeconds)}** in total.`, '')
+    for (const p of time.projects) {
+      lines.push(`- **${p.title}**: ${formatDuration(p.seconds)}`)
+      for (const m of p.milestones) lines.push(`  - ${m.title}: ${formatDuration(m.seconds)}`)
+    }
+    lines.push('')
+  }
   if (r.total === 0) {
-    lines.push('Nothing completed this week.')
-    return lines.join('\n') + '\n'
+    lines.push('Nothing completed this week.', '')
+    timeLines()
+    return lines.join('\n').replace(/\n+$/, '') + '\n'
   }
   const parts = (['task', 'microtask', 'milestone', 'project', 'vision'] as Level[])
     .filter((l) => r.byLevel[l] > 0)
@@ -344,6 +425,8 @@ export function recapToMarkdown(r: WeeklyRecap): string {
     }
     lines.push('')
   }
+
+  timeLines()
 
   for (const p of r.projects) {
     lines.push(`## ${p.title}${p.finished ? ' (finished)' : ''}`, '')

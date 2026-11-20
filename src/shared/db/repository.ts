@@ -33,7 +33,8 @@ import {
 } from './model.ts'
 import { addDays, daysBetween, firstOccurrence, isValidDate, nextOccurrence, toLocalDateString } from './dates.ts'
 import { buildWeeklyRecap, type WeeklyRecap } from './recap.ts'
-import { trackedSecondsByTask } from './time.ts'
+import { TimeRepository, trackedSecondsByTask } from './time.ts'
+import { startOfWeek } from './timeline.ts'
 
 interface TaskRow {
   id: number
@@ -352,12 +353,15 @@ export class TaskRepository {
   /**
    * Weekly recap (Monday to Sunday) for the week containing `date` (default: this week):
    * everything completed in it grouped by project › milestone, counts, daily-minimum streaks and
-   * highlights (finished milestones/projects). Rules in recap.ts (`buildWeeklyRecap`).
+   * highlights (finished milestones/projects), and time tracked in the week (total, per project,
+   * per milestone). Rules in recap.ts (`buildWeeklyRecap`).
    */
-  getWeeklyRecap(date?: string, today: string = toLocalDateString()): WeeklyRecap {
+  getWeeklyRecap(date?: string, today: string = toLocalDateString(), now: Date = new Date()): WeeklyRecap {
     if (date != null && !isValidDate(date)) throw new TaskError(`Invalid date: ${date} (expected YYYY-MM-DD)`)
     if (!isValidDate(today)) throw new TaskError(`Invalid date: ${today} (expected YYYY-MM-DD)`)
-    return buildWeeklyRecap(this.getTree(), this.listCompletions(), date ?? today, today)
+    const weekStart = startOfWeek(date ?? today)
+    const entries = new TimeRepository(this.db).listEntries({ from: weekStart, to: addDays(weekStart, 6) }, now)
+    return buildWeeklyRecap(this.getTree(), this.listCompletions(), date ?? today, today, entries)
   }
 
   /**

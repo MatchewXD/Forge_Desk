@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { LEVEL_LABELS, type Level } from '@shared/db/model.ts'
+import { LEVEL_LABELS, formatDuration, type Level } from '@shared/db/model.ts'
 import { addDays, toLocalDateString } from '@shared/db/dates.ts'
 import { startOfWeek } from '@shared/db/timeline.ts'
 import { recapDayLabel, recapToMarkdown, recapWeekLabel, type WeeklyRecap } from '@shared/db/recap.ts'
@@ -116,6 +116,12 @@ export function RecapView(): React.JSX.Element {
                     <span className="stat-label">recurring</span>
                   </div>
                 )}
+                {r.time.entryCount > 0 && (
+                  <div className="stat">
+                    <span className="stat-value">{formatDuration(r.time.totalSeconds)}</span>
+                    <span className="stat-label">tracked</span>
+                  </div>
+                )}
               </div>
 
               <div className="recap-days" aria-label="Completed per day">
@@ -190,6 +196,22 @@ export function RecapView(): React.JSX.Element {
                 </section>
               )}
 
+              {r.time.entryCount > 0 && (
+                <section className="today-section recap-time">
+                  <h2 className="section-title">
+                    Time tracked <span className="count">{formatDuration(r.time.totalSeconds)}</span>
+                  </h2>
+                  {r.time.projects.map((p) => (
+                    <div className="recap-time-project" key={p.projectId ?? `x:${p.title}`}>
+                      <TimeBar title={p.title} seconds={p.seconds} max={r.time.projects[0].seconds} strong />
+                      {p.milestones.map((m) => (
+                        <TimeBar key={m.milestoneId ?? 'self'} title={m.title} seconds={m.seconds} max={r.time.projects[0].seconds} />
+                      ))}
+                    </div>
+                  ))}
+                </section>
+              )}
+
               {r.projects.map((p) => (
                 <section className="today-section" key={p.id}>
                   <h2 className="section-title">
@@ -226,6 +248,21 @@ export function RecapView(): React.JSX.Element {
           )}
         </div>
       </div>
+    </div>
+  )
+}
+
+/** One row of the "Time tracked" section: a project (strong) or one of its milestones, with a bar. */
+function TimeBar(props: { title: string; seconds: number; max: number; strong?: boolean }): React.JSX.Element {
+  return (
+    <div className={`recap-time-row${props.strong ? ' project' : ''}`}>
+      <span className="recap-time-title" title={props.title}>
+        {props.title}
+      </span>
+      <div className="recap-time-bar">
+        <div className="recap-time-fill" style={{ width: `${(props.seconds / Math.max(1, props.max)) * 100}%` }} />
+      </div>
+      <span className="recap-time-value">{formatDuration(props.seconds)}</span>
     </div>
   )
 }
