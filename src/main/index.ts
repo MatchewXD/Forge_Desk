@@ -39,6 +39,7 @@ import {
   type UpdateAccountInput
 } from '../shared/money/index.ts'
 import { ReviewService } from '../shared/review/index.ts'
+import { BriefService } from '../shared/brief/index.ts'
 import { CHANNELS, type IpcResult } from '../preload/api'
 import { registerAssetScheme, setupAssets } from './assets'
 // Multi-size .ico (16-256px) used for the window and taskbar; `?asset` copies it next to the
@@ -55,6 +56,7 @@ let email: EmailService
 // Money data: separate encrypted file + Windows Credential Manager (see src/shared/money).
 const money = new MoneyService()
 let review: ReviewService
+let brief: BriefService
 
 // The forge-asset:// scheme (asset files + thumbnails) must be registered before 'ready'.
 registerAssetScheme()
@@ -215,6 +217,9 @@ function registerIpc(dbPath: string): void {
     watch.addChannelFromInput(input, { hideShorts })
   )
   handle(CHANNELS.checkWatchFeeds, () => checkWatchFeeds())
+  // Brief ("Since you were last here"): cards built in src/shared/brief, last visit kept in app_settings.
+  handle(CHANNELS.getBrief, (lastSeenAt?: string | null) => brief.getBrief({ lastSeenAt }))
+  handle(CHANNELS.markBriefSeen, () => brief.markSeen())
   // Review & Merge. Writes from this connection don't bump data_version, so tell the renderer.
   const changed = <T>(out: T): T => {
     mainWindow?.webContents.send(CHANNELS.dbChanged)
@@ -349,6 +354,7 @@ app.whenReady().then(() => {
   calendars = new CalendarService()
   email = new EmailService(db, { credentials: new DpapiCredentialStore() })
   review = new ReviewService(repo)
+  brief = new BriefService(db, { tasks: repo, watch, website })
   registerIpc(dbPath)
   registerMoneyIpc()
   setupAssets({

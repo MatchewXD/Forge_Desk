@@ -17,6 +17,7 @@ A personal Windows desktop app for managing all of my projects in one place: lon
 - `npm run test:db` — smoke-test the shared DB layer in plain Node against a temp database
 - `npm run test:assets` — AI asset library test (scanner, the "Explicit" hard block, prompt import, search, metadata, read-only check) in plain Node against a temp database and a temp folder tree
 - `npm run test:watch` — Watch List: feed/URL parsing, Patreon RSS parsing and YouTube/Patreon matching, and `WatchRepository` rules against a temp database and a fake fetch (no network)
+- `npm run test:brief` — Brief: every card's rules, last-visit bookkeeping, the website timeout and error isolation, against a temp database and a fake website source (no network)
 - `npm run test:mcp` — end-to-end test of the MCP server over stdio (spawns it, calls every tool) against a temp database
 - `npm run test:website` — tests the read-only website taskboard module (config validation, summary, GET-only requests, cache/offline) with a fake fetch; never contacts the real site
 - `npm run test:calendar` — tests the calendar module (iCal parsing, recurrence, time zones, feed cache/offline, secret handling) in plain Node; no network
@@ -89,11 +90,16 @@ src/
     git.ts          `git -C <repo> …` helpers (argument lists, no shell) + runCommand() for checks
     service.ts      ReviewService: list items in Review, branch status, merge plan, merge, undo, follow-ups
     index.ts        Public entry point (Node-only)
+  shared/brief/     The Brief ("Since you were last here") — NO Electron or React imports
+    model.ts        Types, timeAgo(), briefToText(). Renderer-safe.
+    cards.ts        One BriefCardProvider per card + BRIEF_CARDS (page order). Add new cards here.
+    service.ts      BriefService: builds the cards, last visit in app_settings (`brief.lastSeenAt`)
+    index.ts        Public entry point (Node-only)
   main/             Electron main process: window, IPC handlers -> repositories, external-change watcher,
                     Watch List feed timer, email sync timer, Money IPC + auto-refresh timer; assets.ts =
                     forge-asset:// protocol, thumbnail cache, asset file watcher, asset IPC
   preload/          contextBridge exposing a typed `window.forge` API
-  renderer/         React UI (sidebar with pinned pages + More, Tasks tree, Today screen, Board, Timeline, Completed archive, AI Assets,
+  renderer/         React UI (sidebar with pinned pages + More, Brief (landing page), Tasks tree, Today screen, Board, Timeline, Completed archive, AI Assets,
                     Website page, Watch List, Email, Money, Review page, Settings (calendars), detail panel)
 scripts/            Node scripts run directly with Node's type stripping: tests (*-smoke.ts), queue.ts
                     (the /work-queue runner), install-commands.ts, make-icon.py
@@ -113,9 +119,9 @@ electron-builder.yml  Windows installer config (NSIS, per-user) — `npm run dis
 
 - **All business rules live in `TaskRepository`** (assets: `AssetRepository`; Watch List: `WatchRepository`), never in IPC handlers or UI. The app and the MCP server must behave identically, so anything both need goes in `src/shared/db`.
 - `src/shared/db` uses only erasable TypeScript (no enums, no parameter properties, no namespaces) and `.ts` extensions on relative imports, so it runs directly under `node` with type stripping as well as through Vite.
-- The renderer may import **only** `db/model.ts`, `db/dates.ts`, `db/board.ts`, `db/timeline.ts`, `db/nav.ts`, `website/model.ts`, `email/model.ts`, `email/sanitize.ts`, `money/model.ts` and `review/model.ts` from shared (types/pure helpers; each must also be listed in `tsconfig.web.json`). Never import an `index.ts`, `repository.ts`, `assets.ts` or `service.ts`, or anything in `shared/calendar`, into renderer code.
+- The renderer may import **only** `db/model.ts`, `db/dates.ts`, `db/board.ts`, `db/timeline.ts`, `db/nav.ts`, `website/model.ts`, `email/model.ts`, `email/sanitize.ts`, `money/model.ts`, `review/model.ts` and `brief/model.ts` from shared (types/pure helpers; each must also be listed in `tsconfig.web.json`). Never import an `index.ts`, `repository.ts`, `assets.ts` or `service.ts`, or anything in `shared/calendar`, into renderer code.
 - Calendar rules live in `CalendarService` (`src/shared/calendar`), the calendar counterpart of `TaskRepository`; the main process and the MCP server only wrap it.
-- `src/shared/website` follows the same erasable-TypeScript / `.ts`-import rules. It is **strictly read-only** towards the site: GET requests to `/rest/v1/` only, `apikey` header only (no Bearer), and only a public anon / `sb_publishable_` key is accepted.
+- `src/shared/website` and `src/shared/brief` follow the same erasable-TypeScript / `.ts`-import rules. The website module is **strictly read-only** towards the site: GET requests to `/rest/v1/` only, `apikey` header only (no Bearer), and only a public anon / `sb_publishable_` key is accepted.
 - `src/shared/email` follows the same rules and is **strictly read-only** towards Gmail: `ImapClient.command()` runs `assertReadOnly()` on every command (only CAPABILITY / LOGIN / LIST / EXAMINE / UID SEARCH / UID FETCH with `BODY.PEEK` / NOOP / LOGOUT; never SELECT, STORE, COPY, MOVE, EXPUNGE, APPEND, CREATE, DELETE, RENAME, CLOSE, non-PEEK `BODY[]` or `RFC822`). The address + app password live only in the DPAPI file, never in the DB, logs, errors or (after saving) the renderer.
 - `src/shared/money` follows the same rules, plus the Money security rules in Phase 1.13 (read-only towards the bank, secrets only in Credential Manager, money data only in the encrypted file, no MCP access unless switched on). Money business rules live in `MoneyRepository`.
 - Deadlines are local calendar dates stored as `YYYY-MM-DD` text. Timestamps (`created_at`, etc.) are ISO strings.
@@ -204,6 +210,7 @@ Tools (thin wrappers over `TaskRepository` — no logic of their own; tool args 
 - `list_emails` — read-only Gmail from the cache: `category` (primary default / promotions / social / updates / forums / starred / important), `unread_only`, `limit` (20), `refresh`; syncs first when the cache is older than 5 min; also per-tab unread/total counts, `configured`, `offline`
 - `get_email` — one message by id (from `list_emails`): plain-text body (`max_chars`, default 20000), to/cc, attachments, Gmail link; fetched with BODY.PEEK so it stays unread
 - `get_website_taskboard` — read-only togetherforge.net taskboard: summary, per-project/category progress, recent activity, open tasks (`refresh`, `recent_limit`, `open_task_limit`); see Phase 1.10
+- `get_brief` — the Brief (same cards as the app's landing page) since the last visit, or `since`; `text` is a plain-text version; read-only unless `mark_seen: true` (records a visit, like "Mark all seen")
 - `set_queue_paused` — pause/resume the runner (takes effect between tasks; can't start a stopped one)
 - `search_assets` — search the AI asset library (text / kind / folder / tag / project_id / from / to / sort / limit / offset; `rescan: true` refreshes the index from disk first)
 - `update_asset` — set tags (or add_tags / remove_tags), prompt, tool, project_id (a project-level item; null unlinks), notes
@@ -352,6 +359,18 @@ Sidebar **Review** page (`views/ReviewView.tsx`, rules in `src/shared/review/ser
 - **Send back:** your note + status `todo`. **Mark done without merging:** note + complete.
 - **Never pushes.** There is no push button; pushing stays manual. `test:review` checks a bare origin is untouched.
 - One merge/follow-up at a time per repo (in-process lock). Git runs with argument lists (`spawnSync('git', ['-C', repo, …])`), `GIT_TERMINAL_PROMPT=0`; checks and follow-ups run through the shell in the repo folder (20-min timeout, output capped).
+
+### Brief — "Since you were last here" (done)
+Sidebar **Brief** page, the landing page (the app always opens on it): a one-screen summary of what changed since Matt last looked, whatever the time of day. MCP `get_brief` gives Claude in chat the same summary.
+- **Last visit:** `app_settings` key `brief.lastSeenAt` (shared by the app and the MCP server). Opening the page records a visit, but the page keeps comparing against the visit before it (it passes that value to `getBrief`) so cards don't empty out while it's on screen; **Mark all seen** records "now" and the page re-counts from it. No visit yet → the last `BRIEF_FIRST_VISIT_HOURS` (24) hours. Header: "Since you were last here" + `timeAgo()`.
+- **Cards** (`src/shared/brief/cards.ts`, each shown only when it has something; header link opens its page, lines open the item (`taskId`) or the URL; at most `BRIEF_MAX_LINES` (6) lines, then "…and N more"):
+  - **Claude Code** — claude-code items finished (`completed_at` after the visit), waiting in review or blocked (`updated_at` after the visit), blocked first.
+  - **Today's goals** — daily minimums ("Today's 5: Goal: 2 of 5 done", streak, behind pace) plus overdue and due-today items from `getToday()` (not tied to the visit).
+  - **Watch List** — unwatched videos whose `first_seen_at` is after the visit.
+  - **Website** — taskboard activity (claimed / submitted / completed / returned) after the visit, from `WebsiteTaskboardService`'s cache rules; the Brief waits at most 4 s for it, else skips the card.
+  - Calendar, Email, Money and the Go Public countdown are in the spec but those features aren't on this branch yet; each becomes one more provider.
+- **Adding a card:** write a `BriefCardProvider` (`id`, `title`, `build(ctx)` → card or null; read only), add any new data source to `BriefContext` / `BriefService.getBrief()`, list it in `BRIEF_CARDS`, test it in `scripts/brief-smoke.ts`. The page renders every card generically; `page` must be a sidebar view id (`VIEWS` in `Sidebar.tsx`). A provider that throws shows as an error card instead of breaking the Brief. Cards with amounts the user may want hidden set `sensitive` (for the Money card's blur setting).
+- **UI** (`views/BriefView.tsx`): responsive card grid, each card collapsible (remembered in localStorage `forge:briefCollapsed`); reloads on every data change.
 
 ### Phase 2 — Kanban + timeline views
 **Board (done)** — sidebar **Board** page (`src/renderer/src/views/BoardView.tsx`, model in `src/shared/db/board.ts`):

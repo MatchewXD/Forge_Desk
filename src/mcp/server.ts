@@ -31,6 +31,7 @@ import { WebsiteTaskboardService } from '../shared/website/index.ts'
 import { CALENDAR_MAX_RANGE_DAYS, CALENDAR_REFRESH_MS, CalendarService } from '../shared/calendar/index.ts'
 import { DpapiCredentialStore, EMAIL_CATEGORIES, EmailService } from '../shared/email/index.ts'
 import { MoneyService, getMoneyAiAccess, moneySummaryForAi } from '../shared/money/index.ts'
+import { BriefService, briefToText } from '../shared/brief/index.ts'
 
 // Who this server speaks for: authors notes when add_note gets no explicit author.
 // Set FORGE_DESK_AGENT=claude-code in Claude Code's config; Claude Desktop uses the default.
@@ -45,6 +46,7 @@ const website = new WebsiteTaskboardService()
 const watch = new WatchRepository(db)
 const calendars = new CalendarService()
 const email = new EmailService(db, { credentials: new DpapiCredentialStore() })
+const brief = new BriefService(db, { tasks: repo, watch, website })
 
 const server = new McpServer({ name: 'forge-desk', version: '0.1.0' })
 
@@ -621,6 +623,31 @@ if (getMoneyAiAccess(db)) {
       })
   )
 }
+
+server.registerTool(
+  'get_brief',
+  {
+    title: 'Get the Brief',
+    description:
+      "The Brief: the same \"Since you were last here\" summary as the Forge Desk app's landing page. " +
+      'Compares against the last time the user viewed the Brief in the app (lastSeenAt; null = first visit, ' +
+      'then the last 24 hours). Each card appears only if it has something: Claude Code (items it finished / ' +
+      "handed back for review / got blocked on since then), Today's goals (daily minimums, overdue, due today), " +
+      'Watch List (new videos), Website (new volunteer claims/submissions/completions). `text` is a ready-made ' +
+      'plain-text version. Read-only unless mark_seen=true, which records a visit now (like "Mark all seen").',
+    inputSchema: {
+      since: z.string().datetime({ offset: true }).optional().describe('ISO time to compare against instead of the last visit'),
+      mark_seen: z.boolean().optional().describe('After building it, record a visit now (default false)')
+    },
+    annotations: { readOnlyHint: false, idempotentHint: false }
+  },
+  (a) =>
+    run(async () => {
+      const b = await brief.getBrief(a.since ? { lastSeenAt: a.since } : {})
+      const markedSeenAt = a.mark_seen ? brief.markSeen() : undefined
+      return { ...b, text: briefToText(b), ...(markedSeenAt ? { markedSeenAt } : {}) }
+    })
+)
 
 const shutdown = (): void => {
   try {

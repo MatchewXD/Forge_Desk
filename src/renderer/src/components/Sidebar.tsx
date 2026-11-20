@@ -5,7 +5,8 @@ import appIcon from '../../../../build/icon.png'
 import { QueueBadge } from './QueueBadge'
 import { loadPref, savePref } from '../lib'
 
-export type View = 'today' | 'tasks' | 'board' | 'timeline' | 'completed' | 'assets' | 'website' | 'watch' | 'settings' | 'email' | 'money' | 'review'
+export const VIEWS = ['brief', 'today', 'tasks', 'review', 'board', 'timeline', 'completed', 'assets', 'website', 'watch', 'settings', 'email', 'money'] as const
+export type View = (typeof VIEWS)[number]
 
 interface NavItem extends NavPageDef {
   id: View
@@ -32,10 +33,10 @@ const PIN_ICON = 'M9 4h6M10 4v6l-3 4h10l-3-4V4M12 14v6'
 /**
  * Every page, in "More" order. A page goes under "More" unless it has `pinned` (see nav.ts), so a new
  * page stays out of the way by default. Default pinned: Brief (when it exists, else Today), Tasks,
- * Board, Review (when it exists): give a future Brief page `pinned: true` (Today already yields to
- * it) and a Review page `pinned: true`.
+ * Board, Review.
  */
 const NAV: NavItem[] = [
+  { id: 'brief', label: 'Brief', pinned: true, icon: icon('M5 4h14v16H5zM8 8h8M8 12h8M8 16h5') },
   { id: 'today', label: 'Today', pinned: { unlessPage: 'brief' }, icon: icon('M12 3v2M12 19v2M4.2 4.2l1.4 1.4M18.4 18.4l1.4 1.4M3 12h2M19 12h2M4.2 19.8l1.4-1.4M18.4 5.6l1.4-1.4M12 8a4 4 0 100 8 4 4 0 000-8z') },
   { id: 'tasks', label: 'Tasks', pinned: true, icon: icon('M4 5h4M4 12h4M4 19h4M11 5h9M14 12h6M14 19h6M8 5v14') },
   { id: 'review', label: 'Review', pinned: true, icon: icon('M6 3v12M6 15a3 3 0 100 6 3 3 0 000-6zM18 9a3 3 0 100-6 3 3 0 000 6zM18 9c0 6-12 3-12 9') },

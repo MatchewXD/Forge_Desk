@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { toLocalDateString } from '@shared/db/dates.ts'
 import { ForgeContext, useForgeData } from './store'
-import { Sidebar, type View } from './components/Sidebar'
+import { Sidebar, VIEWS, type View } from './components/Sidebar'
 import { TasksView } from './views/TasksView'
 import { TodayView } from './views/TodayView'
 import { CompletedView } from './views/CompletedView'
@@ -15,6 +15,7 @@ import { EmailView } from './views/EmailView'
 import { MoneyView } from './views/MoneyView'
 import { useMoneyCheck } from './money'
 import { ReviewView } from './views/ReviewView'
+import { BriefView } from './views/BriefView'
 import { ancestorIds, countCompleted, indexTree, loadPref, savePref } from './lib'
 import type { AddTarget } from './components/TaskTree'
 
@@ -23,7 +24,8 @@ export type ExpandedUpdate = Set<number> | ((prev: Set<number>) => Set<number>)
 export default function App(): React.JSX.Element {
   const forge = useForgeData()
   const moneyCheck = useMoneyCheck()
-  const [view, setView] = useState<View>(() => loadPref<View>('view', 'today'))
+  // The Brief is the landing page: the app always opens on it.
+  const [view, setView] = useState<View>('brief')
   const [expanded, setExpandedState] = useState<Set<number>>(() => new Set(loadPref<number[]>('expanded', [])))
   const [selectedId, setSelectedId] = useState<number | null>(null)
   const [addTarget, setAddTarget] = useState<AddTarget>(null)
@@ -31,9 +33,10 @@ export default function App(): React.JSX.Element {
 
   const setExpanded = (update: ExpandedUpdate): void => setExpandedState(update)
   useEffect(() => savePref('expanded', [...expanded]), [expanded])
-  const navigate = (v: View): void => {
-    setView(v)
-    savePref('view', v)
+  const navigate = (v: View): void => setView(v)
+  // Brief cards link to pages by id; ignore ids this build doesn't have.
+  const navigateTo = (page: string): void => {
+    if ((VIEWS as readonly string[]).includes(page)) navigate(page as View)
   }
 
   const index = useMemo(() => indexTree(forge.tree), [forge.tree])
@@ -113,7 +116,9 @@ export default function App(): React.JSX.Element {
           }}
         />
         <main className="content">
-          {!forge.loaded ? null : view === 'today' ? (
+          {!forge.loaded ? null : view === 'brief' ? (
+            <BriefView onOpenTask={openTask} onNavigate={navigateTo} />
+          ) : view === 'today' ? (
             <TodayView
               onOpenTask={openTask}
               onOpenSettings={() => navigate('settings')}

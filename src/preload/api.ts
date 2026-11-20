@@ -55,6 +55,7 @@ import type {
   ReviewDiff,
   ReviewItem
 } from '../shared/review/model.ts'
+import type { Brief } from '../shared/brief/model.ts'
 
 export type IpcResult<T> = { ok: true; data: T } | { ok: false; error: string }
 
@@ -106,6 +107,13 @@ export interface ForgeApi {
   setWatchPatreon(channelId: string, url: string): Promise<WatchChannel>
   /** Unlink the Patreon feed (forgets the link and the Patreon episodes) */
   removeWatchPatreon(channelId: string): Promise<WatchChannel>
+  /**
+   * The Brief ("Since you were last here"). lastSeenAt: the visit to compare against; omit it to use
+   * the stored last visit (the page passes the value it opened with, so cards don't vanish while open).
+   */
+  getBrief(lastSeenAt?: string | null): Promise<Brief>
+  /** Record a visit now (opening the Brief, or "Mark all seen"); returns the stored time. */
+  markBriefSeen(): Promise<string>
   /** Fires when the database is changed by another process (e.g. the MCP server). */
   onExternalChange(cb: () => void): () => void
   assets: AssetsApi
@@ -233,6 +241,8 @@ export const CHANNELS = {
   checkWatchFeeds: 'watch:check',
   setWatchPatreon: 'watch:setPatreon',
   removeWatchPatreon: 'watch:removePatreon',
+  getBrief: 'brief:get',
+  markBriefSeen: 'brief:markSeen',
   dbChanged: 'db:changed',
   emailList: 'email:list',
   emailGet: 'email:get',
