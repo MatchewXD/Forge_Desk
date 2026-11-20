@@ -96,7 +96,7 @@ export function channelIdFromPage(html: string): string | null {
   return null
 }
 
-function decodeEntities(s: string): string {
+export function decodeEntities(s: string): string {
   return s.replace(/&(#x[0-9a-f]+|#\d+|amp|lt|gt|quot|apos);/gi, (_, e: string) => {
     const k = e.toLowerCase()
     if (k === 'amp') return '&'
@@ -109,12 +109,12 @@ function decodeEntities(s: string): string {
   })
 }
 
-function tag(xml: string, name: string): string | null {
+export function tag(xml: string, name: string): string | null {
   const m = new RegExp(`<${name}(?:\\s[^>]*)?>([\\s\\S]*?)</${name}>`).exec(xml)
   return m ? decodeEntities(m[1].replace(/^<!\[CDATA\[([\s\S]*)\]\]>$/, '$1')).trim() : null
 }
 
-function attr(xml: string, name: string, attribute: string): string | null {
+export function attr(xml: string, name: string, attribute: string): string | null {
   const m = new RegExp(`<${name}\\s[^>]*\\b${attribute}="([^"]*)"`).exec(xml)
   return m ? decodeEntities(m[1]) : null
 }

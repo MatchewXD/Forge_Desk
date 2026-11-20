@@ -1,12 +1,19 @@
 // Watch List smoke test, in plain Node against a temp database and a fake fetch (no network):
 //   npm run test:watch
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
+  FileWatchSecrets,
+  MemoryWatchSecrets,
   WatchRepository,
   WATCH_RECENT_LIMIT,
+  matchEpisodes,
+  normalizeTitle,
+  parsePatreonFeed,
+  titleSimilarity,
+  validatePatreonFeedUrl,
   channelIdFromPage,
   openDatabase,
   parseChannelFeed,
@@ -51,6 +58,43 @@ ${entries
   )
   .join('\n')}
 </feed>`
+}
+
+interface PatreonItem {
+  guid: string
+  title: string
+  /** RFC 822 date, as in Patreon's feed ('' = missing) */
+  published: string
+  /** enclosure MIME type */
+  media?: string
+  /** description (raw XML content) */
+  html?: string
+}
+
+/** A Patreon-style (podcast RSS 2.0) feed. Links are https://www.patreon.com/posts/<guid>. */
+function patreonXml(items: PatreonItem[]): string {
+  return `<?xml version="1.0" encoding="utf-8"?>
+<rss version="2.0" xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd" xmlns:atom="http://www.w3.org/2005/Atom">
+ <channel>
+  <title>Based Camp (Patreon)</title>
+  <link>https://www.patreon.com/basedcamp</link>
+  <atom:link href="https://www.patreon.com/rss/basedcamp?auth=x" rel="self"/>
+  <itunes:image href="https://c10.patreonusercontent.com/channel.jpg"/>
+${items
+  .map(
+    (i) => `  <item>
+   <title>${i.title}</title>
+   <link>https://www.patreon.com/posts/${i.guid}</link>
+   <guid isPermaLink="false">${i.guid}</guid>
+   ${i.published ? `<pubDate>${i.published}</pubDate>` : ''}
+   <description>${i.html ?? ''}</description>
+   ${i.media ? `<enclosure url="https://c10.patreonusercontent.com/${i.guid}.bin" length="1" type="${i.media}"/>` : ''}
+   <itunes:image href="https://c10.patreonusercontent.com/${i.guid}.jpg"/>
+  </item>`
+  )
+  .join('\n')}
+ </channel>
+</rss>`
 }
 
 // ---- pure parsing ----
@@ -223,6 +267,213 @@ try {
   assert.throws(() => watch.addChannel({ channelId: 'bad', title: 'x', url: 'x' }), /Invalid YouTube channel id/)
 
   db.close()
+
+  // ---------- Patreon (second source; YouTube preferred) ----------
+  {
+    const TOKEN = 'SECRET-auth-token-123'
+    const PATREON_URL = `https://www.patreon.com/rss/basedcamp?auth=${TOKEN}`
+
+    // Pure: parsing a podcast-style RSS 2.0 feed.
+    const p = parsePatreonFeed(
+      patreonXml([
+        { guid: 'g1', title: 'Saturday Q&amp;A', published: 'Sat, 21 Nov 2026 15:00:00 GMT', media: 'audio/mpeg', html: '<![CDATA[<p>Hello <b>you</b></p><p>Line 2 &amp; more</p>]]>' },
+        { guid: 'g2', title: 'Video post', published: 'Sun, 22 Nov 2026 15:00:00 +0000', media: 'video/mp4' },
+        { guid: 'g3', title: 'No media', published: 'Mon, 23 Nov 2026 15:00:00 GMT' },
+        { guid: 'g4', title: 'No date', published: '' }
+      ])
+    )
+    assert.equal(p.title, 'Based Camp (Patreon)')
+    assert.deepEqual(p.episodes.map((e) => [e.videoId, e.media]), [['patreon:g1', 'audio'], ['patreon:g2', 'video'], ['patreon:g3', null]])
+    assert.equal(p.episodes[0].title, 'Saturday Q&A')
+    assert.equal(p.episodes[0].description, 'Hello you\nLine 2 & more')
+    assert.equal(p.episodes[0].url, 'https://www.patreon.com/posts/g1')
+    assert.equal(p.episodes[0].publishedAt, '2026-11-21T15:00:00.000Z')
+    assert.equal(p.episodes[0].thumbnailUrl, 'https://c10.patreonusercontent.com/g1.jpg')
+    assert.throws(() => parsePatreonFeed('<html>login</html>'), /Not an RSS feed/)
+
+    // The link is checked, and error messages never repeat it.
+    assert.equal(validatePatreonFeedUrl(`  ${PATREON_URL} `), PATREON_URL)
+    for (const bad of ['', 'not a link', `http://www.patreon.com/rss/x?auth=${TOKEN}`, `https://evil.example/rss?auth=${TOKEN}`]) {
+      assert.throws(() => validatePatreonFeedUrl(bad), (err: Error) => !err.message.includes(TOKEN), bad)
+    }
+
+    // Pure: title matching.
+    assert.equal(normalizeTitle('[Patreon Early Access] Why Elites Fear Pronatalism!'), normalizeTitle('Why Elites FEAR Pronatalism'))
+    assert.ok(titleSimilarity('The Future of Schools: Kids and Tech', 'Kids, Tech, and the Future of Schools (extended)') > 0.8)
+    assert.equal(titleSimilarity('Totally different', 'Nothing alike here'), 0)
+    const m = matchEpisodes(
+      [
+        { id: 'p1', title: 'Ad-free: Same Show', publishedAt: '2026-11-20T00:00:00.000Z' },
+        { id: 'p2', title: 'Same Show', publishedAt: '2026-11-20T00:00:00.000Z' }, // only one gets the video
+        { id: 'p3', title: 'Same words, long ago', publishedAt: '2025-01-01T00:00:00.000Z' }
+      ],
+      [
+        { id: 'y1', title: 'Same Show', publishedAt: '2026-11-22T00:00:00.000Z' },
+        { id: 'y3', title: 'Same words, long ago', publishedAt: '2026-11-22T00:00:00.000Z' }
+      ]
+    )
+    assert.deepEqual(m.get('p1'), { videoId: 'y1', sure: true })
+    assert.equal(m.has('p2'), false)
+    assert.equal(m.has('p3'), false) // too far apart
+
+    // Repository, with a fake YouTube + Patreon.
+    const pdb = openDatabase(join(dir, 'patreon.db'))
+    const secrets = new MemoryWatchSecrets()
+    const repo = new WatchRepository(pdb, { secrets })
+    repo.removeChannel(BASED_CAMP) // re-added below at a fixed time
+    const ytFeed: Entry[] = []
+    let patreonItems: PatreonItem[] = []
+    let patreonStatus = 200
+    let patreonOffline = false
+    const fetchUrls: string[] = []
+    const fake: FetchLike = async (url) => {
+      fetchUrls.push(url)
+      if (url.startsWith('https://www.patreon.com/')) {
+        if (patreonOffline) throw Object.assign(new TypeError(`fetch failed for ${url}`), { cause: { code: 'ECONNRESET' } })
+        return { ok: patreonStatus === 200, status: patreonStatus, text: async () => patreonXml(patreonItems) }
+      }
+      return { ok: true, status: 200, text: async () => feedXml(BASED_CAMP, 'Based Camp', ytFeed) }
+    }
+    const h = (n: number): string => new Date(t0.getTime() + n * 3_600_000).toISOString()
+    const rfc = (n: number): string => new Date(t0.getTime() + n * 3_600_000).toUTCString()
+    repo.addChannel({ channelId: BASED_CAMP, title: 'Based Camp', url: 'https://www.youtube.com/@SimoneandMalcolm' }, [], t0)
+
+    // Only the app (with a secret store) can link Patreon.
+    await assert.rejects(new WatchRepository(pdb).setPatreonFeed(BASED_CAMP, PATREON_URL, { fetch: fake }), /only be linked in the Forge Desk app/)
+    // A link that doesn't work is refused and nothing is stored; the error doesn't contain it.
+    patreonStatus = 401
+    await assert.rejects(repo.setPatreonFeed(BASED_CAMP, PATREON_URL, { fetch: fake }), (err: Error) =>
+      /may have expired/.test(err.message) && !err.message.includes(TOKEN)
+    )
+    assert.equal(repo.getChannel(BASED_CAMP)!.hasPatreon, false)
+    assert.equal(secrets.getPatreonUrl(BASED_CAMP), null)
+    patreonStatus = 200
+
+    // Linking "starts empty": episodes already out are seen.
+    patreonItems = [{ guid: 'old', title: 'Old weekend show', published: rfc(1) }]
+    const linkedAt = new Date(h(2))
+    let ch = await repo.setPatreonFeed(BASED_CAMP, PATREON_URL, { fetch: fake, now: linkedAt })
+    assert.equal(ch.hasPatreon, true)
+    assert.equal(ch.patreonAddedAt, linkedAt.toISOString())
+    assert.equal(secrets.getPatreonUrl(BASED_CAMP), PATREON_URL)
+    assert.equal(repo.getVideo('patreon:old')!.status, 'seen')
+    assert.equal(repo.unwatchedCount(), 0)
+
+    // New shows on both sources.
+    ytFeed.push(
+      { id: 'yA', title: 'Why Elites Fear Pronatalism', published: h(30) },
+      { id: 'yB', title: 'The Future of Schools: Kids and Tech', published: h(20 + 5 * 24) }
+    )
+    patreonItems = [
+      { guid: 'dup', title: '[Patreon Early Access] Why Elites Fear Pronatalism!', published: rfc(28) }, // sure
+      { guid: 'weekend', title: 'Saturday Q&amp;A: Simone answers your questions', published: rfc(40), media: 'audio/mpeg' }, // Patreon-only
+      { guid: 'unsure', title: 'Kids, Tech, and the Future of Schools (extended)', published: rfc(20) }, // 5 days apart
+      { guid: 'old', title: 'Old weekend show', published: rfc(1) }
+    ]
+    const res = await repo.checkFeeds({ fetch: fake, now: new Date(h(200)) })
+    assert.deepEqual(res.errors, [])
+    let wl = repo.getWatchList()
+    assert.deepEqual(
+      wl.unwatched.map((v) => [v.videoId, v.source]),
+      [['yB', 'youtube'], ['patreon:weekend', 'patreon'], ['yA', 'youtube'], ['patreon:unsure', 'patreon']]
+    ) // the sure Patreon copy of yA is hidden
+    assert.equal(repo.unwatchedCount(), 4)
+    assert.equal(repo.getChannel(BASED_CAMP)!.unwatchedCount, 4)
+    const byId = new Map(wl.unwatched.map((v) => [v.videoId, v]))
+    const weekend = byId.get('patreon:weekend')!
+    assert.equal(weekend.url, 'https://www.patreon.com/posts/weekend')
+    assert.equal(weekend.media, 'audio')
+    assert.equal(weekend.title, 'Saturday Q&A: Simone answers your questions')
+    assert.equal(weekend.twin, null)
+    assert.equal(byId.get('yA')!.twin, null) // sure match: only the YouTube one is shown
+    assert.deepEqual(byId.get('yB')!.twin, {
+      videoId: 'patreon:unsure',
+      source: 'patreon',
+      title: 'Kids, Tech, and the Future of Schools (extended)',
+      url: 'https://www.patreon.com/posts/unsure'
+    })
+    assert.equal(byId.get('patreon:unsure')!.twin!.videoId, 'yB')
+    assert.equal(repo.getVideo('patreon:dup')!.status, 'unwatched') // stored, just not listed
+
+    // Watching the YouTube copy takes its hidden Patreon twin along (and Undo brings both back).
+    repo.markWatched(['yA'], new Date(h(201)))
+    assert.equal(repo.getVideo('patreon:dup')!.status, 'watched')
+    assert.deepEqual(repo.getWatchList().recentlyWatched.map((v) => v.videoId), ['yA']) // no duplicate
+    repo.markUnwatched('yA')
+    assert.equal(repo.getVideo('patreon:dup')!.status, 'unwatched')
+    // Patreon-only episodes are marked watched like any other.
+    repo.markWatched(['patreon:weekend'], new Date(h(202)))
+    assert.ok(!repo.getWatchList().unwatched.some((v) => v.videoId === 'patreon:weekend'))
+
+    // Watched on Patreon first (early access), then it comes out on YouTube: not listed again.
+    patreonItems.push({ guid: 'early', title: 'Big Announcement', published: rfc(210) })
+    await repo.checkFeeds({ fetch: fake, now: new Date(h(211)) })
+    repo.markWatched(['patreon:early'], new Date(h(212)))
+    ytFeed.push({ id: 'yC', title: 'Big announcement', published: h(260) })
+    await repo.checkFeeds({ fetch: fake, now: new Date(h(261)) })
+    assert.equal(repo.getVideo('yC')!.status, 'watched')
+    wl = repo.getWatchList()
+    assert.ok(!wl.unwatched.some((v) => v.videoId === 'yC' || v.videoId === 'patreon:early'))
+    assert.equal(wl.recentlyWatched.filter((v) => v.videoId === 'patreon:early').length, 0) // shown once, as YouTube
+
+    // The secret link is nowhere but the secret store: not in the DB, the list or any message.
+    const dump = JSON.stringify(
+      ['watch_channels', 'watch_videos', 'app_settings'].map((t) => pdb.prepare(`SELECT * FROM ${t}`).all())
+    )
+    assert.ok(!dump.includes(TOKEN), 'token stored in the database')
+    assert.ok(!JSON.stringify(repo.getWatchList()).includes(TOKEN))
+    assert.ok(fetchUrls.includes(PATREON_URL)) // ...but it is what gets fetched
+
+    // A failing Patreon feed: recorded separately, YouTube keeps working, no link in the error.
+    patreonOffline = true
+    let r = await repo.checkFeeds({ fetch: fake, now: new Date(h(270)) })
+    assert.deepEqual(r.errors.map((e) => e.title), ['Based Camp (Patreon)'])
+    assert.match(r.errors[0].error, /Couldn't reach Patreon \(ECONNRESET\)/)
+    assert.ok(!r.errors[0].error.includes(TOKEN))
+    ch = repo.getChannel(BASED_CAMP)!
+    assert.ok(ch.patreonLastError && !ch.patreonLastError.includes(TOKEN))
+    assert.equal(ch.lastError, null)
+    patreonOffline = false
+    patreonStatus = 500
+    r = await repo.checkFeeds({ fetch: fake, now: new Date(h(271)) })
+    assert.match(r.errors[0].error, /Patreon answered 500/)
+    patreonStatus = 200
+    await repo.checkFeeds({ fetch: fake, now: new Date(h(272)) })
+    assert.equal(repo.getChannel(BASED_CAMP)!.patreonLastError, null)
+
+    // Without a secret store (the MCP server), Patreon isn't fetched; a lost link is reported.
+    const before = fetchUrls.length
+    assert.deepEqual((await new WatchRepository(pdb).checkFeeds({ fetch: fake })).errors, [])
+    assert.ok(!fetchUrls.slice(before).includes(PATREON_URL))
+    r = await new WatchRepository(pdb, { secrets: new MemoryWatchSecrets() }).checkFeeds({ fetch: fake })
+    assert.match(r.errors[0].error, /link is missing/)
+
+    // Unlink: link and Patreon episodes are forgotten; re-linking starts empty again.
+    ch = repo.removePatreonFeed(BASED_CAMP)
+    assert.equal(ch.hasPatreon, false)
+    assert.equal(secrets.getPatreonUrl(BASED_CAMP), null)
+    assert.equal(repo.getVideo('patreon:unsure'), null)
+    assert.equal(repo.getVideo('yB')!.status, 'unwatched') // YouTube untouched
+    await repo.setPatreonFeed(BASED_CAMP, PATREON_URL, { fetch: fake, now: new Date(h(300)) })
+    assert.equal(repo.getVideo('patreon:weekend')!.status, 'seen')
+    // Removing the channel forgets the link too.
+    repo.removeChannel(BASED_CAMP)
+    assert.equal(secrets.getPatreonUrl(BASED_CAMP), null)
+    pdb.close()
+
+    // The file store: next to the DB, removed when empty.
+    const sdir = join(dir, 'secrets')
+    const file = new FileWatchSecrets(sdir)
+    assert.equal(file.path, join(sdir, 'watch-secrets.json'))
+    assert.equal(file.getPatreonUrl(BASED_CAMP), null)
+    file.setPatreonUrl(BASED_CAMP, PATREON_URL)
+    assert.equal(new FileWatchSecrets(sdir).getPatreonUrl(BASED_CAMP), PATREON_URL)
+    assert.ok(existsSync(file.path))
+    file.deletePatreonUrl(BASED_CAMP)
+    assert.equal(file.getPatreonUrl(BASED_CAMP), null)
+    assert.ok(!existsSync(file.path))
+  }
+
   console.log('watch-smoke: all checks passed')
 } finally {
   rmSync(dir, { recursive: true, force: true })

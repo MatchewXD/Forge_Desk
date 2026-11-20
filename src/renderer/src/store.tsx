@@ -79,6 +79,9 @@ export interface ForgeData {
   refreshCalendars: () => Promise<void>
   /** Email page: cached Gmail headers + per-tab unread counts (null until first load) */
   email: EmailList | null
+  /** Link a Patreon RSS link to a channel; true on success */
+  setWatchPatreon: (channelId: string, url: string) => Promise<boolean>
+  removeWatchPatreon: (channelId: string) => Promise<void>
 }
 
 let noticeSeq = 0
@@ -309,6 +312,17 @@ export function useForgeData(): ForgeData {
     removeWatchChannel: async (channelId) => void (await run(() => api.removeWatchChannel(channelId))),
     setWatchHideShorts: async (channelId, hide) => void (await run(() => api.setWatchHideShorts(channelId, hide))),
     checkWatchFeeds,
+    setWatchPatreon: async (channelId, url) => {
+      const ch = await run(() => api.setWatchPatreon(channelId, url))
+      if (ch) {
+        notify({
+          kind: 'info',
+          text: 'Patreon linked. Patreon-only episodes from now on will show up here; shows also on YouTube stay YouTube.'
+        })
+      }
+      return ch !== null
+    },
+    removeWatchPatreon: async (channelId) => void (await run(() => api.removeWatchPatreon(channelId))),
     assigneeFilter,
     setAssigneeFilter,
     projectFilter,

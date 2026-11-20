@@ -468,7 +468,11 @@ server.registerTool(
       '(newest first; title, channel, publish date, URL, description). Videos only appear if published after ' +
       'the channel was added, and stay until marked watched. Also returns the last few watched videos ' +
       '(recentlyWatched) and the followed channels with their last check time / error. The Forge Desk app ' +
-      'checks the feeds while it is open, so the list can be a little behind if the app is closed.',
+      'checks the feeds while it is open, so the list can be a little behind if the app is closed. ' +
+      'Channels may also have a Patreon feed (hasPatreon): Patreon-only episodes are listed with ' +
+      "source 'patreon' and open the Patreon post; an episode that is also on YouTube is listed once, as " +
+      'the YouTube video (preferred, to support the channel). When unsure, both are listed and point at ' +
+      'each other via twin.',
     inputSchema: {
       include_descriptions: z
         .boolean()
@@ -494,7 +498,8 @@ server.registerTool(
   {
     title: 'Mark videos watched',
     description:
-      'Mark one or more Watch List videos as watched (by YouTube video id, the videoId from get_watch_list). ' +
+      'Mark one or more Watch List videos as watched (by videoId from get_watch_list: a YouTube id, or ' +
+      "'patreon:…' for a Patreon episode). " +
       'They leave the list and show under "Recently watched" in the app, where the user can undo it. ' +
       'unwatched=true puts them back on the list instead.',
     inputSchema: {

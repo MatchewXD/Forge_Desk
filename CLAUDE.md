@@ -16,7 +16,7 @@ A personal Windows desktop app for managing all of my projects in one place: lon
 - `npm run typecheck` — type-check main/preload/shared and renderer
 - `npm run test:db` — smoke-test the shared DB layer in plain Node against a temp database
 - `npm run test:assets` — AI asset library test (scanner, the "Explicit" hard block, prompt import, search, metadata, read-only check) in plain Node against a temp database and a temp folder tree
-- `npm run test:watch` — Watch List: feed/URL parsing and `WatchRepository` rules against a temp database and a fake fetch (no network)
+- `npm run test:watch` — Watch List: feed/URL parsing, Patreon RSS parsing and YouTube/Patreon matching, and `WatchRepository` rules against a temp database and a fake fetch (no network)
 - `npm run test:mcp` — end-to-end test of the MCP server over stdio (spawns it, calls every tool) against a temp database
 - `npm run test:website` — tests the read-only website taskboard module (config validation, summary, GET-only requests, cache/offline) with a fake fetch; never contacts the real site
 - `npm run test:calendar` — tests the calendar module (iCal parsing, recurrence, time zones, feed cache/offline, secret handling) in plain Node; no network
@@ -44,6 +44,9 @@ src/
     asset-scan.ts   Read-only folder walker + image header reader; enforces the "Explicit" block
     asset-import.ts Prompt auto-import from sidecars/logs (shots_log.jsonl, *_job.json, <stem>.txt)
     watch-feed.ts   Watch List: parse channel URL/@handle, resolve channel id, fetch + parse YouTube RSS
+    watch-patreon.ts     Watch List: Patreon RSS 2.0 feed (link validation, parse, fetch; errors never echo the link)
+    watch-match.ts       Watch List: pure Patreon <-> YouTube episode matching (normalized title + date)
+    watch-secrets.ts     Watch List: private links (Patreon RSS) in watch-secrets.json next to the DB
     watch-repository.ts  WatchRepository: Watch List reads/writes and rules (+ async feed checks)
     index.ts        Public entry point (Node-only: pulls in node:sqlite)
   shared/website/   Read-only togetherforge.net taskboard (Supabase) — NO Electron or React imports
@@ -142,7 +145,7 @@ Migrations 6–8 were each written as "migration 6" on separate review branches 
 - `projectedFinish`: today's unfilled slots (N − done today) count first, then N per day — i.e. today + ceil(remaining / N), less a day when today's minimum isn't met yet. If `finish_by` is set and the projection is later, `behind` is true and `requiredPace` = ceil((remaining + done today) / days left including today), or null once the date has passed.
 - Items under a goal (any depth, except recurring ones) are left out of overdue / due today / upcoming, so nothing shows twice.
 
-`watch_channels` (`channel_id` = YouTube `UC…` id, unique; `title`, `url`, `hide_shorts` (default 1), `added_at`, `last_checked_at` (last *successful* check), `last_error`) and `watch_videos` (`video_id` = YouTube id, primary key; `channel_id` → watch_channels.channel_id, cascade delete; `title`, `description`, `url`, `thumbnail_url`, `published_at` (ISO, normalized with `toISOString`), `is_short` (feed link is `/shorts/`), `status` `seen` / `unwatched` / `watched`, `first_seen_at`, `watched_at`). See Phase 1.11.
+`watch_channels` (`channel_id` = YouTube `UC…` id, unique; `title`, `url`, `hide_shorts` (default 1), `added_at`, `last_checked_at` (last *successful* check), `last_error`) and `watch_videos` (`video_id` = YouTube id, primary key; `channel_id` → watch_channels.channel_id, cascade delete; `title`, `description`, `url`, `thumbnail_url`, `published_at` (ISO, normalized with `toISOString`), `is_short` (feed link is `/shorts/`), `status` `seen` / `unwatched` / `watched`, `first_seen_at`, `watched_at`). Migration 9 adds `watch_channels.patreon_added_at` (non-null = a Patreon feed is linked; "starts empty" for Patreon), `patreon_last_checked_at`, `patreon_last_error`, and `watch_videos.source` (`youtube` / `patreon`; Patreon ids are `patreon:<guid>`), `media` (Patreon enclosure kind: `audio` / `video`), `match_video_id` + `match_sure` (a Patreon episode's YouTube twin). The Patreon RSS link itself is **never** in the DB. See Phase 1.11.
 
 **Database location:** `%APPDATA%\ForgeDesk\forge-desk.db` by default; override with the `FORGE_DESK_DB` environment variable (use this for tests and for pointing the MCP server at the same file).
 
@@ -264,7 +267,12 @@ Sidebar **Watch List** page: new videos from followed YouTube channels, kept unt
 - **Checking:** the renderer asks for a check when it loads (app start) and on the browser `online` event; the main process re-checks every `WATCH_CHECK_INTERVAL_MINUTES` (45) and on **Check now**. One check at a time (`checkWatchFeeds()` in `src/main/index.ts`). A failing channel (offline, 404) records `last_error` and keeps its list; the page shows a warning until a check succeeds. The main process sends `db:changed` after each check (its own writes don't bump `data_version`).
 - **UI (`views/WatchView.tsx`):** cards with thumbnail, title, date, description clamped to 3 lines (Show more), **Mark watched** (toast with Undo); collapsible Recently watched with Undo; **Channels** panel to add (URL/handle + Hide Shorts) / remove channels and toggle Hide Shorts. Links open in the default browser through the window-open handler. Sidebar badge = unwatched count. CSP allows `img-src https://*.ytimg.com` for thumbnails.
 - **MCP:** `get_watch_list`, `mark_watched`. The MCP server doesn't fetch feeds; it reads what the app last stored.
-- Patreon is not supported yet. Its per-user private RSS link (Patreon › Membership › "Get RSS link", podcast-style RSS 2.0) could be added later as a second source type with an RSS 2.0 parser; the link is a secret, so it would need to be stored privately.
+- **Patreon (second source, YouTube preferred; Forge #151):** a channel can have the member's private Patreon RSS link (Patreon › Membership › "Get RSS link", podcast-style RSS 2.0), pasted in **Channels › Add Patreon RSS link** (masked field). Based Camp posts weekday shows on YouTube and weekend shows on Patreon.
+  - **The link is a password.** It's validated (https, `*.patreon.com`), fetched once to prove it works, then stored only in `watch-secrets.json` next to the DB (`%APPDATA%\ForgeDesk`, or the folder of `FORGE_DESK_DB`; `.gitignore`d) by `FileWatchSecrets`. It never goes into the DB, IPC responses, MCP output, logs or error messages (`fetchPatreonFeed` builds its own messages: "Couldn't reach Patreon (CODE)", "Patreon answered 401: the RSS link may have expired…"). Only the main process passes a secret store to `WatchRepository`; without one (MCP server) Patreon feeds are neither linked nor fetched. Unlinking or removing the channel deletes the link and the channel's Patreon episodes.
+  - **Starts empty** from `patreon_added_at` (first link; replacing the link keeps it; unlink + relink starts over).
+  - **Matching** (`watch-match.ts`, re-run for the channel after every YouTube or Patreon ingest): titles normalized (accents, punctuation, "Patreon / early access / ad-free / episode…" noise words dropped), Dice similarity on word sets, plus date distance. **Sure** = same normalized title within 7 days, or similarity ≥ 0.8 within 2 days → the Patreon copy is hidden (not listed or counted) and shares the YouTube video's watched state (marking either watched/unwatched does both; a Patreon episode watched before the YouTube upload appears marks that upload watched). **Unsure** = similarity ≥ 0.5 within 14 days, or ≥ 0.9 within 45 days → both listed with `twin` pointing at each other; the YouTube card says "Watch here (supports YouTube)". Each video/episode matches at most one other.
+  - **Patreon-only** episodes get a red **Patreon** badge (plus "· audio" when the item is an audio enclosure) and open the Patreon post in the default browser. Patreon thumbnails come from `*.patreonusercontent.com` (allowed in the CSP).
+  - Patreon's RSS is a podcast feed: it carries posts with an **audio** attachment (and the post link). Video-only posts may not be in it; then the fallback is the post link (opens the post, where the video plays) or watching on YouTube. No Patreon page behind login is ever scraped.
 
 ### Phase 1.12 — Email (done)
 Sidebar **Email** page: Matt's Gmail, **read-only**, sorted into Gmail's own tabs.

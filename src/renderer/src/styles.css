@@ -2271,3 +2271,53 @@ input[type='date']::-webkit-calendar-picker-indicator {
   color: var(--success);
   margin: 0;
 }
+/* Watch List: Patreon episodes (Patreon-only shows; YouTube is preferred) */
+.watch-card.patreon {
+  border-color: rgba(255, 66, 77, 0.45);
+}
+.watch-badge-patreon {
+  background: #ff424d;
+  color: #fff;
+  font-weight: 600;
+}
+.watch-badge-patreon.inline {
+  display: inline-block;
+  margin-right: 6px;
+  padding: 0 6px;
+  border-radius: 4px;
+  font-size: 11px;
+}
+.watch-twin {
+  font-size: 12px;
+  margin: 0 0 6px;
+}
+.watch-twin a {
+  color: var(--text-2);
+}
+.watch-preferred {
+  color: var(--accent);
+  font-weight: 600;
+}
+.watch-channel-list li {
+  flex-wrap: wrap;
+}
+.watch-patreon {
+  flex-basis: 100%;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  font-size: 12px;
+}
+.watch-patreon-form {
+  flex-basis: 100%;
+  flex-wrap: wrap;
+  margin-top: 4px;
+}
+.watch-patreon-form input[type='password'] {
+  flex: 1;
+  min-width: 260px;
+}
+.watch-patreon-form .watch-hint {
+  flex-basis: 100%;
+}

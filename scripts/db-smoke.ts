@@ -506,6 +506,7 @@ try {
           const ver = (d.prepare('PRAGMA user_version').get() as { user_version: number }).user_version
           assert.equal(ver, 9, v.name)
           assert.ok(columnExists(d, 'tasks', 'daily_minimum') && columnExists(d, 'tasks', 'finish_by'), v.name)
+          assert.ok(columnExists(d, 'watch_channels', 'patreon_added_at') && columnExists(d, 'watch_videos', 'source'), v.name)
           for (const t of ['app_settings', 'asset_roots', 'assets', 'asset_tags', 'watch_channels', 'watch_videos', 'email_messages', 'email_category_messages', 'email_categories', 'email_sync']) {
             assert.ok(tableExists(d, t), `${v.name}: ${t}`)
           }

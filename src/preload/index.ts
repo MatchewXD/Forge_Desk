@@ -50,6 +50,8 @@ const api: ForgeApi = {
     ipcRenderer.on(CHANNELS.calendarChanged, listener)
     return () => ipcRenderer.removeListener(CHANNELS.calendarChanged, listener)
   },
+  setWatchPatreon: (channelId, url) => call(CHANNELS.setWatchPatreon, channelId, url),
+  removeWatchPatreon: (channelId) => call(CHANNELS.removeWatchPatreon, channelId),
   onExternalChange: (cb) => {
     const listener = (): void => cb()
     ipcRenderer.on(CHANNELS.dbChanged, listener)
