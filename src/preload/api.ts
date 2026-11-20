@@ -10,6 +10,8 @@ import type {
   Assignee,
   Status,
   UpdateAssetInput,
+  CalendarEvent,
+  CalendarSource,
   Note,
   QueueStatus,
   CreateTaskInput,
@@ -56,6 +58,17 @@ export interface ForgeApi {
   setWatchHideShorts(channelId: string, hide: boolean): Promise<WatchChannel>
   /** Check every channel's feed now (also runs on start and on a timer in the main process). */
   checkWatchFeeds(): Promise<WatchCheckResult>
+  /** Calendar occurrences overlapping [from, to] (inclusive dates), from the cached feeds */
+  getCalendarEvents(from: string, to?: string): Promise<CalendarEvent[]>
+  listCalendars(): Promise<CalendarSource[]>
+  /** Add a feed by its secret iCal address and download it. The address is never sent back. */
+  addCalendar(name: string, url: string): Promise<CalendarSource[]>
+  renameCalendar(id: string, name: string): Promise<CalendarSource[]>
+  removeCalendar(id: string): Promise<CalendarSource[]>
+  /** Re-download every feed now */
+  refreshCalendars(): Promise<CalendarSource[]>
+  /** Fires after calendar feeds were re-downloaded or changed */
+  onCalendarChange(cb: () => void): () => void
   /** Fires when the database is changed by another process (e.g. the MCP server). */
   onExternalChange(cb: () => void): () => void
   assets: AssetsApi
@@ -122,5 +135,12 @@ export const CHANNELS = {
   assetsPickFolder: 'assets:pickFolder',
   assetsShowInFolder: 'assets:showInFolder',
   assetsFfmpeg: 'assets:ffmpeg',
-  assetsChanged: 'assets:changed'
+  assetsChanged: 'assets:changed',
+  getCalendarEvents: 'calendar:events',
+  listCalendars: 'calendar:list',
+  addCalendar: 'calendar:add',
+  renameCalendar: 'calendar:rename',
+  removeCalendar: 'calendar:remove',
+  refreshCalendars: 'calendar:refresh',
+  calendarChanged: 'calendar:changed'
 } as const

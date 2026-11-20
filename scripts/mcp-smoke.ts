@@ -3,12 +3,15 @@
 // Spawns src/mcp/server.ts exactly as Claude would and calls every tool.
 import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:http'
+import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { toLocalDateString } from '../src/shared/db/dates.ts'
 import { WatchRepository, openDatabase } from '../src/shared/db/index.ts'
+import { CalendarService } from '../src/shared/calendar/index.ts'
 
 const dir = mkdtempSync(join(tmpdir(), 'forge-desk-mcp-'))
 // A throwaway asset folder (never the real Art_Projects defaults), with a blocked subfolder.
@@ -18,6 +21,29 @@ writeFileSync(join(assetRoot, 'castle.png'), Buffer.from('89504e470d0a1a0a000000
 writeFileSync(join(assetRoot, 'castle.txt'), 'a castle at dusk')
 writeFileSync(join(assetRoot, 'theme.mp3'), 'ID3')
 writeFileSync(join(assetRoot, 'Explicit', 'hidden.png'), 'x')
+
+// A local iCal feed for get_calendar_events (calendar config lives next to the database).
+const ICS = [
+  'BEGIN:VCALENDAR',
+  'VERSION:2.0',
+  'BEGIN:VEVENT',
+  'UID:appt@test',
+  'DTSTART;TZID=America/Los_Angeles:20261119T140000',
+  'DTEND;TZID=America/Los_Angeles:20261119T150000',
+  'RRULE:FREQ=WEEKLY;COUNT=2',
+  'SUMMARY:Doctor',
+  'END:VEVENT',
+  'END:VCALENDAR'
+].join('\r\n')
+let feedHits = 0
+const feed = createServer((_req, res) => {
+  feedHits++
+  res.writeHead(200, { 'content-type': 'text/calendar' }).end(ICS)
+})
+await new Promise<void>((r) => feed.listen(0, '127.0.0.1', r))
+const feedUrl = `http://127.0.0.1:${(feed.address() as AddressInfo).port}/private-secret123/basic.ics`
+new CalendarService({ dir }).addSource('Personal', feedUrl)
+
 const transport = new StdioClientTransport({
   command: process.execPath,
   args: [resolve(import.meta.dirname, '../src/mcp/server.ts')],
@@ -45,6 +71,7 @@ try {
     'add_note',
     'complete_task',
     'create_task',
+    'get_calendar_events',
     'get_queue_status',
     'get_task',
     'get_today',
@@ -241,6 +268,20 @@ try {
   assert.deepEqual(wl.recentlyWatched.map((v: any) => v.videoId), ['vid1'])
   assert.equal((await call('mark_watched', { video_ids: ['vid1'], unwatched: true }))[0].status, 'unwatched')
   await assert.rejects(call('mark_watched', { video_ids: ['nope'] }), /not on the watch list/)
+  // Calendar (read-only): first call downloads the feed, expands recurrence, hides the secret address
+  const cal = await call('get_calendar_events', { from: '2026-11-19', to: '2026-11-30' })
+  assert.equal(feedHits, 1)
+  assert.equal(cal.timeZone, 'America/Los_Angeles')
+  assert.deepEqual(cal.calendars.map((c: any) => [c.name, c.lastError]), [['Personal', null]])
+  assert.deepEqual(cal.events.map((e: any) => `${e.startDate} ${e.startTime} ${e.title}`), [
+    '2026-11-19 14:00 Doctor',
+    '2026-11-26 14:00 Doctor'
+  ])
+  assert.ok(!JSON.stringify(cal).includes('secret123'))
+  const calDefault = await call('get_calendar_events')
+  assert.equal(calDefault.from, today)
+  assert.equal(feedHits, 1) // cached copy is fresh: no second download
+  await assert.rejects(call('get_calendar_events', { from: '2026-11-19', to: '2026-11-01' }), /before/)
 
   // Repository rules surface as tool errors
   await assert.rejects(call('create_task', { title: 'Bad', parent_id: vision.id, level: 'task' }), /must be a project/)
@@ -250,5 +291,6 @@ try {
   console.log('mcp-smoke: all checks passed')
 } finally {
   await client.close()
+  feed.close()
   rmSync(dir, { recursive: true, force: true })
 }

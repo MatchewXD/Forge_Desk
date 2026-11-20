@@ -481,3 +481,48 @@ export interface WatchCheckResult {
   /** Per-channel failures (e.g. offline); other channels still update */
   errors: { channelId: string; title: string; error: string }[]
 }
+
+// ---- Calendar (read-only Google Calendar / iCal feeds; see src/shared/calendar) ----
+
+/** Time zone calendar events are shown in (Matt's): dates and HH:MM times are in this zone. */
+export const CALENDAR_TIME_ZONE = 'America/Los_Angeles'
+
+/**
+ * A configured iCal feed as the UI and MCP see it. The feed's address is a secret and never
+ * leaves the main process / MCP server: only `urlHint` (host and file name) is exposed.
+ */
+export interface CalendarSource {
+  id: string
+  name: string
+  /** e.g. "calendar.google.com/…/basic.ics" — the secret part is hidden */
+  urlHint: string
+  /** Last successful download (ISO), or null if it never worked */
+  lastFetchedAt: string | null
+  /** Last download attempt (ISO) */
+  lastAttemptAt: string | null
+  /** Why the last attempt failed (events then come from the last good copy), or null */
+  lastError: string | null
+}
+
+/** One occurrence of a calendar event (recurring events are expanded into occurrences). */
+export interface CalendarEvent {
+  /** Unique per occurrence */
+  id: string
+  calendarId: string
+  calendarName: string
+  title: string
+  location: string | null
+  description: string | null
+  allDay: boolean
+  /** First day the event covers (YYYY-MM-DD, CALENDAR_TIME_ZONE) */
+  startDate: string
+  /** Last day the event covers, inclusive */
+  endDate: string
+  /** HH:MM in CALENDAR_TIME_ZONE; null for all-day events */
+  startTime: string | null
+  endTime: string | null
+  /** ISO instants for timed events; YYYY-MM-DD for all-day ones (end is exclusive, iCal style) */
+  start: string
+  end: string
+  recurring: boolean
+}

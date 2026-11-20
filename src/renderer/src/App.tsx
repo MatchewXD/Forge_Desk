@@ -10,6 +10,7 @@ import { TimelineView } from './views/TimelineView'
 import { AssetsView } from './views/AssetsView'
 import { WebsiteView } from './views/WebsiteView'
 import { WatchView } from './views/WatchView'
+import { SettingsView } from './views/SettingsView'
 import { ancestorIds, countCompleted, indexTree, loadPref, savePref } from './lib'
 import type { AddTarget } from './components/TaskTree'
 
@@ -89,7 +90,7 @@ export default function App(): React.JSX.Element {
         />
         <main className="content">
           {!forge.loaded ? null : view === 'today' ? (
-            <TodayView onOpenTask={openTask} />
+            <TodayView onOpenTask={openTask} onOpenSettings={() => navigate('settings')} />
           ) : view === 'completed' ? (
             <CompletedView />
           ) : view === 'board' ? (
@@ -102,6 +103,8 @@ export default function App(): React.JSX.Element {
             <WebsiteView />
           ) : view === 'watch' ? (
             <WatchView />
+          ) : view === 'settings' ? (
+            <SettingsView />
           ) : (
             <TasksView
               today={today}

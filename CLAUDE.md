@@ -19,6 +19,7 @@ A personal Windows desktop app for managing all of my projects in one place: lon
 - `npm run test:watch` — Watch List: feed/URL parsing and `WatchRepository` rules against a temp database and a fake fetch (no network)
 - `npm run test:mcp` — end-to-end test of the MCP server over stdio (spawns it, calls every tool) against a temp database
 - `npm run test:website` — tests the read-only website taskboard module (config validation, summary, GET-only requests, cache/offline) with a fake fetch; never contacts the real site
+- `npm run test:calendar` — tests the calendar module (iCal parsing, recurrence, time zones, feed cache/offline, secret handling) in plain Node; no network
 - `npm run mcp` — run the MCP server on stdio (normally launched by Claude, not by hand)
 - `npm run dist` — build the Windows installer: `dist/Forge-Desk-Setup-<version>.exe` (unpacked app in `dist/win-unpacked/`)
 - `npm run test:queue` — end-to-end test of the `/work-queue` runner script against throwaway git repos and a temp database
@@ -49,14 +50,17 @@ src/
     taskboard.ts    Pure: config validation (public key only), PostgREST GET paths, buildTaskboard()
     service.ts      WebsiteTaskboardService: config + cache files, GET-only fetch, rate limit, offline
     index.ts        Public entry point (Node-only: node:fs)
-  mcp/server.ts     MCP server (stdio). Sixteen tools, thin wrappers over TaskRepository / AssetRepository /
-                    WatchRepository / WebsiteTaskboardService
+  shared/calendar/  Read-only Google Calendar / iCal feeds (Node-only; see "Calendar" below)
+    ical.ts         Pure iCal parser + occurrence expansion (RRULE, EXDATE, RECURRENCE-ID, TZID, all-day)
+    service.ts      CalendarService: feed config, download + cache, getEvents(from, to)
+  mcp/server.ts     MCP server (stdio). Thin wrappers over TaskRepository / AssetRepository /
+                    WatchRepository / WebsiteTaskboardService / CalendarService (tool list below)
   main/             Electron main process: window, IPC handlers -> repositories, external-change watcher,
                     Watch List feed timer; assets.ts = forge-asset:// protocol, thumbnail cache, asset file
                     watcher, asset IPC
   preload/          contextBridge exposing a typed `window.forge` API
   renderer/         React UI (sidebar, Tasks tree, Today screen, Board, Timeline, Completed archive, AI Assets,
-                    Website page, Watch List, detail panel)
+                    Website page, Watch List, Settings (calendars), detail panel)
 scripts/            Node scripts run directly with Node's type stripping: tests (*-smoke.ts), queue.ts
                     (the /work-queue runner), install-commands.ts, make-icon.py
 tools/claude-code/  Source of the user-level /next-task and /work-queue commands (installed to
@@ -75,8 +79,9 @@ electron-builder.yml  Windows installer config (NSIS, per-user) — `npm run dis
 
 - **All business rules live in `TaskRepository`** (assets: `AssetRepository`; Watch List: `WatchRepository`), never in IPC handlers or UI. The app and the MCP server must behave identically, so anything both need goes in `src/shared/db`.
 - `src/shared/db` uses only erasable TypeScript (no enums, no parameter properties, no namespaces) and `.ts` extensions on relative imports, so it runs directly under `node` with type stripping as well as through Vite.
-- The renderer may import **only** `db/model.ts`, `db/dates.ts`, `db/board.ts`, `db/timeline.ts` and `website/model.ts` from shared (types/pure helpers; each must also be listed in `tsconfig.web.json`). Never import an `index.ts`, `repository.ts`, `assets.ts` or `service.ts` into renderer code.
+- The renderer may import **only** `db/model.ts`, `db/dates.ts`, `db/board.ts`, `db/timeline.ts` and `website/model.ts` from shared (types/pure helpers; each must also be listed in `tsconfig.web.json`). Never import an `index.ts`, `repository.ts`, `assets.ts` or `service.ts`, or anything in `shared/calendar`, into renderer code.
 - `src/shared/website` follows the same erasable-TypeScript / `.ts`-import rules. It is **strictly read-only** towards the site: GET requests to `/rest/v1/` only, `apikey` header only (no Bearer), and only a public anon / `sb_publishable_` key is accepted.
+- Calendar rules live in `CalendarService` (`src/shared/calendar`), the calendar counterpart of `TaskRepository`; the main process and the MCP server only wrap it.
 - Deadlines are local calendar dates stored as `YYYY-MM-DD` text. Timestamps (`created_at`, etc.) are ISO strings.
 - Schema changes: append a new migration to `schema.ts`; never edit a shipped one.
 
@@ -158,6 +163,7 @@ Tools (thin wrappers over `TaskRepository` — no logic of their own; tool args 
 - `get_today` — overdue / due today / next N days (same query as the Today screen), plus `goals`: each daily-minimum goal's today items, done count, streak, remaining, projected finish, behind / required pace
 - `get_watch_list` — Watch List: unwatched videos (newest first), recently watched, followed channels; `include_descriptions: false` for a short answer
 - `mark_watched` — `video_ids` → watched (`unwatched: true` puts them back)
+- `get_calendar_events` — Matt's calendar occurrences between `from` and `to` (default today + 6 days), see "Calendar" below
 - `get_queue_status` — the `/work-queue` runner: status, current task, heartbeat age, `alive`, end time, stop reason
 - `get_website_taskboard` — read-only togetherforge.net taskboard: summary, per-project/category progress, recent activity, open tasks (`refresh`, `recent_limit`, `open_task_limit`); see Phase 1.10
 - `set_queue_paused` — pause/resume the runner (takes effect between tasks; can't start a stopped one)
@@ -226,6 +232,17 @@ A view-only **Website** sidebar page (and MCP `get_website_taskboard`) showing t
 - **What we read** (`taskboard.ts`): `projects` (id, slug, title); `tasks` (id, project_id, parent_task_id, title, category, difficulty, status, estimated_effort, staff_only, created_at, completed_at) with `board_scope=eq.public&archived_at=is.null`, paged 1000 at a time; `activity_log` (id, project_id, action, target_id, target_title, created_at, `profiles(username)`) for the claim/submit/complete/return actions, newest 60. Never `metadata`, descriptions, claim notes or evidence.
 - **Site statuses:** tasks `ToDo` (open) / `InProgress` (claimed) / `InReview` (submitted) / `Completed`. Counts and progress use **work items only**: a task with sub-tasks on the public board (Epic/Mid) is a container and isn't counted. Recent activity is limited to tasks currently on the public board (the site's `activity_log` is world-readable, including Staging rows).
 - **Gentle on the site:** `WebsiteTaskboardService` keeps `website-cache.json` (shared by the app and the MCP server). It contacts the site only if the last attempt (success or failure) is ≥ 5 min old; "Refresh now" / `refresh: true` lowers that to 1 min. On failure it returns the last good data with `offline: true` and the error; the page shows an "Offline" banner and "Last updated". The page re-asks every 5 min while open.
+
+### Calendar — Google Calendar via the secret iCal address (done, view-only)
+Personal events (appointments etc.) from one or more Google Calendars, read-only.
+- **Settings › Calendars** (sidebar *Settings*): paste a calendar's *Secret address in iCal format* (Google Calendar › gear › Settings › the calendar under "Settings for my calendars" › *Integrate calendar*). `https://` and `webcal://` are accepted (`http://` only for localhost, for tests). Rename / remove / *Refresh now*.
+- **The address is a secret.** It is stored only in `calendars.json` next to the database (`%APPDATA%\ForgeDesk`; override the folder with `FORGE_DESK_CALENDAR_DIR`), never in the repo or the DB. It never leaves `CalendarService`: the renderer, IPC results, MCP results and stored error messages only get `urlHint` (`calendar.google.com/…/basic.ics`); download errors are built by us and scrubbed of the address. The input is a password field.
+- **Cache / offline:** each feed's last good download is kept in `calendar-cache/<id>.json` (raw .ics + `fetchedAt`, `attemptedAt`, `error`). A failed download keeps the old copy and records the error (shown in Settings and in the MCP result). Events are always computed from the cache, so the app and the MCP server (separate processes) see the same data.
+- **Refresh:** the main process downloads all feeds on start and every `CALENDAR_REFRESH_MS` (20 min), then sends `calendar:changed` to the renderer. The MCP tool re-downloads first if the cache is older than 20 min.
+- **Expansion** (`ical.ts`, pure, only `Intl`): RRULE (DAILY/WEEKLY/MONTHLY/YEARLY with INTERVAL, COUNT, UNTIL, BYDAY incl. ordinals like `-1FR`, BYMONTHDAY, BYMONTH, BYSETPOS, WKST), EXDATE, RDATE, RECURRENCE-ID overrides (moved or `STATUS:CANCELLED`), cancelled events, all-day and multi-day events, TZID (IANA, Windows names, mozilla-style prefixes), UTC and floating times (X-WR-TIMEZONE). Recurrence is expanded in the event's own wall-clock time and converted per occurrence, so DST is right. Output (`CalendarEvent` in `model.ts`) is in `CALENDAR_TIME_ZONE` = `America/Los_Angeles`: `startDate`/`endDate` (inclusive days), `startTime`/`endTime` (HH:MM, null for all-day), ISO `start`/`end`. Not supported: BYWEEKNO/BYYEARDAY/BYHOUR-style rules, RDATE periods.
+- **Today screen:** a *Calendar* section (today and tomorrow, with times) above the task sections, styled as dashed blue rows with no checkbox so events don't look like tasks. With no calendar configured it shows a "Connect Google Calendar" link to Settings.
+- **Timeline:** not wired up yet (the calendar branch was built before the Timeline existed). To add: show events from `window.forge.getCalendarEvents(from, to)` next to deadlines, styled like the Today event rows.
+- **MCP `get_calendar_events`** `{ from?, to? }` (≤ 366 days): `{ timeZone, from, to, calendars: [{ name, lastFetchedAt, lastError }], events }`, descriptions trimmed to 500 chars, no feed addresses.
 
 ### Phase 1.11 — Watch List (done)
 Sidebar **Watch List** page: new videos from followed YouTube channels, kept until marked watched.

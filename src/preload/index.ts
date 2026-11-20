@@ -31,6 +31,17 @@ const api: ForgeApi = {
   removeWatchChannel: (channelId) => call(CHANNELS.removeWatchChannel, channelId),
   setWatchHideShorts: (channelId, hide) => call(CHANNELS.setWatchHideShorts, channelId, hide),
   checkWatchFeeds: () => call(CHANNELS.checkWatchFeeds),
+  getCalendarEvents: (from, to) => call(CHANNELS.getCalendarEvents, from, to),
+  listCalendars: () => call(CHANNELS.listCalendars),
+  addCalendar: (name, url) => call(CHANNELS.addCalendar, name, url),
+  renameCalendar: (id, name) => call(CHANNELS.renameCalendar, id, name),
+  removeCalendar: (id) => call(CHANNELS.removeCalendar, id),
+  refreshCalendars: () => call(CHANNELS.refreshCalendars),
+  onCalendarChange: (cb) => {
+    const listener = (): void => cb()
+    ipcRenderer.on(CHANNELS.calendarChanged, listener)
+    return () => ipcRenderer.removeListener(CHANNELS.calendarChanged, listener)
+  },
   onExternalChange: (cb) => {
     const listener = (): void => cb()
     ipcRenderer.on(CHANNELS.dbChanged, listener)

@@ -1963,4 +1963,114 @@ input[type='date']::-webkit-calendar-picker-indicator {
 .watch-hint {
   margin: 8px 0 0;
   font-size: 12px;
+/* ---------- calendar (read-only events; deliberately unlike task rows) ---------- */
+
+.calendar-section .section-title {
+  color: var(--info);
+}
+.event-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 7px 14px;
+  margin-bottom: 4px;
+  border-radius: var(--radius);
+  background: rgba(91, 156, 240, 0.07);
+  border: 1px dashed rgba(91, 156, 240, 0.35);
+  box-shadow: inset 3px 0 0 var(--info);
+  cursor: default;
+}
+.event-row.all-day {
+  background: rgba(91, 156, 240, 0.13);
+}
+.event-time {
+  flex: none;
+  width: 150px;
+  font-size: 12.5px;
+  color: var(--info);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.event-cal {
+  flex: none;
+  font-size: 11px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.event-empty {
+  margin: 0 0 4px;
+  font-size: 12.5px;
+}
+.calendar-hint {
+  max-width: 900px;
+  margin: 14px 0 0;
+  font-size: 12.5px;
+}
+.link-btn.inline {
+  padding: 0;
+  font-size: inherit;
+}
+
+/* ---------- settings ---------- */
+
+.settings-intro {
+  margin: 0 0 14px;
+  font-size: 13px;
+  max-width: 680px;
+}
+.calendar-list {
+  margin-bottom: 18px;
+}
+.calendar-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 14px;
+  margin-bottom: 6px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+.calendar-name {
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  color: var(--text);
+  font: inherit;
+  font-weight: 500;
+  padding: 2px 4px;
+  margin-left: -5px;
+  outline: none;
+}
+.calendar-name:hover,
+.calendar-name:focus {
+  border-color: var(--border-strong);
+}
+.calendar-error {
+  color: var(--danger);
+}
+.calendar-actions {
+  display: flex;
+  justify-content: flex-end;
+}
+.calendar-form {
+  display: grid;
+  grid-template-columns: 1fr 2fr auto;
+  gap: 12px;
+  align-items: end;
+  max-width: 900px;
+}
+.calendar-help {
+  margin-top: 18px;
+  max-width: 680px;
+  font-size: 13px;
+  color: var(--text-2);
+}
+.calendar-help summary {
+  cursor: pointer;
+  color: var(--accent);
+}
+.calendar-help ol {
+  padding-left: 20px;
+  line-height: 1.6;
 }

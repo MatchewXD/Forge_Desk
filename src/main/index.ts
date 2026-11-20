@@ -16,6 +16,7 @@ import {
   openDatabase
 } from '../shared/db/index.ts'
 import { WebsiteTaskboardService, type WebsiteConfig } from '../shared/website/index.ts'
+import { CALENDAR_REFRESH_MS, CalendarService } from '../shared/calendar/index.ts'
 import { CHANNELS, type IpcResult } from '../preload/api'
 import { registerAssetScheme, setupAssets } from './assets'
 // Multi-size .ico (16-256px) used for the window and taskbar; `?asset` copies it next to the
@@ -25,6 +26,7 @@ import appIcon from '../../build/icon.ico?asset'
 let db: DatabaseSync
 let repo: TaskRepository
 let watch: WatchRepository
+let calendars: CalendarService
 let mainWindow: BrowserWindow | null = null
 let website: WebsiteTaskboardService
 
@@ -97,6 +99,40 @@ function registerIpc(dbPath: string): void {
     watch.addChannelFromInput(input, { hideShorts })
   )
   handle(CHANNELS.checkWatchFeeds, () => checkWatchFeeds())
+  handle(CHANNELS.getCalendarEvents, (from: string, to?: string) => calendars.getEvents(from, to))
+  handle(CHANNELS.listCalendars, () => calendars.listSources())
+  handle(CHANNELS.addCalendar, async (name: string, url: string) => {
+    calendars.addSource(name, url)
+    return refreshCalendars(true)
+  })
+  handle(CHANNELS.renameCalendar, (id: string, name: string) => {
+    calendars.renameSource(id, name)
+    notifyCalendarChanged()
+    return calendars.listSources()
+  })
+  handle(CHANNELS.removeCalendar, (id: string) => {
+    calendars.removeSource(id)
+    notifyCalendarChanged()
+    return calendars.listSources()
+  })
+  handle(CHANNELS.refreshCalendars, () => refreshCalendars(true))
+}
+
+function notifyCalendarChanged(): void {
+  mainWindow?.webContents.send(CHANNELS.calendarChanged)
+}
+
+/** Re-download calendar feeds (read-only; failures keep the cached copy) and tell the renderer. */
+async function refreshCalendars(force: boolean) {
+  const sources = await calendars.refresh({ force, maxAgeMs: CALENDAR_REFRESH_MS - 60_000 })
+  notifyCalendarChanged()
+  return sources
+}
+
+/** Calendar feeds: download on start, then every CALENDAR_REFRESH_MS (20 min). */
+function scheduleCalendarRefresh(): void {
+  void refreshCalendars(true)
+  setInterval(() => void refreshCalendars(false), CALENDAR_REFRESH_MS)
 }
 
 /**
@@ -158,6 +194,7 @@ app.whenReady().then(() => {
   repo = new TaskRepository(db)
   website = new WebsiteTaskboardService()
   watch = new WatchRepository(db)
+  calendars = new CalendarService()
   registerIpc(dbPath)
   setupAssets({
     assets: new AssetRepository(db),
@@ -169,6 +206,7 @@ app.whenReady().then(() => {
   watchExternalChanges()
   createWindow()
   scheduleWatchChecks()
+  scheduleCalendarRefresh()
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow()

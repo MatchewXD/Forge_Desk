@@ -1,6 +1,8 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react'
 import type {
   Assignee,
+  CalendarEvent,
+  CalendarSource,
   CreateTaskInput,
   QueueStatus,
   Note,
@@ -11,7 +13,7 @@ import type {
   WatchList,
   WatchVideo
 } from '@shared/db/model.ts'
-import { toLocalDateString } from '@shared/db/dates.ts'
+import { addDays, toLocalDateString } from '@shared/db/dates.ts'
 import { loadPref, longDate, savePref } from './lib'
 
 const api = window.forge
@@ -66,6 +68,14 @@ export interface ForgeData {
   removeWatchChannel: (channelId: string) => Promise<void>
   setWatchHideShorts: (channelId: string, hide: boolean) => Promise<void>
   checkWatchFeeds: (opts?: { quiet?: boolean }) => Promise<void>
+  /** Configured calendar feeds (secret addresses are never sent to the renderer) */
+  calendars: CalendarSource[]
+  /** Calendar occurrences for today and tomorrow (read-only) */
+  events: CalendarEvent[]
+  addCalendar: (name: string, url: string) => Promise<boolean>
+  renameCalendar: (id: string, name: string) => Promise<boolean>
+  removeCalendar: (id: string) => Promise<boolean>
+  refreshCalendars: () => Promise<void>
 }
 
 let noticeSeq = 0
@@ -102,6 +112,8 @@ export function useForgeData(): ForgeData {
     savePref('projectFilter', id)
   }
   const [notice, setNotice] = useState<Notice | null>(null)
+  const [calendars, setCalendars] = useState<CalendarSource[]>([])
+  const [events, setEvents] = useState<CalendarEvent[]>([])
   const seq = useRef(0)
 
   const notify = useCallback((n: Omit<Notice, 'id'>) => setNotice({ ...n, id: ++noticeSeq }), [])
@@ -147,6 +159,43 @@ export function useForgeData(): ForgeData {
       window.removeEventListener('focus', onFocus)
     }
   }, [refresh])
+
+  // Calendar: read from the main process's cache; it re-downloads feeds and pings us when they change.
+  const loadCalendar = useCallback(async () => {
+    try {
+      const today = toLocalDateString()
+      const [s, e] = await Promise.all([api.listCalendars(), api.getCalendarEvents(today, addDays(today, 1))])
+      setCalendars(s)
+      setEvents(e)
+    } catch (e) {
+      console.error('calendar load failed', e)
+    }
+  }, [])
+
+  useEffect(() => {
+    void loadCalendar()
+    const off = api.onCalendarChange(() => void loadCalendar())
+    const onFocus = (): void => void loadCalendar()
+    window.addEventListener('focus', onFocus)
+    // Re-read every few minutes so "today" rolls over and finished events stay accurate.
+    const id = setInterval(() => void loadCalendar(), 5 * 60_000)
+    return () => {
+      off()
+      window.removeEventListener('focus', onFocus)
+      clearInterval(id)
+    }
+  }, [loadCalendar])
+
+  const calendarAction = async (fn: () => Promise<CalendarSource[]>): Promise<boolean> => {
+    try {
+      setCalendars(await fn())
+      await loadCalendar()
+      return true
+    } catch (e) {
+      notify({ kind: 'error', text: (e as Error).message.replace(/^Error invoking remote method '[^']+': (Error: )?/, '') })
+      return false
+    }
+  }
 
   // Queue liveness is time-based: if the runner dies nothing writes to the DB, so re-check on a timer.
   useEffect(() => {
@@ -267,7 +316,13 @@ export function useForgeData(): ForgeData {
     moveTask: async (id, parentId, index) => void (await run(() => api.moveTask(id, parentId, index))),
     complete,
     reopen,
-    deleteTask: async (id) => void (await run(() => api.deleteTask(id)))
+    deleteTask: async (id) => void (await run(() => api.deleteTask(id))),
+    calendars,
+    events,
+    addCalendar: (name, url) => calendarAction(() => api.addCalendar(name, url)),
+    renameCalendar: (id, name) => calendarAction(() => api.renameCalendar(id, name)),
+    removeCalendar: (id) => calendarAction(() => api.removeCalendar(id)),
+    refreshCalendars: async () => void (await calendarAction(() => api.refreshCalendars()))
   }
 }
 
