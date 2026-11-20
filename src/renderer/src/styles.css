@@ -4430,3 +4430,83 @@ a.brief-line-link:hover {
   margin: 6px 0;
   font-size: 12.5px;
 }
+
+/* Watch List: Summarize channels, Read list (Forge #166) */
+.watch-info {
+  max-width: 900px;
+  margin-top: 18px;
+  padding: 10px 14px;
+  border-radius: var(--radius);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text-2);
+}
+.watch-tabs {
+  display: flex;
+  gap: 6px;
+  margin: 18px 0 12px;
+}
+.watch-tab {
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text-2);
+  border-radius: var(--radius);
+  padding: 5px 14px;
+  cursor: pointer;
+  font: inherit;
+}
+.watch-tab.active {
+  border-color: var(--accent);
+  color: var(--text);
+}
+.watch-tab .count {
+  margin-left: 4px;
+}
+.watch-note {
+  font-size: 12.5px;
+  margin: 0 0 6px;
+}
+.watch-tldr {
+  margin: 0 0 6px;
+  color: var(--text);
+  font-size: 13px;
+  line-height: 1.45;
+}
+.summary-points {
+  margin: 0 0 8px;
+  padding-left: 18px;
+  color: var(--text-2);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+.summary-moments ul {
+  list-style: none;
+  margin: 2px 0 8px;
+  padding: 0;
+  font-size: 12.5px;
+  color: var(--text-2);
+}
+.summary-moments a {
+  font-variant-numeric: tabular-nums;
+  margin-right: 4px;
+}
+.summary-label {
+  font-size: 12px;
+  font-weight: 600;
+}
+.summary-footer {
+  font-size: 12px;
+}
+.summary-settings-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 12px;
+}
+.summary-settings-row .summary-label {
+  min-width: 130px;
+}
+.summary-cap {
+  width: 90px;
+}

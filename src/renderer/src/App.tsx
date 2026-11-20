@@ -106,7 +106,13 @@ export default function App(): React.JSX.Element {
               { count: forge.today?.dueToday.length ?? 0, title: 'Due today', alert: true }
             ],
             completed: [{ count: completedCount, title: 'Completed items', tone: 'muted' }],
-            watch: [{ count: forge.watch?.unwatched.length ?? 0, title: 'Unwatched videos', alert: true }],
+            watch: [
+              {
+                count: (forge.watch?.unwatched.length ?? 0) + (forge.watch?.toRead.length ?? 0),
+                title: 'Unwatched videos + summaries to read',
+                alert: true
+              }
+            ],
             email: [
               {
                 count: forge.email?.configured

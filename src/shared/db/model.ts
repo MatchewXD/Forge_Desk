@@ -444,6 +444,8 @@ export interface WatchChannel {
   patreonAddedAt: string | null
   patreonLastCheckedAt: string | null
   patreonLastError: string | null
+  /** 'summarize': new videos are summarized with Claude and go on the Read list */
+  mode: WatchChannelMode
 }
 
 /** Where an episode comes from. YouTube is preferred; Patreon is for Patreon-only shows. */
@@ -484,14 +486,24 @@ export interface WatchVideo {
   status: WatchVideoStatus
   firstSeenAt: string
   watchedAt: string | null
+  /** Summary (Summarize channels), or null if the video was never queued for one */
+  summary: WatchSummary | null
 }
 
 export interface WatchList {
-  /** Unwatched videos, newest first */
+  /** Unwatched videos, newest first (not the Read list's) */
   unwatched: WatchVideo[]
+  /**
+   * Read list: unread videos of Summarize channels that are summarized, waiting for a summary, or
+   * whose summary failed. Newest first. (No transcript = a normal card in `unwatched`.)
+   */
+  toRead: WatchVideo[]
   /** Last WATCH_RECENT_LIMIT watched videos, most recently watched first */
   recentlyWatched: WatchVideo[]
+  /** Last WATCH_RECENT_LIMIT read items of the Read list (for Undo) */
+  recentlyRead: WatchVideo[]
   channels: WatchChannel[]
+  summaries: WatchSummaryStats
 }
 
 export interface AddWatchChannelInput {
@@ -847,4 +859,101 @@ export function formatClock(seconds: number): string {
   const mm = String(m).padStart(2, '0')
   const ss = String(sec).padStart(2, '0')
   return h > 0 ? `${h}:${mm}:${ss}` : `${m}:${ss}`
+}
+
+// ---------- Watch List: "Summarize" channels (Forge #166) ----------
+
+/** 'watch' = videos go on the Watch List; 'summarize' = they are summarized and go on the Read list. */
+export const WATCH_CHANNEL_MODES = ['watch', 'summarize'] as const
+export type WatchChannelMode = (typeof WATCH_CHANNEL_MODES)[number]
+
+/**
+ * pending = waiting (or retrying later); done = summarized; no_transcript = the video has no
+ * captions (it stays a normal Watch List card); failed = gave up after WATCH_SUMMARY_MAX_ATTEMPTS.
+ */
+export const WATCH_SUMMARY_STATUSES = ['pending', 'done', 'no_transcript', 'failed'] as const
+export type WatchSummaryStatus = (typeof WATCH_SUMMARY_STATUSES)[number]
+
+/** Claude models offered for summaries, with list prices (USD per million tokens). */
+export interface SummaryModel {
+  id: string
+  label: string
+  inputPerMTok: number
+  outputPerMTok: number
+  /** Prompts above this many input tokens are billed at the long-context prices below */
+  longContextThreshold?: number
+  longInputPerMTok?: number
+  longOutputPerMTok?: number
+}
+
+export const SUMMARY_MODELS: readonly SummaryModel[] = [
+  {
+    id: 'claude-haiku-5-5',
+    label: 'Claude Haiku 5.5 (fast, lowest cost)',
+    inputPerMTok: 0.1,
+    outputPerMTok: 0.5,
+    longContextThreshold: 100_000,
+    longInputPerMTok: 0.5,
+    longOutputPerMTok: 2.5
+  },
+  { id: 'claude-sonnet-5-5', label: 'Claude Sonnet 5.5 (better, ~20x the cost)', inputPerMTok: 2, outputPerMTok: 10 },
+  { id: 'claude-opus-5-5', label: 'Claude Opus 5.5 (best, ~40x the cost)', inputPerMTok: 4, outputPerMTok: 20 }
+]
+export const DEFAULT_SUMMARY_MODEL = 'claude-haiku-5-5'
+/** Default monthly spending cap for summaries, in USD. */
+export const DEFAULT_SUMMARY_CAP_USD = 5
+/** A summary is tried this many times (with growing waits) before it's marked failed. */
+export const WATCH_SUMMARY_MAX_ATTEMPTS = 6
+
+/** USD cost of one API call, from the model's list prices. Unknown models are priced like Opus. */
+export function summaryCost(modelId: string, inputTokens: number, outputTokens: number): number {
+  const m = SUMMARY_MODELS.find((x) => x.id === modelId) ?? SUMMARY_MODELS[SUMMARY_MODELS.length - 1]
+  const long = m.longContextThreshold !== undefined && inputTokens > m.longContextThreshold
+  const inP = long ? (m.longInputPerMTok ?? m.inputPerMTok) : m.inputPerMTok
+  const outP = long ? (m.longOutputPerMTok ?? m.outputPerMTok) : m.outputPerMTok
+  return (inputTokens * inP + outputTokens * outP) / 1_000_000
+}
+
+/** A notable moment in a summarized video; `url` opens the video at that point. */
+export interface WatchMoment {
+  seconds: number
+  label: string
+  url: string
+}
+
+export interface WatchSummary {
+  status: WatchSummaryStatus
+  /** 2–3 sentence TL;DR (done only) */
+  tldr: string | null
+  keyPoints: string[]
+  moments: WatchMoment[]
+  /** Video length in seconds, when known */
+  durationSeconds: number | null
+  /** Where the transcript came from: 'yt-dlp' or 'youtube' (the watch page's caption track) */
+  transcriptSource: string | null
+  model: string | null
+  /** What this summary cost (all its API calls, incl. failed attempts) */
+  costUsd: number
+  attempts: number
+  /** Why the last attempt failed (pending = will retry; failed = gave up) */
+  lastError: string | null
+  nextAttemptAt: string | null
+  queuedAt: string
+  summarizedAt: string | null
+}
+
+/** Summary settings + this month's spending (stored in the DB; the API key never is). */
+export interface WatchSummaryStats {
+  model: string
+  monthlyCapUsd: number
+  /** Local calendar month, YYYY-MM */
+  month: string
+  monthSpentUsd: number
+  monthSummaries: number
+  /** Average cost of a finished summary (this month, else all time), null if none yet */
+  avgCostPerSummaryUsd: number | null
+  /** The cap stopped summarizing this month (cleared by raising the cap or a new month) */
+  capReached: boolean
+  /** Videos waiting to be summarized (incl. ones retrying later) */
+  pending: number
 }

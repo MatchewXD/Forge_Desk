@@ -31,6 +31,7 @@ import type {
   UpdateTaskInput,
   WatchChannel,
   WatchCheckResult,
+  WatchChannelMode,
   WatchList,
   WatchVideo,
   ClockifyImportResult,
@@ -43,7 +44,8 @@ import type {
   TimeReport,
   TimeReportQuery,
   UpdateTimeEntryInput,
-  WeekTime
+  WeekTime,
+  WatchSummaryStats
 } from '../shared/db/model.ts'
 import type { WeeklyRecap } from '../shared/db/recap.ts'
 import type { WebsiteConfig, WebsiteTaskboard } from '../shared/website/model.ts'
@@ -83,6 +85,21 @@ import type {
   CreateCountdownInput,
   UpdateCountdownInput
 } from '../shared/db/countdown.ts'
+
+/** The summary queue's state (main process only; mirrors SummarizerProgress in watch-summarizer.ts). */
+export interface WatchSummarizerStatus {
+  running: boolean
+  done: number
+  total: number
+  currentTitle: string | null
+  stopped: 'no_key' | 'auth' | 'cap' | 'rate' | null
+  message: string | null
+  finishedAt: string | null
+  /** An Anthropic API key is saved in Windows Credential Manager (the key itself never leaves the main process) */
+  hasApiKey: boolean
+  /** yt-dlp was found (optional; used for transcripts and catch-up when installed) */
+  hasYtDlp: boolean
+}
 
 export type IpcResult<T> = { ok: true; data: T } | { ok: false; error: string }
 
@@ -148,6 +165,20 @@ export interface ForgeApi {
   createCountdown(input: CreateCountdownInput): Promise<Countdown>
   updateCountdown(id: number, patch: UpdateCountdownInput): Promise<Countdown>
   deleteCountdown(id: number): Promise<void>
+  /** Watch (Watch List) or Summarize (Read list) */
+  setWatchChannelMode(channelId: string, mode: WatchChannelMode): Promise<WatchChannel>
+  /** Summary queue state + whether an API key is saved */
+  getWatchSummarizer(): Promise<WatchSummarizerStatus>
+  /** Verify the key with Anthropic (free call), then save it to Windows Credential Manager only */
+  setAnthropicKey(key: string): Promise<WatchSummarizerStatus>
+  removeAnthropicKey(): Promise<WatchSummarizerStatus>
+  setWatchSummarySettings(patch: { model?: string; monthlyCapUsd?: number }): Promise<WatchSummaryStats>
+  /** Try a failed summary again now */
+  retryWatchSummary(videoId: string): Promise<WatchVideo>
+  /** Start the summary queue now (it also runs after every feed check) */
+  runWatchSummaries(): Promise<WatchSummarizerStatus>
+  /** Summary queue progress, pushed by the main process */
+  onWatchSummarizer(cb: (s: WatchSummarizerStatus) => void): () => void
   /** Fires when the database is changed by another process (e.g. the MCP server). */
   onExternalChange(cb: () => void): () => void
   assets: AssetsApi
@@ -326,6 +357,14 @@ export const CHANNELS = {
   createCountdown: 'countdowns:create',
   updateCountdown: 'countdowns:update',
   deleteCountdown: 'countdowns:delete',
+  setWatchChannelMode: 'watch:setMode',
+  getWatchSummarizer: 'watch:summarizer',
+  setAnthropicKey: 'watch:setApiKey',
+  removeAnthropicKey: 'watch:removeApiKey',
+  setWatchSummarySettings: 'watch:summarySettings',
+  retryWatchSummary: 'watch:retrySummary',
+  runWatchSummaries: 'watch:runSummaries',
+  watchSummarizerChanged: 'watch:summarizerChanged',
   dbChanged: 'db:changed',
   emailList: 'email:list',
   emailGet: 'email:get',

@@ -5,6 +5,8 @@ import react from '@vitejs/plugin-react'
 export default defineConfig({
   main: {
     build: {
+      // The Anthropic SDK is bundled into the main process (the installer ships no node_modules).
+      externalizeDeps: { exclude: ['@anthropic-ai/sdk'] },
       rollupOptions: { external: ['node:sqlite'] }
     }
   },

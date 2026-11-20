@@ -1,8 +1,17 @@
 import type { DatabaseSync } from 'node:sqlite'
 import {
+  DEFAULT_SUMMARY_CAP_USD,
+  DEFAULT_SUMMARY_MODEL,
+  SUMMARY_MODELS,
+  WATCH_CHANNEL_MODES,
   WATCH_RECENT_LIMIT,
+  WATCH_SUMMARY_MAX_ATTEMPTS,
   type AddWatchChannelInput,
   type WatchChannel,
+  type WatchChannelMode,
+  type WatchSummary,
+  type WatchSummaryStats,
+  type WatchSummaryStatus,
   type WatchCheckResult,
   type WatchList,
   type WatchSource,
@@ -14,6 +23,17 @@ import { WatchError, fetchChannelFeed, resolveChannel, type FeedVideo, type Fetc
 import { matchEpisodes } from './watch-match.ts'
 import { fetchPatreonFeed, validatePatreonFeedUrl, type PatreonEpisode } from './watch-patreon.ts'
 import type { WatchSecretStore } from './watch-secrets.ts'
+import type { SummaryCall, SummaryResult } from './watch-summary.ts'
+import { fetchVideoInfo, listChannelUploads, watchUrl, type YtDlpRunner } from './watch-youtube.ts'
+
+/** YouTube's channel feed lists only the latest this-many videos. */
+export const WATCH_FEED_SIZE = 15
+/** At most this many missing videos are fetched one by one in a catch-up backfill. */
+const BACKFILL_MAX = 50
+
+const SETTING_MODEL = 'watch.summaryModel'
+const SETTING_CAP = 'watch.monthlyCapUsd'
+const SETTING_CAP_HIT = 'watch.capHitMonth'
 
 interface ChannelRow {
   id: number
@@ -27,6 +47,7 @@ interface ChannelRow {
   patreon_added_at: string | null
   patreon_last_checked_at: string | null
   patreon_last_error: string | null
+  mode: WatchChannelMode
   unwatched_count: number
 }
 
@@ -47,6 +68,69 @@ interface VideoRow {
   watched_at: string | null
   match_video_id: string | null
   match_sure: number
+  s_status: WatchSummaryStatus | null
+  s_attempts: number | null
+  s_next_attempt_at: string | null
+  s_last_error: string | null
+  s_tldr: string | null
+  s_key_points: string | null
+  s_moments: string | null
+  s_duration_seconds: number | null
+  s_transcript_source: string | null
+  s_model: string | null
+  s_cost_usd: number | null
+  s_queued_at: string | null
+  s_summarized_at: string | null
+}
+
+/** A video waiting for its summary (handed to the summarizer). */
+export interface SummaryJob {
+  video: WatchVideo
+  attempts: number
+}
+
+function parseJsonArray<T>(text: string | null): T[] {
+  if (!text) return []
+  try {
+    const v = JSON.parse(text) as unknown
+    return Array.isArray(v) ? (v as T[]) : []
+  } catch {
+    return []
+  }
+}
+
+function toSummary(r: VideoRow): WatchSummary | null {
+  if (!r.s_status) return null
+  return {
+    status: r.s_status,
+    tldr: r.s_tldr,
+    keyPoints: parseJsonArray<string>(r.s_key_points),
+    moments: parseJsonArray<{ seconds: number; label: string }>(r.s_moments).map((m) => ({
+      seconds: m.seconds,
+      label: m.label,
+      url: watchUrl(r.video_id, m.seconds)
+    })),
+    durationSeconds: r.s_duration_seconds,
+    transcriptSource: r.s_transcript_source,
+    model: r.s_model,
+    costUsd: r.s_cost_usd ?? 0,
+    attempts: r.s_attempts ?? 0,
+    lastError: r.s_last_error,
+    nextAttemptAt: r.s_next_attempt_at,
+    queuedAt: r.s_queued_at ?? '',
+    summarizedAt: r.s_summarized_at
+  }
+}
+
+/** Local calendar month of a date (YYYY-MM) and its start as an ISO timestamp. */
+function monthOf(now: Date): { key: string; startIso: string } {
+  const key = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`
+  return { key, startIso: new Date(now.getFullYear(), now.getMonth(), 1).toISOString() }
+}
+
+/** Wait before retry n (1-based): 10 min, 30 min, 1.5 h, 4.5 h, … capped at a day. */
+export function summaryRetryDelayMs(attempts: number): number {
+  return Math.min(24 * 3600_000, 10 * 60_000 * 3 ** Math.max(0, attempts - 1))
 }
 
 function toChannel(r: ChannelRow): WatchChannel {
@@ -63,7 +147,8 @@ function toChannel(r: ChannelRow): WatchChannel {
     hasPatreon: r.patreon_added_at !== null,
     patreonAddedAt: r.patreon_added_at,
     patreonLastCheckedAt: r.patreon_last_checked_at,
-    patreonLastError: r.patreon_last_error
+    patreonLastError: r.patreon_last_error,
+    mode: r.mode ?? 'watch'
   }
 }
 
@@ -83,15 +168,28 @@ function toVideo(r: VideoRow, twin: WatchTwin | null = null): WatchVideo {
     isShort: r.is_short === 1,
     status: r.status,
     firstSeenAt: r.first_seen_at,
-    watchedAt: r.watched_at
+    watchedAt: r.watched_at,
+    summary: toSummary(r)
   }
 }
 
 // A video is listed when unwatched, unless it's a Short from a channel that hides them, or a
 // Patreon copy of an episode that is surely on YouTube too (watch it there).
 const VISIBLE = `NOT (v.is_short = 1 AND c.hide_shorts = 1) AND NOT (v.source = 'patreon' AND v.match_sure = 1)`
-const VIDEO_SELECT = `SELECT v.*, c.title AS channel_title FROM watch_videos v
-  JOIN watch_channels c ON c.channel_id = v.channel_id`
+const VIDEO_SELECT = `SELECT v.*, c.title AS channel_title,
+    s.status AS s_status, s.attempts AS s_attempts, s.next_attempt_at AS s_next_attempt_at, s.last_error AS s_last_error,
+    s.tldr AS s_tldr, s.key_points AS s_key_points, s.moments AS s_moments, s.duration_seconds AS s_duration_seconds,
+    s.transcript_source AS s_transcript_source, s.model AS s_model, s.cost_usd AS s_cost_usd,
+    s.queued_at AS s_queued_at, s.summarized_at AS s_summarized_at
+  FROM watch_videos v
+  JOIN watch_channels c ON c.channel_id = v.channel_id
+  LEFT JOIN watch_summaries s ON s.video_id = v.video_id`
+// On the Read list (not the Watch List): a Summarize channel's video that has, or is waiting for, a
+// summary. No transcript = a normal Watch List card. Back on the Watch List if the channel goes back to Watch.
+const READ = `(c.mode = 'summarize' AND COALESCE(s.status, '') IN ('pending','done','failed'))`
+// A queued summary whose next try is due (bound parameter: now).
+const DUE = `s.status = 'pending' AND (s.next_attempt_at IS NULL OR s.next_attempt_at <= ?)
+  AND c.mode = 'summarize' AND v.status = 'unwatched'`
 
 export interface WatchRepositoryOptions {
   /**
@@ -139,14 +237,20 @@ export class WatchRepository {
 
   getWatchList(): WatchList {
     const unwatched = this.db
-      .prepare(`${VIDEO_SELECT} WHERE v.status = 'unwatched' AND ${VISIBLE} ORDER BY v.published_at DESC, v.video_id`)
-      .all() as unknown as VideoRow[]
-    const recent = this.db
       .prepare(
-        `${VIDEO_SELECT} WHERE v.status = 'watched' AND NOT (v.source = 'patreon' AND v.match_sure = 1)
-         ORDER BY v.watched_at DESC, v.video_id LIMIT ?`
+        `${VIDEO_SELECT} WHERE v.status = 'unwatched' AND ${VISIBLE} AND NOT ${READ} ORDER BY v.published_at DESC, v.video_id`
       )
-      .all(WATCH_RECENT_LIMIT) as unknown as VideoRow[]
+      .all() as unknown as VideoRow[]
+    const toRead = this.db
+      .prepare(`${VIDEO_SELECT} WHERE v.status = 'unwatched' AND ${VISIBLE} AND ${READ} ORDER BY v.published_at DESC, v.video_id`)
+      .all() as unknown as VideoRow[]
+    const recent = (read: boolean): VideoRow[] =>
+      this.db
+        .prepare(
+          `${VIDEO_SELECT} WHERE v.status = 'watched' AND NOT (v.source = 'patreon' AND v.match_sure = 1)
+           AND ${read ? '' : 'NOT '}${READ} ORDER BY v.watched_at DESC, v.video_id LIMIT ?`
+        )
+        .all(WATCH_RECENT_LIMIT) as unknown as VideoRow[]
 
     // Unsure Patreon/YouTube pairs where both are on the list: link them to each other.
     const listed = new Map(unwatched.map((r) => [r.video_id, r]))
@@ -161,8 +265,11 @@ export class WatchRepository {
     }
     return {
       unwatched: unwatched.map((r) => toVideo(r, twins.get(r.video_id) ?? null)),
-      recentlyWatched: recent.map((r) => toVideo(r)),
-      channels: this.listChannels()
+      toRead: toRead.map((r) => toVideo(r)),
+      recentlyWatched: recent(false).map((r) => toVideo(r)),
+      recentlyRead: recent(true).map((r) => toVideo(r)),
+      channels: this.listChannels(),
+      summaries: this.getSummaryStats()
     }
   }
 
@@ -249,6 +356,7 @@ export class WatchRepository {
         .prepare('UPDATE watch_channels SET last_checked_at = ?, last_error = NULL WHERE channel_id = ?')
         .run(at, channelId)
       if (channel.hasPatreon) this.rematch(channelId)
+      if (channel.mode === 'summarize') this.enqueueSummaries(now)
       return added
     })
   }
@@ -384,7 +492,7 @@ export class WatchRepository {
    * Fetch every channel's feed (and its Patreon feed, when linked) and ingest it. A failing feed
    * doesn't stop the others. Without a secret store, Patreon feeds are skipped.
    */
-  async checkFeeds(opts: { fetch?: FetchLike; now?: Date } = {}): Promise<WatchCheckResult> {
+  async checkFeeds(opts: { fetch?: FetchLike; now?: Date; ytdlp?: YtDlpRunner | null } = {}): Promise<WatchCheckResult> {
     const result: WatchCheckResult = { checkedAt: (opts.now ?? new Date()).toISOString(), newVideos: 0, errors: [] }
     const fail = (c: WatchChannel, source: WatchSource, err: unknown): void => {
       const error = err instanceof Error ? err.message : String(err)
@@ -394,8 +502,10 @@ export class WatchRepository {
     for (const c of this.listChannels()) {
       try {
         const feed = await fetchChannelFeed(c.channelId, opts.fetch)
+        // The feed holds only the latest 15: if all of them are new, older new ones may be missing.
+        const extra = await this.backfill(c, feed.videos, opts)
         if (!this.getChannel(c.channelId)) continue // removed while we were fetching
-        result.newVideos += this.ingest(c.channelId, feed.videos, opts.now ?? new Date())
+        result.newVideos += this.ingest(c.channelId, [...feed.videos, ...extra], opts.now ?? new Date())
       } catch (err) {
         fail(c, 'youtube', err)
       }
@@ -413,6 +523,247 @@ export class WatchRepository {
       }
     }
     return result
+  }
+
+  /**
+   * Catch-up: when every video in the feed is new and even the oldest is newer than the last
+   * successful check (e.g. the PC was off for a while), videos published in between may have
+   * dropped out of the feed. Walk the channel's uploads (newest first) past the feed's videos
+   * until a known video, or one published before the last check, and fetch each missing one.
+   * Throws on failure, so the check fails and last_checked_at stays put (tried again next time).
+   */
+  private async backfill(
+    c: WatchChannel,
+    feed: FeedVideo[],
+    opts: { fetch?: FetchLike; ytdlp?: YtDlpRunner | null }
+  ): Promise<FeedVideo[]> {
+    const since = c.lastCheckedAt
+    if (!since || feed.length < WATCH_FEED_SIZE) return []
+    const known = this.db.prepare('SELECT 1 FROM watch_videos WHERE video_id = ?')
+    if (feed.some((v) => known.get(v.videoId))) return []
+    if (feed.some((v) => v.publishedAt <= since)) return []
+    const inFeed = new Set(feed.map((v) => v.videoId))
+    const extra: FeedVideo[] = []
+    for (const id of await listChannelUploads(c.channelId, { fetch: opts.fetch, ytdlp: opts.ytdlp })) {
+      if (inFeed.has(id)) continue
+      if (known.get(id) || extra.length >= BACKFILL_MAX) break
+      const info = await fetchVideoInfo(id, { fetch: opts.fetch })
+      if (info.publishedAt <= since) break
+      const { durationSeconds: _d, ...video } = info
+      extra.push(video)
+    }
+    return extra
+  }
+
+  // ---------- summaries (Summarize channels) ----------
+
+  /** Watch (Watch List) or Summarize (summaries on the Read list). Switching to Summarize queues its unwatched videos. */
+  setChannelMode(channelId: string, mode: WatchChannelMode, now: Date = new Date()): WatchChannel {
+    this.requireChannel(channelId)
+    if (!(WATCH_CHANNEL_MODES as readonly string[]).includes(mode)) throw new WatchError(`Unknown mode: ${mode}`)
+    this.tx(() => {
+      this.db.prepare('UPDATE watch_channels SET mode = ? WHERE channel_id = ?').run(mode, channelId)
+      if (mode === 'summarize') this.enqueueSummaries(now)
+    })
+    return this.getChannel(channelId)!
+  }
+
+  /**
+   * Queue a summary for every unwatched YouTube video of a Summarize channel that has none yet
+   * (Shorts of a channel that hides them are skipped; Patreon episodes have no YouTube captions).
+   */
+  enqueueSummaries(now: Date = new Date()): number {
+    return Number(
+      this.db
+        .prepare(
+          `INSERT INTO watch_summaries (video_id, status, queued_at)
+           SELECT v.video_id, 'pending', ? FROM watch_videos v JOIN watch_channels c ON c.channel_id = v.channel_id
+           WHERE c.mode = 'summarize' AND v.source = 'youtube' AND v.status = 'unwatched'
+             AND NOT (v.is_short = 1 AND c.hide_shorts = 1)
+             AND NOT EXISTS (SELECT 1 FROM watch_summaries s WHERE s.video_id = v.video_id)`
+        )
+        .run(now.toISOString()).changes
+    )
+  }
+
+  /** The next summary that is due (newest video first), or null. */
+  nextSummaryJob(now: Date = new Date()): SummaryJob | null {
+    const r = this.db
+      .prepare(`${VIDEO_SELECT} WHERE ${DUE} ORDER BY v.published_at DESC, v.video_id LIMIT 1`)
+      .get(now.toISOString()) as unknown as VideoRow | undefined
+    return r ? { video: toVideo(r), attempts: r.s_attempts ?? 0 } : null
+  }
+
+  /** How many summaries are due now. */
+  dueSummaryCount(now: Date = new Date()): number {
+    const r = this.db
+      .prepare(
+        `SELECT COUNT(*) AS n FROM watch_videos v JOIN watch_channels c ON c.channel_id = v.channel_id
+         JOIN watch_summaries s ON s.video_id = v.video_id WHERE ${DUE}`
+      )
+      .get(now.toISOString()) as { n: number }
+    return r.n
+  }
+
+  /** Log one Anthropic API call's cost (counts toward the monthly cap even if the summary fails). */
+  recordApiUsage(videoId: string | null, call: SummaryCall, now: Date = new Date()): void {
+    this.tx(() => {
+      this.db
+        .prepare(
+          `INSERT INTO watch_api_usage (at, video_id, model, input_tokens, output_tokens, cost_usd) VALUES (?, ?, ?, ?, ?, ?)`
+        )
+        .run(now.toISOString(), videoId, call.model, call.inputTokens, call.outputTokens, call.costUsd)
+      if (videoId) {
+        this.db.prepare('UPDATE watch_summaries SET cost_usd = cost_usd + ? WHERE video_id = ?').run(call.costUsd, videoId)
+      }
+    })
+  }
+
+  saveSummary(
+    videoId: string,
+    result: SummaryResult,
+    info: { model: string; durationSeconds: number | null; transcriptSource: string | null },
+    now: Date = new Date()
+  ): void {
+    this.db
+      .prepare(
+        `UPDATE watch_summaries SET status = 'done', tldr = ?, key_points = ?, moments = ?, duration_seconds = ?,
+           transcript_source = ?, model = ?, last_error = NULL, next_attempt_at = NULL, summarized_at = ?,
+           attempts = attempts + 1
+         WHERE video_id = ?`
+      )
+      .run(
+        result.tldr,
+        JSON.stringify(result.keyPoints),
+        JSON.stringify(result.moments),
+        info.durationSeconds,
+        info.transcriptSource,
+        info.model,
+        now.toISOString(),
+        videoId
+      )
+  }
+
+  /** The video has no captions: it stays a normal Watch List card, marked "No transcript available". */
+  markNoTranscript(videoId: string, durationSeconds: number | null = null, now: Date = new Date()): void {
+    this.db
+      .prepare(
+        `UPDATE watch_summaries SET status = 'no_transcript', last_error = NULL, next_attempt_at = NULL,
+           duration_seconds = COALESCE(?, duration_seconds), summarized_at = ? WHERE video_id = ?`
+      )
+      .run(durationSeconds, now.toISOString(), videoId)
+  }
+
+  /**
+   * A summary attempt failed: try again later (growing waits), or give up (failed) after
+   * WATCH_SUMMARY_MAX_ATTEMPTS. countAttempt=false (rate limit, offline) just waits `retryInMs`.
+   */
+  recordSummaryFailure(
+    videoId: string,
+    error: string,
+    opts: { now?: Date; countAttempt?: boolean; retryInMs?: number } = {}
+  ): WatchSummaryStatus {
+    const now = opts.now ?? new Date()
+    const row = this.db.prepare('SELECT attempts FROM watch_summaries WHERE video_id = ?').get(videoId) as
+      | { attempts: number }
+      | undefined
+    if (!row) throw new WatchError(`Video ${videoId} has no summary queued`)
+    const attempts = row.attempts + (opts.countAttempt === false ? 0 : 1)
+    const giveUp = attempts >= WATCH_SUMMARY_MAX_ATTEMPTS
+    const wait = opts.retryInMs ?? summaryRetryDelayMs(attempts)
+    const next = giveUp ? null : new Date(now.getTime() + wait).toISOString()
+    this.db
+      .prepare('UPDATE watch_summaries SET status = ?, attempts = ?, last_error = ?, next_attempt_at = ? WHERE video_id = ?')
+      .run(giveUp ? 'failed' : 'pending', attempts, error, next, videoId)
+    return giveUp ? 'failed' : 'pending'
+  }
+
+  /** Try a failed (or waiting) summary again now. */
+  retrySummary(videoId: string): WatchVideo {
+    const v = this.getVideo(videoId)
+    if (!v) throw new WatchError(`Video ${videoId} is not on the watch list`)
+    if (!v.summary) throw new WatchError(`${v.title} has no summary queued`)
+    this.db
+      .prepare(
+        `UPDATE watch_summaries SET status = 'pending', attempts = 0, last_error = NULL, next_attempt_at = NULL
+         WHERE video_id = ?`
+      )
+      .run(videoId)
+    return this.getVideo(videoId)!
+  }
+
+  private getSetting(key: string): string | null {
+    const r = this.db.prepare('SELECT value FROM app_settings WHERE key = ?').get(key) as { value: string } | undefined
+    return r?.value ?? null
+  }
+
+  private setSetting(key: string, value: string | null): void {
+    if (value === null) {
+      this.db.prepare('DELETE FROM app_settings WHERE key = ?').run(key)
+    } else {
+      this.db
+        .prepare('INSERT INTO app_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
+        .run(key, value)
+    }
+  }
+
+  /** Summary model, monthly cap and this month's spending. */
+  getSummaryStats(now: Date = new Date()): WatchSummaryStats {
+    const { key, startIso } = monthOf(now)
+    const model = this.getSetting(SETTING_MODEL) ?? DEFAULT_SUMMARY_MODEL
+    const capText = this.getSetting(SETTING_CAP)
+    const monthlyCapUsd = capText !== null && Number.isFinite(Number(capText)) ? Number(capText) : DEFAULT_SUMMARY_CAP_USD
+    const spent = this.db
+      .prepare('SELECT COALESCE(SUM(cost_usd), 0) AS c FROM watch_api_usage WHERE at >= ?')
+      .get(startIso) as { c: number }
+    const done = (since: string): { n: number; c: number } =>
+      this.db
+        .prepare(
+          `SELECT COUNT(*) AS n, COALESCE(SUM(cost_usd), 0) AS c FROM watch_summaries
+           WHERE status = 'done' AND summarized_at >= ?`
+        )
+        .get(since) as { n: number; c: number }
+    const month = done(startIso)
+    const all = month.n ? month : done('')
+    const pending = this.db
+      .prepare(
+        `SELECT COUNT(*) AS n FROM watch_summaries s JOIN watch_videos v ON v.video_id = s.video_id
+         JOIN watch_channels c ON c.channel_id = v.channel_id
+         WHERE s.status = 'pending' AND c.mode = 'summarize' AND v.status = 'unwatched'`
+      )
+      .get() as { n: number }
+    return {
+      model,
+      monthlyCapUsd,
+      month: key,
+      monthSpentUsd: spent.c,
+      monthSummaries: month.n,
+      avgCostPerSummaryUsd: all.n ? all.c / all.n : null,
+      capReached: this.getSetting(SETTING_CAP_HIT) === key,
+      pending: pending.n
+    }
+  }
+
+  /** Change the model and/or the monthly cap (USD, 0–1000). Changing either clears "cap reached". */
+  setSummarySettings(patch: { model?: string; monthlyCapUsd?: number }): WatchSummaryStats {
+    if (patch.model !== undefined && !SUMMARY_MODELS.some((m) => m.id === patch.model)) {
+      throw new WatchError(`Unknown model: ${patch.model}`)
+    }
+    const cap = patch.monthlyCapUsd
+    if (cap !== undefined && (typeof cap !== 'number' || !Number.isFinite(cap) || cap < 0 || cap > 1000)) {
+      throw new WatchError('The monthly cap must be between $0 and $1000')
+    }
+    this.tx(() => {
+      if (patch.model !== undefined) this.setSetting(SETTING_MODEL, patch.model)
+      if (cap !== undefined) this.setSetting(SETTING_CAP, String(Math.round(cap * 10_000) / 10_000))
+      this.setSetting(SETTING_CAP_HIT, null)
+    })
+    return this.getSummaryStats()
+  }
+
+  /** The cap stopped summarizing this month (shown as a notice until next month or a higher cap). */
+  markCapReached(now: Date = new Date()): void {
+    this.setSetting(SETTING_CAP_HIT, monthOf(now).key)
   }
 
   // ---------- matching ----------

@@ -14,7 +14,45 @@ export {
 } from './repository.ts'
 export { AssetRepository, defaultAssetRoots, normalizeTag } from './assets.ts'
 export { scanAssetRoots, readImageSize, pathKey } from './asset-scan.ts'
-export { WatchRepository, type WatchRepositoryOptions } from './watch-repository.ts'
+export {
+  WatchRepository,
+  WATCH_FEED_SIZE,
+  summaryRetryDelayMs,
+  type WatchRepositoryOptions,
+  type SummaryJob
+} from './watch-repository.ts'
+export {
+  fetchTranscript,
+  fetchVideoInfo,
+  listChannelUploads,
+  findYtDlp,
+  parseJson3,
+  pickTrack,
+  captionTracksFromPage,
+  watchUrl,
+  type Transcript,
+  type TranscriptCue,
+  type YtDlpRunner
+} from './watch-youtube.ts'
+export {
+  summarizeTranscript,
+  transcriptText,
+  chunkParagraphs,
+  estimateSummaryCost,
+  estimateTokens,
+  SummaryApiError,
+  SUMMARY_SCHEMA,
+  SUMMARY_CHUNK_CHARS,
+  type SummaryClient,
+  type SummaryRequest,
+  type SummaryResponse,
+  type SummaryResult,
+  type SummaryCall
+} from './watch-summary.ts'
+export { WatchSummarizer, type SummarizerProgress, type SummarizerStop, type SummarizerDeps } from './watch-summarizer.ts'
+export { WindowsCredentialStore, MemoryKeyStore, DEFAULT_CREDENTIAL_TARGET, type ApiKeyStore } from './watch-keystore.ts'
+// The Anthropic SDK client (watch-anthropic.ts) is deliberately not exported here, so the MCP
+// server never loads the SDK; the app's main process imports it directly.
 export {
   parsePatreonFeed,
   fetchPatreonFeed,

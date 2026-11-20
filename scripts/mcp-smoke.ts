@@ -451,6 +451,49 @@ try {
     const todayView = await call('get_today')
     assert.equal(typeof todayView.weekTime.totalSeconds, 'number')
   }
+  // Summarize channels: summaries come with get_watch_list in short form (Read list = toRead).
+  {
+    const app = openDatabase(join(dir, 'test.db'))
+    const w = new WatchRepository(app)
+    w.ingest(channelId, [
+      {
+        videoId: 'vid2',
+        title: 'Summarized episode',
+        description: 'Desc',
+        url: 'https://www.youtube.com/watch?v=vid2',
+        thumbnailUrl: null,
+        publishedAt: new Date(Date.now() + 120_000).toISOString(),
+        isShort: false
+      }
+    ])
+    w.markWatched(['vid1']) // else switching to Summarize would queue it too
+    w.setChannelMode(channelId, 'summarize')
+    w.recordApiUsage('vid2', { model: 'claude-haiku-5-5', inputTokens: 1000, outputTokens: 200, costUsd: 0.0002 })
+    w.saveSummary(
+      'vid2',
+      { tldr: 'It is about things.', keyPoints: ['Point one', 'Point two'], moments: [{ seconds: 90, label: 'Big claim' }] },
+      { model: 'claude-haiku-5-5', durationSeconds: 600, transcriptSource: 'youtube' }
+    )
+    app.close()
+  }
+  wl = await call('get_watch_list')
+  assert.deepEqual(wl.toRead.map((v: any) => v.videoId), ['vid2'])
+  assert.ok(!wl.unwatched.some((v: any) => v.videoId === 'vid2'))
+  assert.deepEqual(wl.toRead[0].summary, {
+    status: 'done',
+    tldr: 'It is about things.',
+    keyPoints: ['Point one', 'Point two'],
+    moments: [{ seconds: 90, label: 'Big claim', url: 'https://www.youtube.com/watch?v=vid2&t=90s' }],
+    durationSeconds: 600
+  })
+  assert.equal(wl.summaries.model, 'claude-haiku-5-5')
+  assert.ok(Math.abs(wl.summaries.monthSpentUsd - 0.0002) < 1e-9)
+  wl = await call('get_watch_list', { include_descriptions: false })
+  assert.equal(wl.toRead[0].summary.moments, undefined) // short form
+  assert.equal(wl.toRead[0].summary.tldr, 'It is about things.')
+  await call('mark_watched', { video_ids: ['vid2'] })
+  wl = await call('get_watch_list')
+  assert.deepEqual([wl.toRead.length, wl.recentlyRead.map((v: any) => v.videoId)], [0, ['vid2']])
 
   // Repository rules surface as tool errors
   await assert.rejects(call('create_task', { title: 'Bad', parent_id: vision.id, level: 'task' }), /must be a project/)
