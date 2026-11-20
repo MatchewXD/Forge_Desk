@@ -24,6 +24,21 @@ import {
 } from '../src/shared/db/index.ts'
 import { migrationSql } from '../src/shared/db/schema.ts'
 import { buildBoard, compareBoardCards, listBoardProjects } from '../src/shared/db/board.ts'
+import {
+  MAP_CARD_HEIGHT,
+  MAP_CARD_WIDTH,
+  MAP_MAX_ZOOM,
+  MAP_MIN_ZOOM,
+  branchBounds,
+  buildMap,
+  defaultMapCollapsed,
+  edgePath,
+  fitRect,
+  prepareMapTree,
+  visibleInRect,
+  worldRect,
+  zoomAt
+} from '../src/shared/db/map.ts'
 import { buildTimeline, startOfWeek, timelineEventRange, type TimelineEntry } from '../src/shared/db/timeline.ts'
 import type { CalendarEvent } from '../src/shared/db/model.ts'
 import { moreHasAlert, movePinned, parseNavPrefs, resolveNav, setPinned, type NavPageDef } from '../src/shared/db/nav.ts'
@@ -1092,6 +1107,144 @@ try {
       assert.deepEqual([...expandedToMilestones(tree)].sort((x, y) => x - y), [v.id, p.id])
     } finally {
       udb.close()
+    }
+  }
+
+  // ---- Map page model (Forge #177) ----
+  {
+    const mdb = openDatabase(join(dir, 'map.db'))
+    try {
+      const r = new TaskRepository(mdb)
+      const v = r.createTask({ title: 'V' })
+      const pA = r.createTask({ parentId: v.id, title: 'A' })
+      const pB = r.createTask({ parentId: v.id, title: 'B' })
+      const m1 = r.createTask({ parentId: pA.id, title: 'M1' })
+      const m2 = r.createTask({ parentId: pA.id, title: 'M2' })
+      const t1 = r.createTask({ parentId: m1.id, title: 'T1' })
+      const t2 = r.createTask({ parentId: m1.id, title: 'T2' })
+      const t3 = r.createTask({ parentId: m2.id, title: 'T3' })
+      const mB = r.createTask({ parentId: pB.id, title: 'MB' })
+      const doneT = r.createTask({ parentId: mB.id, title: 'Done T' })
+      r.completeTask(doneT.id)
+      const v2 = r.createTask({ title: 'V2' })
+
+      const active = r.getTree({ view: 'active' })
+      const all = r.getTree({ view: 'all' })
+      const ids = (m: { nodes: { id: number }[] }): number[] => m.nodes.map((x) => x.id)
+
+      // Top-down: every item once, parents before children, one edge per child
+      const down = buildMap(active, { layout: 'down' })
+      assert.deepEqual(ids(down), [v.id, pA.id, m1.id, t1.id, t2.id, m2.id, t3.id, pB.id, mB.id, v2.id])
+      assert.equal(down.edges.length, down.nodes.length - 2) // two roots
+      const n = (id: number) => down.byId.get(id)!
+      // Depth runs down, siblings side by side, parents centred over their children
+      assert.equal(n(v.id).y, 0)
+      assert.ok(n(pA.id).y > n(v.id).y && n(m1.id).y > n(pA.id).y)
+      assert.equal(n(t1.id).y, n(t2.id).y)
+      assert.ok(n(t2.id).x >= n(t1.id).x + MAP_CARD_WIDTH, 'siblings do not overlap')
+      assert.equal(n(m1.id).x, (n(t1.id).x + n(t2.id).x) / 2)
+      assert.ok(n(v2.id).x > n(t3.id).x, 'second root placed after the first')
+      for (const a of down.nodes) {
+        for (const b of down.nodes) {
+          if (a.id >= b.id) continue
+          const apart = a.x + a.width <= b.x || b.x + b.width <= a.x || a.y + a.height <= b.y || b.y + b.height <= a.y
+          assert.ok(apart, `cards ${a.node.title} and ${b.node.title} overlap`)
+        }
+      }
+      const e1 = down.edges.find((e) => e.to === t1.id)!
+      assert.equal(e1.from, m1.id)
+      assert.equal(e1.y1, n(m1.id).y + MAP_CARD_HEIGHT)
+      assert.equal(e1.y2, n(t1.id).y)
+      assert.ok(edgePath(e1, 'down').startsWith(`M${e1.x1},${e1.y1} C`))
+      assert.equal(n(m1.id).childCount, 2)
+      assert.equal(n(t1.id).childCount, 0)
+
+      // Mind map: depth runs right, siblings stacked
+      const right = buildMap(active, { layout: 'right' })
+      const rn = (id: number) => right.byId.get(id)!
+      assert.equal(rn(t1.id).x, rn(t2.id).x)
+      assert.ok(rn(t2.id).y >= rn(t1.id).y + MAP_CARD_HEIGHT)
+      assert.ok(rn(m1.id).x > rn(pA.id).x)
+      assert.equal(right.edges.find((e) => e.to === t1.id)!.x1, rn(m1.id).x + MAP_CARD_WIDTH)
+
+      // Done items: hidden by default, shown faded with showDone
+      assert.ok(!buildMap(all).byId.has(doneT.id))
+      const withDone = buildMap(all, { showDone: true })
+      assert.ok(withDone.byId.get(doneT.id)!.faded)
+      assert.ok(!withDone.byId.get(mB.id)!.faded)
+      // A done item with open items under it stays so the hierarchy holds
+      r.updateTask(m2.id, { status: 'done' })
+      const keepCtx = prepareMapTree(r.getTree({ view: 'all' }))
+      const m2Node = keepCtx[0].children[0].children.find((c) => c.id === m2.id)
+      assert.ok(m2Node && m2Node.status === 'done' && m2Node.children.length === 1)
+      r.updateTask(m2.id, { status: 'todo' })
+
+      // Project filter keeps the vision as the root
+      const onlyB = buildMap(active, { projectId: pB.id })
+      assert.deepEqual(ids(onlyB), [v.id, pB.id, mB.id])
+      assert.equal(buildMap(active, { projectId: 999999 }).nodes.length, 0)
+
+      // Collapse: children hidden, count shown, Up Next items inside counted
+      const folded = buildMap(active, { collapsed: new Set([pA.id]), upNext: [t2.id, mB.id] })
+      assert.ok(!folded.byId.has(m1.id) && !folded.byId.has(t1.id))
+      assert.equal(folded.byId.get(pA.id)!.collapsed, true)
+      assert.equal(folded.byId.get(pA.id)!.hiddenCount, 5)
+      assert.equal(folded.byId.get(pA.id)!.upNextInside, 1)
+      assert.equal(folded.byId.get(mB.id)!.upNext, 1)
+      assert.equal(buildMap(active, { collapsed: new Set([t1.id]) }).byId.get(t1.id)!.collapsed, false) // a leaf can't fold
+      assert.deepEqual([...defaultMapCollapsed(active)].sort((a, b) => a - b), [m1.id, m2.id].sort((a, b) => a - b))
+
+      // Up Next: markers by position; "Up Next only" dims everything off the path
+      const un = buildMap(active, { upNext: [t2.id, mB.id], upNextOnly: true })
+      assert.equal(un.byId.get(t2.id)!.upNext, 0)
+      assert.equal(un.byId.get(t1.id)!.upNext, null)
+      for (const id of [v.id, pA.id, m1.id, t2.id, pB.id, mB.id]) assert.equal(un.byId.get(id)!.dim, false)
+      for (const id of [t1.id, m2.id, t3.id, v2.id]) assert.equal(un.byId.get(id)!.dim, true)
+      assert.ok(un.edges.find((e) => e.to === t1.id)!.dim)
+      assert.ok(!buildMap(active, { upNext: [t2.id] }).nodes.some((x) => x.dim))
+
+      // Branch bounds cover the branch and nothing beside it
+      const bb = branchBounds(down, m1.id)!
+      assert.equal(bb.x, n(t1.id).x)
+      assert.equal(bb.width, n(t2.id).x + MAP_CARD_WIDTH - n(t1.id).x)
+      assert.equal(bb.y, n(m1.id).y)
+      assert.equal(branchBounds(down, 424242), null)
+
+      // Viewport maths
+      const fit = fitRect({ x: 0, y: 0, width: 1000, height: 500 }, 600, 400, 50)
+      assert.equal(fit.zoom, 0.5)
+      assert.equal(fit.x, 50)
+      assert.equal(fit.y, (400 - 250) / 2)
+      assert.equal(fitRect({ x: 0, y: 0, width: 10, height: 10 }, 800, 600).zoom, 1.2) // capped
+      assert.deepEqual(zoomAt({ x: 0, y: 0, zoom: 1 }, 2, 100, 100), { x: -100, y: -100, zoom: 2 }) // cursor point stays put
+      assert.equal(zoomAt({ x: 0, y: 0, zoom: 1 }, 1000, 0, 0).zoom, MAP_MAX_ZOOM)
+      assert.equal(zoomAt({ x: 0, y: 0, zoom: 1 }, 0.0001, 0, 0).zoom, MAP_MIN_ZOOM)
+      assert.deepEqual(worldRect({ x: -100, y: -50, zoom: 2 }, 400, 200), { x: 50, y: 25, width: 200, height: 100 })
+
+      // Only visible cards/edges are returned (virtualization)
+      const vis = visibleInRect(down, { x: n(t1.id).x + 10, y: n(t1.id).y - 5, width: MAP_CARD_WIDTH - 20, height: 20 })
+      assert.deepEqual(vis.nodes.map((x) => x.id), [t1.id])
+      assert.ok(vis.edges.some((e) => e.to === t1.id))
+      assert.equal(visibleInRect(down, { x: -1e6, y: -1e6, width: 10, height: 10 }).nodes.length, 0)
+      assert.equal(visibleInRect(down, down.bounds).nodes.length, down.nodes.length)
+
+      // Hundreds of items lay out quickly, and only a screenful is drawn
+      const big = r.createTask({ title: 'Big' })
+      const bp = r.createTask({ parentId: big.id, title: 'Big project' })
+      for (let i = 0; i < 20; i++) {
+        const bm = r.createTask({ parentId: bp.id, title: `BM${i}` })
+        for (let j = 0; j < 25; j++) r.createTask({ parentId: bm.id, title: `BT${i}.${j}` })
+      }
+      const bigTree = r.getTree({ view: 'active' })
+      const started = performance.now()
+      const bigMap = buildMap(bigTree, { layout: 'right' })
+      const took = performance.now() - started
+      assert.ok(bigMap.nodes.length > 500)
+      assert.ok(took < 500, `layout of ${bigMap.nodes.length} items took ${took.toFixed(0)} ms`)
+      const screen = visibleInRect(bigMap, worldRect({ x: 0, y: 0, zoom: 1 }, 1600, 900))
+      assert.ok(screen.nodes.length < 60, 'only what fits on screen is drawn')
+    } finally {
+      mdb.close()
     }
   }
 
