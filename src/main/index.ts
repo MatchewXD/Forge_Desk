@@ -20,7 +20,13 @@ import {
   type UpdateIdeaInput,
   TimeRepository,
   parseClockifyFile,
+  fetchClockifyHistory,
+  verifyClockifyKey,
+  checkClockifyKey,
+  CLOCKIFY_CREDENTIAL_TARGET,
   type ClockifyEntry,
+  type TimeCategoryInput,
+  type TimerStartInput,
   type ClockifyMapping,
   type TimeEntryFilter,
   type TimeEntryInput,
@@ -97,6 +103,8 @@ let summarizer: WatchSummarizer
 // The Anthropic API key lives in Windows Credential Manager; it's read once and kept only in this
 // process's memory (undefined = not read yet). It never goes to the renderer, the DB or a log.
 let keyStore: ApiKeyStore
+/** The Clockify API key (Forge #182): Windows Credential Manager only; read when an API import runs. */
+let clockifyKeys: ApiKeyStore
 let apiKey: string | null | undefined
 let hasYtDlp = false
 
@@ -364,6 +372,32 @@ function registerIpc(dbPath: string): void {
     pendingClockify = parsed.entries
     return time.previewClockify(basename(res.filePaths[0]), parsed.entries, parsed.warnings.slice(0, 20))
   })
+  handle(CHANNELS.timeStartFree, (input: TimerStartInput) => time.start(input))
+  handle(CHANNELS.timeCategories, () => time.listCategories())
+  handle(CHANNELS.timeCreateCategory, (input: { client?: string; name: string; taskId?: number | null }) => time.createCategory(input))
+  handle(CHANNELS.timeUpdateCategory, (id: number, patch: TimeCategoryInput) => time.updateCategory(id, patch))
+  handle(CHANNELS.timeDeleteCategory, (id: number) => time.deleteCategory(id))
+  handle(CHANNELS.timeLifetime, () => time.getLifetime())
+  handle(CHANNELS.timeClockifyKeyStatus, async () => ({ hasKey: (await clockifyKeys.get()) !== null }))
+  // The key only travels renderer -> main; it is verified, saved to Credential Manager, never sent back.
+  handle(CHANNELS.timeSetClockifyKey, async (raw: string) => {
+    const key = checkClockifyKey(raw)
+    const user = await verifyClockifyKey(key)
+    await clockifyKeys.set(key)
+    return { hasKey: true, user }
+  })
+  handle(CHANNELS.timeRemoveClockifyKey, async () => {
+    await clockifyKeys.delete()
+    return { hasKey: false }
+  })
+  handle(CHANNELS.timeFetchClockifyApi, async () => {
+    const key = await clockifyKeys.get()
+    if (!key) throw new Error('Save your Clockify API key first')
+    const res = await fetchClockifyHistory(key)
+    if (res.entries.length === 0) throw new Error(`No finished time entries found in Clockify. ${res.warnings.slice(0, 3).join('; ')}`)
+    pendingClockify = res.entries
+    return time.previewClockify(res.source, res.entries, res.warnings.slice(0, 20))
+  })
   handle(CHANNELS.timeImportClockify, (mapping: ClockifyMapping) => {
     if (!pendingClockify) throw new Error('Pick the Clockify file again')
     const result = time.importClockify(pendingClockify, mapping)
@@ -594,6 +628,7 @@ app.whenReady().then(() => {
     ideas
   })
   keyStore = new WindowsCredentialStore()
+  clockifyKeys = new WindowsCredentialStore(CLOCKIFY_CREDENTIAL_TARGET, 'Clockify API key for the Forge Desk time import')
   summarizer = new WatchSummarizer({
     repo: watch,
     getClient: async () => {

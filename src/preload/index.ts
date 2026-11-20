@@ -189,7 +189,17 @@ const api: ForgeApi = {
     createWorkType: (input) => call(CHANNELS.timeCreateWorkType, input),
     updateWorkType: (id, patch) => call(CHANNELS.timeUpdateWorkType, id, patch),
     deleteWorkType: (id) => call(CHANNELS.timeDeleteWorkType, id),
-    moveWorkType: (id, index) => call(CHANNELS.timeMoveWorkType, id, index)
+    moveWorkType: (id, index) => call(CHANNELS.timeMoveWorkType, id, index),
+    startFree: (input) => call(CHANNELS.timeStartFree, input),
+    categories: () => call(CHANNELS.timeCategories),
+    createCategory: (input) => call(CHANNELS.timeCreateCategory, input),
+    updateCategory: (id, patch) => call(CHANNELS.timeUpdateCategory, id, patch),
+    deleteCategory: (id) => call(CHANNELS.timeDeleteCategory, id),
+    lifetime: () => call(CHANNELS.timeLifetime),
+    clockifyKeyStatus: () => call(CHANNELS.timeClockifyKeyStatus),
+    setClockifyKey: (key) => call(CHANNELS.timeSetClockifyKey, key),
+    removeClockifyKey: () => call(CHANNELS.timeRemoveClockifyKey),
+    fetchClockifyApi: () => call(CHANNELS.timeFetchClockifyApi)
   }
 }
 

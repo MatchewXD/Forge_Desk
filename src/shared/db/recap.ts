@@ -111,7 +111,11 @@ export interface RecapTime {
 }
 
 /** A week's time entry; `workType` is the effective one (TimeRepository.listEntries fills it in). */
-export type RecapTimeEntry = TimeEntry & { workType?: WorkTypeRef | null }
+/**
+ * itemId = the item the time counts for (the entry's own, else its category's linked item; defaults
+ * to taskId); title = the label for time on no item ("Clockify: …", "(deleted item)").
+ */
+export type RecapTimeEntry = TimeEntry & { workType?: WorkTypeRef | null; itemId?: number | null; title?: string }
 
 export interface WeeklyRecap {
   /** Monday (YYYY-MM-DD) */
@@ -282,11 +286,12 @@ function weekTime(entries: RecapTimeEntry[], info: Map<number, { node: TaskNode;
   let total = 0
   for (const e of entries) {
     total += e.seconds
-    const i = e.taskId !== null ? info.get(e.taskId) : undefined
+    const itemId = e.itemId !== undefined ? e.itemId : e.taskId
+    const i = itemId !== null ? info.get(itemId) : undefined
     const chain = i ? [...i.ancestors, i.node] : []
     const project = chain.find((n) => n.level === 'project')
     const milestone = chain.find((n) => n.level === 'milestone')
-    const title = project ? project.title : e.importProject ? `Clockify: ${e.importProject}` : '(deleted item)'
+    const title = project ? project.title : (e.title ?? (e.importProject ? 'Clockify: ' + e.importProject : '(deleted item)'))
     const key = project ? `p${project.id}` : title
     let p = projects.get(key)
     if (!p) {

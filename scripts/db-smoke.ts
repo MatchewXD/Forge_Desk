@@ -483,7 +483,7 @@ try {
   // those branches (its user_version, only that branch's schema); every shape must upgrade to the full
   // schema, keep its data, and run each seed at most once.
   {
-    assert.equal(SCHEMA_VERSION, 15)
+    assert.equal(SCHEMA_VERSION, 16)
     const tableExists = (d: DatabaseSync, name: string): boolean =>
       d.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name) !== undefined
     const columnExists = (d: DatabaseSync, table: string, col: string): boolean =>
@@ -502,12 +502,14 @@ try {
       { name: 'v9 Idea Vault (#164)', version: 9, apply: [...base, 12] },
       { name: 'v9 time tracking (#165)', version: 9, apply: [...base, 13] },
       { name: 'v10 Watch List summaries (#166, on top of Patreon)', version: 10, apply: [...base, 10, 14] },
-      { name: 'v14 main before work types (#178)', version: 14, apply: [...base, 9, 10, 11, 12, 13, 14] }
+      { name: 'v14 main before work types (#178)', version: 14, apply: [...base, 9, 10, 11, 12, 13, 14] },
+      { name: 'v15 work types (#178), with Clockify imports', version: 15, apply: [...base, 9, 10, 11, 12, 13, 14, 15] }
     ]
     const tables = [
       'app_settings', 'asset_roots', 'assets', 'asset_tags', 'watch_channels', 'watch_videos',
       'email_messages', 'email_category_messages', 'email_categories', 'email_sync', 'countdowns',
-      'ideas', 'idea_tags', 'idea_images', 'time_entries', 'watch_summaries', 'watch_api_usage', 'work_types'
+      'ideas', 'idea_tags', 'idea_images', 'time_entries', 'watch_summaries', 'watch_api_usage', 'work_types',
+      'time_categories'
     ]
     for (const v of variants) {
       const p = join(dir, `variant-${v.version}-${v.apply.join('-')}.db`)
@@ -524,6 +526,15 @@ try {
         raw.exec("INSERT INTO time_entries (task_id, started_at, ended_at, created_at, updated_at) VALUES (2, '2026-11-19T10:00:00.000Z', '2026-11-19T11:00:00.000Z', 'x', 'x')")
       }
       if (v.apply.includes(14)) raw.exec("UPDATE watch_channels SET mode = 'summarize'")
+      if (v.version === 15) {
+        // Two Clockify entries of one client › project: migration 16 gives them one category.
+        for (const h of ['12', '13']) {
+          raw.exec(
+            `INSERT INTO time_entries (task_id, started_at, ended_at, source, import_project, import_client, import_key, created_at, updated_at)
+             VALUES (NULL, '2026-11-18T${h}:00:00.000Z', '2026-11-18T${h}:30:00.000Z', 'clockify', 'Arc Raiders: DPS Guide', 'MatchewXD Game Guides', 'k${h}', 'x', 'x')`
+          )
+        }
+      }
       raw.close()
 
       for (let open = 0; open < 2; open++) {
@@ -554,7 +565,18 @@ try {
           assert.deepEqual(cds.map((c) => [c.title, c.root_id]), v.apply.includes(11) ? [] : [['Go Public', 2]], `${v.name}: countdown seed`)
           assert.equal((d.prepare('SELECT count(*) AS n FROM email_sync').get() as { n: number }).n, 1, `${v.name}: email_sync row`)
           assert.equal((d.prepare('SELECT count(*) AS n FROM ideas').get() as { n: number }).n, v.apply.includes(12) ? 1 : 0, v.name)
-          assert.equal((d.prepare('SELECT count(*) AS n FROM time_entries').get() as { n: number }).n, v.apply.includes(13) ? 1 : 0, v.name)
+          assert.equal(
+            (d.prepare('SELECT count(*) AS n FROM time_entries').get() as { n: number }).n,
+            (v.apply.includes(13) ? 1 : 0) + (v.version === 15 ? 2 : 0),
+            v.name
+          )
+          assert.ok(columnExists(d, 'time_entries', 'category_id') && columnExists(d, 'time_entries', 'billable'), v.name)
+          if (v.version === 15) {
+            const cats = d.prepare('SELECT id, client, name, source FROM time_categories').all() as { id: number; client: string; name: string; source: string }[]
+            assert.deepEqual(cats.map((c) => [c.client, c.name, c.source]), [['MatchewXD Game Guides', 'Arc Raiders: DPS Guide', 'clockify']], v.name)
+            const linked = d.prepare('SELECT count(*) AS n FROM time_entries WHERE category_id = ?').get(cats[0].id) as { n: number }
+            assert.equal(linked.n, 2, `${v.name}: Clockify entries get their category`)
+          }
           assert.equal(d.prepare('PRAGMA foreign_keys').get()!.foreign_keys, 1)
           assert.deepEqual(d.prepare('PRAGMA foreign_key_check').all(), [], v.name)
           // every feature's repository works on the upgraded DB

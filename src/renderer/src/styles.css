@@ -4817,3 +4817,146 @@ a.brief-line-link:hover {
   white-space: pre-wrap;
   word-break: break-word;
 }
+
+/* ---- Forge #182: free-text timer, time categories, lifetime cards ---- */
+.free-timer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 0 32px 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+}
+.free-timer-note {
+  flex: 1 1 260px;
+  min-width: 0;
+}
+.free-timer select {
+  max-width: 280px;
+}
+.timer-badge-sub {
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.link-card {
+  max-width: 560px;
+  margin: 12px 0 20px;
+  padding: 16px 18px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+  background: var(--surface);
+}
+.link-card h3 {
+  margin: 4px 0 2px;
+  font-size: 18px;
+}
+.link-card .field select {
+  width: 100%;
+}
+.category-group {
+  margin-top: 16px;
+}
+.category-client {
+  margin: 0 0 6px;
+  font-size: 14px;
+}
+.category-rename {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.lifetime-hero {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-width: 420px;
+  margin-bottom: 18px;
+}
+.lifetime-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+  gap: 14px;
+  margin-bottom: 22px;
+}
+.lifetime-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 14px 16px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: linear-gradient(160deg, var(--surface-2), var(--surface));
+}
+.lifetime-card.big {
+  border-color: rgba(240, 138, 60, 0.35);
+}
+.lifetime-card header {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+.lifetime-title {
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.lifetime-level {
+  font-size: 11px;
+  white-space: nowrap;
+}
+.lifetime-total {
+  font-size: 34px;
+  font-weight: 700;
+  line-height: 1.1;
+  color: var(--accent);
+  font-variant-numeric: tabular-nums;
+}
+.lifetime-breakdown {
+  margin: 0;
+  color: var(--text-2);
+  font-size: 13px;
+}
+.lifetime-card .time-row {
+  grid-template-columns: minmax(0, 1fr) 90px 56px;
+  padding: 3px 4px;
+}
+.lifetime-mark {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.lifetime-badge {
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 650;
+}
+.lifetime-mark-bar {
+  flex: 1;
+  height: 6px;
+  border-radius: 3px;
+  background: var(--surface-2);
+  overflow: hidden;
+}
+.lifetime-mark-bar span {
+  display: block;
+  height: 100%;
+  background: linear-gradient(90deg, var(--accent), var(--warning));
+}
+.lifetime-mark-next {
+  font-size: 11px;
+}
+@media (max-width: 700px) {
+  .free-timer {
+    margin: 0 16px 12px;
+  }
+}

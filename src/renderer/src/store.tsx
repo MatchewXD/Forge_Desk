@@ -14,6 +14,7 @@ import type {
   WatchList,
   WatchVideo,
   RunningTimer,
+  TimerStartInput,
   WeekTime
 } from '@shared/db/model.ts'
 import { addDays, toLocalDateString } from '@shared/db/dates.ts'
@@ -106,6 +107,8 @@ export interface ForgeData {
   weekTime: WeekTime | null
   /** Start a timer on an item (stops any other running timer) */
   startTimer: (taskId: number) => Promise<void>
+  /** Free-text timer: description + item, category or client › project (Forge #182); false on error */
+  startFreeTimer: (input: TimerStartInput) => Promise<boolean>
   stopTimer: () => Promise<void>
   /** Summary queue state (null until first load) */
   summarizer: WatchSummarizerStatus | null
@@ -376,6 +379,7 @@ export function useForgeData(): ForgeData {
     timer,
     weekTime,
     startTimer: async (taskId) => void (await run(() => api.time.start(taskId))),
+    startFreeTimer: async (input) => (await run(() => api.time.startFree(input))) !== null,
     stopTimer,
     watch,
     email,

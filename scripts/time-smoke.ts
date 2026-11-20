@@ -18,6 +18,11 @@ import {
   parseCsv,
   readXlsx,
   toLocalDateString,
+  categoryKey,
+  fetchClockifyHistory,
+  verifyClockifyKey,
+  lifetimeMark,
+  formatHours,
   CLOCKIFY_NO_PROJECT
 } from '../src/shared/db/index.ts'
 
@@ -275,17 +280,31 @@ try {
   assert.equal(preview.projects.find((p) => p.name === 'Game One')!.suggestedProjectId, project.id, 'same title suggested')
   assert.equal(preview.projects.find((p) => p.name === 'Old Client Work')!.suggestedProjectId, null)
   assert.equal(preview.from, '2026-11-03')
-  assert.throws(() => time.importClockify(parsed.entries, { 'Game One': ms.id }), /not a project/)
+  assert.equal(preview.projects.find((p) => p.name === 'Game One')!.key, categoryKey('Together Forge', 'Game One'))
+  assert.throws(
+    () => time.importClockify(parsed.entries, { [categoryKey('Together Forge', 'Game One')]: vision.id }),
+    /can't be tracked on a vision/
+  )
   const before = time.listEntries().length
-  const res = time.importClockify(parsed.entries, { 'Game One': project.id, Website: other.id, 'Old Client Work': null })
+  const res = time.importClockify(parsed.entries, {
+    [categoryKey('Together Forge', 'Game One')]: project.id,
+    [categoryKey('', 'Website')]: other.id,
+    [categoryKey('ACME', 'Old Client Work')]: null
+  })
   assert.deepEqual(res, { imported: 4, skipped: 0, matchedItems: 1, keptAsImported: 2 })
   assert.equal(time.listEntries().length, before + 4)
   const imported = time.listEntries({ from: '2026-11-03', to: '2026-11-05' })
   const movementImport = imported.find((e) => e.importProject === 'Game One')!
   assert.equal(movementImport.taskId, task.id, 'matched to the item by Clockify task name')
-  assert.equal(movementImport.note, 'Level design, part 2 [art]')
+  assert.equal(movementImport.note, 'Level design, part 2')
+  assert.equal(movementImport.tags, 'art')
+  assert.equal(movementImport.billable, false)
+  assert.equal(movementImport.category!.client, 'Together Forge')
   assert.equal(movementImport.source, 'clockify')
-  assert.equal(imported.find((e) => e.importProject === 'Website')!.taskId, other.id, 'no task name: on the project')
+  const websiteImport = imported.find((e) => e.importProject === 'Website')!
+  assert.equal(websiteImport.taskId, null, 'no task name: no item of its own')
+  assert.equal(websiteImport.itemId, other.id, '… but it counts for the item its category is linked to')
+  assert.equal(websiteImport.title, 'Website')
   const kept = imported.find((e) => e.importProject === 'Old Client Work')!
   assert.equal(kept.taskId, null)
   assert.equal(kept.title, 'Clockify: Old Client Work')
@@ -443,6 +462,213 @@ try {
     assert.equal(time.effectiveWorkType(copy.id)!.name, 'Video editing')
     assert.deepEqual(time.getReport(range).byWorkType.map((t) => t.name), ['Video editing', 'Writing'])
     assert.throws(() => time.deleteWorkType(WEB), /not found/)
+  }
+
+  // ---------- time categories, free-text timers, lifetime totals, Clockify API (Forge #182) ----------
+  {
+    const day = addDays(today, -3)
+    const tf = repo.createTask({ title: 'Together Forge' })
+    const site = repo.createTask({ parentId: tf.id, title: 'TF Website' })
+    const videos = repo.createTask({ parentId: tf.id, title: 'TF Videos' })
+    const wins = repo.createTask({ parentId: videos.id, title: 'How Together Forge Wins' })
+
+    // Free-text timer: a description plus an item or a client › project.
+    assert.throws(() => time.start({ note: 'Just words' }), /Pick an item or a client\/project/)
+    assert.throws(() => time.start({ categoryId: 9999 }), /Time category 9999 not found/)
+    const f1 = time.start({ client: 'Together Forge', project: 'Reviews', note: '  Reviewing new Forge Desk features ' }, at(day, '09:00'))
+    assert.equal(f1.entry.note, 'Reviewing new Forge Desk features')
+    assert.equal(f1.entry.taskId, null)
+    assert.equal(f1.entry.itemId, null)
+    assert.equal(f1.entry.category!.label, 'Together Forge › Reviews')
+    assert.equal(f1.entry.title, 'Together Forge › Reviews')
+    assert.equal(f1.task, null)
+    const reviewsId = f1.entry.categoryId!
+    // Same client › project (any case) and description: nothing changes.
+    assert.equal(time.start({ client: 'together forge', project: 'REVIEWS', note: 'Reviewing new Forge Desk features' }, at(day, '09:05')).entry.id, f1.entry.id)
+    assert.equal(time.start({ categoryId: reviewsId }, at(day, '09:06')).entry.id, f1.entry.id, 'no description = keep going')
+    // A new description starts a new entry (the first one stops at that instant).
+    const f2 = time.start({ categoryId: reviewsId, note: 'Writing feedback' }, at(day, '09:30'))
+    assert.notEqual(f2.entry.id, f1.entry.id)
+    assert.equal(time.getEntry(f1.entry.id)!.seconds, 30 * 60)
+    // An item with a description; the item again without one is a no-op; another description = new entry.
+    const f3 = time.start({ taskId: wins.id, note: 'Editing' }, at(day, '10:00'))
+    assert.equal(time.getEntry(f2.entry.id)!.seconds, 30 * 60)
+    assert.equal(time.start({ taskId: wins.id }, at(day, '10:10')).entry.id, f3.entry.id)
+    assert.equal(time.startTimer(wins.id, { now: at(day, '10:15') }).entry.id, f3.entry.id)
+    const f4 = time.start({ taskId: wins.id, note: 'Color grading' }, at(day, '11:00'))
+    assert.notEqual(f4.entry.id, f3.entry.id)
+    time.stopTimer(at(day, '11:30'))
+    // Item and category together: the item wins for roll-up, the category still groups it.
+    const both = time.addEntry({
+      taskId: wins.id,
+      categoryId: reviewsId,
+      startedAt: at(day, '12:00').toISOString(),
+      endedAt: at(day, '12:15').toISOString()
+    })
+    assert.equal(both.itemId, wins.id)
+    assert.equal(both.category!.id, reviewsId)
+
+    // Manual entries on a category only; an entry needs one or the other.
+    const catOnly = time.addEntry({ categoryId: reviewsId, startedAt: at(day, '13:00').toISOString(), endedAt: at(day, '14:00').toISOString(), note: 'Notes' })
+    assert.equal(catOnly.itemId, null)
+    assert.throws(
+      () => time.addEntry({ startedAt: at(day, '13:00').toISOString(), endedAt: at(day, '14:00').toISOString() }),
+      /needs an item or a client\/project/
+    )
+    assert.throws(() => time.updateEntry(f3.entry.id, { taskId: null }), /needs an item or a client\/project/)
+    assert.equal(time.updateEntry(both.id, { taskId: null }).itemId, null, 'a category is enough')
+    time.updateEntry(both.id, { taskId: wins.id })
+
+    // Categories: one per client › project (case-insensitive), renamable, linkable to any timer-level item.
+    const reviews = time.listCategories().find((c) => c.id === reviewsId)!
+    assert.deepEqual([reviews.client, reviews.name, reviews.source, reviews.entryCount, reviews.seconds / 60], ['Together Forge', 'Reviews', 'manual', 4, 30 + 30 + 15 + 60])
+    assert.equal(time.createCategory({ client: ' together  forge', name: 'reviews' }).id, reviewsId)
+    const spare = time.createCategory({ client: 'Together Forge', name: 'Spare' })
+    assert.throws(() => time.updateCategory(spare.id, { name: 'REVIEWS' }), /already a category/)
+    assert.throws(() => time.updateCategory(spare.id, { name: '  ' }), /needs a name/)
+    assert.throws(() => time.updateCategory(spare.id, { taskId: tf.id }), /can't be tracked on a vision/)
+    assert.throws(() => time.deleteCategory(reviewsId), /has 4 time entries/)
+    time.deleteCategory(spare.id)
+    assert.equal(time.getCategory(spare.id), null)
+
+    // Unlinked: the hours are in reports under the category's label, not on any item.
+    const range = { from: day, to: day }
+    const before = time.getReport(range)
+    assert.ok(before.rows.some((r) => r.taskId === null && r.title === 'Together Forge › Reviews' && r.seconds === 120 * 60))
+    // Linking rolls every entry of the category up to the item (and its parents).
+    const linked = time.updateCategory(reviewsId, { taskId: site.id })
+    assert.deepEqual([linked.taskId, linked.linkedTitle, linked.linkedPath], [site.id, 'TF Website', []])
+    const tnode = (nid: number): { trackedSeconds: number; ownTrackedSeconds: number } => {
+      const walk = (ns: ReturnType<typeof repo.getTree>): ReturnType<typeof repo.getTree>[number] | undefined => {
+        for (const n of ns) {
+          if (n.id === nid) return n
+          const f = walk(n.children)
+          if (f) return f
+        }
+      }
+      return walk(repo.getTree())!
+    }
+    assert.equal(tnode(site.id).trackedSeconds, 120 * 60, 'category-only entries count for the linked item')
+    assert.equal(tnode(wins.id).trackedSeconds, (60 + 30 + 15) * 60)
+    assert.equal(tnode(tf.id).trackedSeconds, (120 + 105) * 60, 'vision = website + videos')
+    assert.equal(time.listEntries({ taskId: site.id }).length, 3)
+    assert.equal(time.listEntries({ underId: tf.id }).length, 6)
+    assert.equal(time.listEntries({ categoryId: reviewsId }).length, 4)
+    const after = time.getReport(range)
+    assert.ok(!after.rows.some((r) => r.title === 'Together Forge › Reviews'))
+    assert.equal(after.rows.find((r) => r.taskId === site.id)!.seconds, 120 * 60)
+    assert.equal(after.totalSeconds, before.totalSeconds)
+
+    // CSV has the client, category, tags and billable columns.
+    const ccsv = parseCsv(time.reportCsv(range))
+    const h = ccsv[0]
+    assert.deepEqual(h.slice(-4), ['Client', 'Category', 'Tags', 'Billable'])
+    const notes = ccsv.find((l) => l[h.indexOf('Note')] === 'Notes')!
+    assert.deepEqual([notes[h.indexOf('Project')], notes[h.indexOf('Item')], notes[h.indexOf('Client')], notes[h.indexOf('Category')]], [
+      'TF Website',
+      'TF Website',
+      'Together Forge',
+      'Reviews'
+    ])
+
+    // Lifetime totals: vision › project › milestone, and Clockify client › project.
+    const life = time.getLifetime()
+    const tfLife = life.visions.find((v) => v.taskId === tf.id)!
+    assert.equal(tfLife.seconds, (120 + 105) * 60)
+    assert.deepEqual(tfLife.children.map((c) => [c.title, c.seconds / 60]), [['TF Website', 120], ['TF Videos', 105]])
+    assert.deepEqual(tfLife.children[1].children.map((c) => c.title), ['How Together Forge Wins'])
+    assert.equal(tfLife.entryCount, 6)
+    assert.equal(life.totalSeconds, time.listEntries().reduce((s, e) => s + e.seconds, 0))
+    const tfClient = life.clients.find((c) => c.client === 'Together Forge')!
+    assert.deepEqual(tfClient.projects.map((p) => p.name), ['Reviews', 'Game One'])
+    assert.equal(tfClient.projects[0].seconds, 135 * 60, 'client view counts every entry of the category')
+    assert.ok(life.unlinked.some((u) => u.title === 'Clockify: Old Client Work'))
+    assert.ok(life.firstAt !== null && life.firstAt <= tfLife.firstAt!)
+
+    // Rewarding marks
+    assert.deepEqual(lifetimeMark(0), { reached: null, next: 1, progress: 0 })
+    assert.deepEqual(lifetimeMark(132 * 3600), { reached: 100, next: 250, progress: 32 / 150 })
+    assert.equal(lifetimeMark(20000 * 3600).progress, 1)
+    assert.equal(formatHours(132.4 * 3600), '132h')
+    assert.equal(formatHours(12.34 * 3600), '12.3h')
+    assert.equal(formatHours(90 * 60), '1h 30m')
+
+    // Clockify categories from the import: the one-at-a-time linking screen suggests a same-titled item.
+    const oldCat = time.listCategories().find((c) => c.name === 'Old Client Work')!
+    assert.deepEqual([oldCat.client, oldCat.source, oldCat.taskId, oldCat.suggestedTaskId], ['ACME', 'clockify', null, null])
+    const acme = repo.createTask({ parentId: vision.id, title: 'Old Client Work' })
+    assert.equal(time.getCategory(oldCat.id)!.suggestedTaskId, acme.id)
+    time.updateCategory(oldCat.id, { taskId: acme.id })
+    const irep2 = time.getReport({ from: '2026-11-03', to: '2026-11-05' })
+    assert.equal(irep2.rows.find((r) => r.taskId === acme.id)!.seconds, 3600)
+    assert.ok(!irep2.rows.some((r) => r.title === 'Clockify: Old Client Work'))
+    // Re-importing keeps links that the mapping leaves out; the preview suggests the current link.
+    assert.equal(time.previewClockify('again', parsed.entries).projects.find((p) => p.name === 'Old Client Work')!.suggestedProjectId, acme.id)
+    time.importClockify(parsed.entries, {})
+    assert.equal(time.getCategory(oldCat.id)!.taskId, acme.id)
+
+    // Clockify API: full history over GET requests with the X-Api-Key header (fake fetch, no network).
+    const KEY = 'abcDEF1234567890abcdef12'
+    const calls: { url: string; init?: RequestInit }[] = []
+    const json = (body: unknown, status = 200): Response => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } })
+    const e1 = parsed.entries[0]
+    const fakeFetch = (async (url: string | URL, init?: RequestInit): Promise<Response> => {
+      const u = String(url)
+      calls.push({ url: u, init })
+      if ((init?.headers as Record<string, string>)['X-Api-Key'] !== KEY) return json({ message: 'nope' }, 401)
+      const path = u.replace('https://api.clockify.me/api/v1', '')
+      if (path === '/user') return json({ id: 'u1', name: 'Matt' })
+      if (path === '/workspaces') return json([{ id: 'w1', name: 'Mine' }])
+      if (path.startsWith('/workspaces/w1/projects')) return json([{ id: 'p9', name: 'Arc Raiders: DPS Guide', clientName: 'MatchewXD Game Guides' }])
+      if (path.startsWith('/workspaces/w1/tags')) return json([{ id: 't1', name: 'editing' }])
+      if (path.startsWith('/workspaces/w1/user/u1/time-entries')) {
+        return json([
+          // The same entry as the CSV row (hydrated): skipped as already imported.
+          {
+            id: 'a1',
+            description: e1.description,
+            billable: false,
+            project: { name: 'Game One', clientName: 'Together Forge' },
+            task: { name: 'Movement' },
+            tags: [{ name: 'art' }],
+            timeInterval: { start: e1.start.toISOString(), end: e1.end.toISOString() }
+          },
+          // Not hydrated: names come from the project and tag lists.
+          {
+            id: 'a2',
+            description: 'Recording',
+            billable: true,
+            projectId: 'p9',
+            tagIds: ['t1'],
+            timeInterval: { start: '2026-10-01T16:00:00Z', end: '2026-10-01T18:30:00Z' }
+          },
+          { id: 'a3', description: 'still running', timeInterval: { start: '2026-11-01T16:00:00Z', end: null } }
+        ])
+      }
+      return json({}, 404)
+    }) as typeof fetch
+    await assert.rejects(fetchClockifyHistory('not a key!', { fetch: fakeFetch }), /doesn't look like a Clockify API key/)
+    await assert.rejects(
+      fetchClockifyHistory('wrongKEY1234567890abcdef', { fetch: fakeFetch }),
+      (err: Error) => /refused the API key \(401\)/.test(err.message) && !err.message.includes('wrongKEY')
+    )
+    assert.equal(await verifyClockifyKey(KEY, { fetch: fakeFetch }), 'Matt')
+    calls.length = 0
+    const api = await fetchClockifyHistory(` ${KEY} `, { fetch: fakeFetch })
+    assert.ok(calls.every((c) => c.init?.method === 'GET' && !c.url.includes(KEY)), 'GET only, key never in a URL')
+    assert.equal(api.entries.length, 2)
+    assert.match(api.warnings.join(' '), /1 running timer skipped/)
+    assert.match(api.source, /Matt/)
+    const dps = api.entries[1]
+    assert.deepEqual([dps.client, dps.project, dps.tags, dps.billable, dps.description], ['MatchewXD Game Guides', 'Arc Raiders: DPS Guide', 'editing', true, 'Recording'])
+    const apiPreview = time.previewClockify(api.source, api.entries, api.warnings)
+    assert.equal(apiPreview.alreadyImported, 1, 'the same entry from the CSV is recognised')
+    assert.deepEqual(time.importClockify(api.entries, {}), { imported: 1, skipped: 1, matchedItems: 0, keptAsImported: 1 })
+    const dpsEntry = time.listEntries({ from: '2026-10-01', to: '2026-10-01' })[0]
+    assert.deepEqual([dpsEntry.seconds, dpsEntry.billable, dpsEntry.tags, dpsEntry.title], [9000, true, 'editing', 'Clockify: Arc Raiders: DPS Guide'])
+    const guides = time.getLifetime().clients.find((c) => c.client === 'MatchewXD Game Guides')!
+    assert.deepEqual(guides.projects.map((p) => [p.name, p.seconds / 3600]), [['Arc Raiders: DPS Guide', 2.5]])
+    assert.deepEqual(time.importClockify(api.entries, {}), { imported: 0, skipped: 2, matchedItems: 0, keptAsImported: 0 }, 're-runnable')
   }
 
   db.close()

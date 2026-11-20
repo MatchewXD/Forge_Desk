@@ -69,17 +69,21 @@ export function TimerBadge(props: { onOpen: (taskId: number) => void; onFocus: (
   const t = forge.timer
   if (!t) return null
   const where = t.entry.path.join(' › ')
+  const itemId = t.entry.itemId
+  // A free-text timer shows its description first, then where the time goes.
+  const name = t.entry.note || t.entry.title
   return (
     <div className="timer-badge" role="timer" aria-label={`Timer running on ${t.entry.title}`}>
       <button
         type="button"
         className="timer-badge-title"
-        title={where ? `${where} › ${t.entry.title}` : t.entry.title}
-        onClick={() => t.entry.taskId !== null && props.onOpen(t.entry.taskId)}
+        title={[where ? `${where} › ${t.entry.title}` : t.entry.title, t.entry.note].filter(Boolean).join(' · ')}
+        onClick={() => itemId !== null && props.onOpen(itemId)}
       >
         <span className="timer-dot" aria-hidden />
-        <span className="timer-badge-name">{t.entry.title}</span>
+        <span className="timer-badge-name">{name}</span>
       </button>
+      {t.entry.note && <div className="timer-badge-sub muted">{t.entry.title}</div>}
       <div className="timer-badge-row">
         <span className="timer-clock">{formatClock(elapsed)}</span>
         <span className="spacer" />
