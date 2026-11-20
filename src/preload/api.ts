@@ -87,6 +87,7 @@ import type {
   UpdateCountdownInput
 } from '../shared/db/countdown.ts'
 import type { UpNextList, UpNextSuggestion } from '../shared/db/up-next.ts'
+import type { NowState } from '../shared/db/now.ts'
 
 /** The summary queue's state (main process only; mirrors SummarizerProgress in watch-summarizer.ts). */
 export interface WatchSummarizerStatus {
@@ -177,6 +178,24 @@ export interface ForgeApi {
     remove(id: number): Promise<UpNextList>
     /** Planning helper candidates (never changes the list) */
     suggestions(today?: string): Promise<UpNextSuggestion[]>
+  }
+  /** The Now page (Forge #181): rules in NowRepository */
+  now: {
+    /** The page's state (catches up with changes made elsewhere while a session runs) */
+    get(): Promise<NowState>
+    /** Get started: begin a work session */
+    start(): Promise<NowState>
+    /** Done → Next (cascade = also its open sub-items) */
+    complete(cascade?: boolean): Promise<NowState>
+    /** Skip for now: Now moves to the end of the list */
+    skip(): Promise<NowState>
+    /** Back: undo the last Done or Skip */
+    back(): Promise<NowState>
+    pause(): Promise<NowState>
+    resume(): Promise<NowState>
+    stop(): Promise<NowState>
+    dismissSummary(): Promise<NowState>
+    setAutoTimer(on: boolean): Promise<NowState>
   }
   /** Watch (Watch List) or Summarize (Read list) */
   setWatchChannelMode(channelId: string, mode: WatchChannelMode): Promise<WatchChannel>
@@ -393,6 +412,16 @@ export const CHANNELS = {
   upNextAdd: 'upNext:add',
   upNextRemove: 'upNext:remove',
   upNextSuggestions: 'upNext:suggestions',
+  nowGet: 'now:get',
+  nowStart: 'now:start',
+  nowComplete: 'now:complete',
+  nowSkip: 'now:skip',
+  nowBack: 'now:back',
+  nowPause: 'now:pause',
+  nowResume: 'now:resume',
+  nowStop: 'now:stop',
+  nowDismissSummary: 'now:dismissSummary',
+  nowSetAutoTimer: 'now:setAutoTimer',
   setWatchChannelMode: 'watch:setMode',
   getWatchSummarizer: 'watch:summarizer',
   setAnthropicKey: 'watch:setApiKey',

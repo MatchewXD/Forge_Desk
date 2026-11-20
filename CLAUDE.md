@@ -52,6 +52,8 @@ src/
     countdown-repository.ts  CountdownRepository: countdowns table reads/writes and rules, statuses from the full tree
     up-next.ts      Up Next types, planning-helper suggestions, Tasks-page Focus/collapse helpers. Renderer-safe.
     up-next-repository.ts  UpNextRepository: the ordered `up_next` list (get/set/add/remove) + suggestions
+    now.ts          Now page types (state, session, summary, undo), app_settings keys, summary text. Renderer-safe.
+    now-repository.ts  NowRepository: Done → Next, Skip, Back, work sessions, the timer following Now
     schema.ts       Migrations, keyed off PRAGMA user_version
     connection.ts   openDatabase(), defaultDbPath() (WAL + busy_timeout for multi-process use)
     repository.ts   TaskRepository: all reads/writes and business rules
@@ -120,14 +122,14 @@ src/
     service.ts      BriefService: builds the cards, last visit in app_settings (`brief.lastSeenAt`)
     index.ts        Public entry point (Node-only)
   mcp/server.ts     MCP server (stdio). Thin wrappers over TaskRepository / AssetRepository / WatchRepository /
-                    CountdownRepository / UpNextRepository / IdeaRepository / TimeRepository / WebsiteTaskboardService /
+                    CountdownRepository / UpNextRepository / NowRepository / IdeaRepository / TimeRepository / WebsiteTaskboardService /
                     CalendarService / EmailService / MoneyService / BriefService (tool list below;
                     get_money_summary only if enabled)
   main/             Electron main process: window, IPC handlers -> repositories, external-change watcher,
                     Watch List feed timer, email sync timer, Money IPC + auto-refresh timer; assets.ts =
                     forge-asset:// protocol, thumbnail cache, asset file watcher, asset IPC
   preload/          contextBridge exposing a typed `window.forge` API
-  renderer/         React UI (sidebar with pinned pages + More, Brief (landing page), Up Next, Tasks tree, Today screen, Board, Timeline, Completed archive, AI Assets,
+  renderer/         React UI (sidebar with pinned pages + More, Now, Brief (landing page), Up Next, Tasks tree, Today screen, Board, Timeline, Completed archive, AI Assets,
                     Website page, Watch List, Email, Money, Review page, Recap, Countdown, Idea Vault, Time page, focus mode, Settings (calendars), detail panel)
 scripts/            Node scripts run directly with Node's type stripping: tests (*-smoke.ts), queue.ts
                     (the /work-queue runner), install-commands.ts, make-icon.py
@@ -146,9 +148,9 @@ electron-builder.yml  Windows installer config (NSIS, per-user) — `npm run dis
 ## Conventions
 
 - **Runtime npm dependencies of the main process must be bundled** (the installer ships no `node_modules`): `@anthropic-ai/sdk` is listed in `electron.vite.config.ts` › `main.build.externalizeDeps.exclude`. Add any new one there too.
-- **All business rules live in `TaskRepository`** (assets: `AssetRepository`; Watch List: `WatchRepository`; countdowns: `CountdownRepository`; Up Next: `UpNextRepository`; Idea Vault: `IdeaRepository`; time tracking: `TimeRepository`), never in IPC handlers or UI. The app and the MCP server must behave identically, so anything both need goes in `src/shared/db`.
+- **All business rules live in `TaskRepository`** (assets: `AssetRepository`; Watch List: `WatchRepository`; countdowns: `CountdownRepository`; Up Next: `UpNextRepository`; Now page: `NowRepository`; Idea Vault: `IdeaRepository`; time tracking: `TimeRepository`), never in IPC handlers or UI. The app and the MCP server must behave identically, so anything both need goes in `src/shared/db`.
 - `src/shared/db` uses only erasable TypeScript (no enums, no parameter properties, no namespaces) and `.ts` extensions on relative imports, so it runs directly under `node` with type stripping as well as through Vite.
-- The renderer may import **only** `db/model.ts`, `db/dates.ts`, `db/board.ts`, `db/timeline.ts`, `db/nav.ts`, `db/recap.ts`, `db/countdown.ts`, `db/up-next.ts`, `db/markdown.ts`, `website/model.ts`, `email/model.ts`, `email/sanitize.ts`, `money/model.ts`, `review/model.ts`, `update/model.ts`, `update/version.ts` and `brief/model.ts` from shared (types/pure helpers; each must also be listed in `tsconfig.web.json`). Never import an `index.ts`, `repository.ts`, `assets.ts` or `service.ts`, or anything in `shared/calendar`, into renderer code.
+- The renderer may import **only** `db/model.ts`, `db/dates.ts`, `db/board.ts`, `db/timeline.ts`, `db/nav.ts`, `db/recap.ts`, `db/countdown.ts`, `db/up-next.ts`, `db/now.ts`, `db/markdown.ts`, `website/model.ts`, `email/model.ts`, `email/sanitize.ts`, `money/model.ts`, `review/model.ts`, `update/model.ts`, `update/version.ts` and `brief/model.ts` from shared (types/pure helpers; each must also be listed in `tsconfig.web.json`). Never import an `index.ts`, `repository.ts`, `assets.ts` or `service.ts`, or anything in `shared/calendar`, into renderer code.
 - Calendar rules live in `CalendarService` (`src/shared/calendar`), the calendar counterpart of `TaskRepository`; the main process and the MCP server only wrap it.
 - `src/shared/website` and `src/shared/brief` follow the same erasable-TypeScript / `.ts`-import rules. The website module is **strictly read-only** towards the site: GET requests to `/rest/v1/` only, `apikey` header only (no Bearer), and only a public anon / `sb_publishable_` key is accepted.
 - `src/shared/email` follows the same rules and is **strictly read-only** towards Gmail: `ImapClient.command()` runs `assertReadOnly()` on every command (only CAPABILITY / LOGIN / LIST / EXAMINE / UID SEARCH / UID FETCH with `BODY.PEEK` / NOOP / LOGOUT; never SELECT, STORE, COPY, MOVE, EXPUNGE, APPEND, CREATE, DELETE, RENAME, CLOSE, non-PEEK `BODY[]` or `RFC822`). The address + app password live only in the DPAPI file, never in the DB, logs, errors or (after saving) the renderer.
@@ -247,7 +249,8 @@ Tools (thin wrappers over `TaskRepository` — no logic of their own; tool args 
 - `get_watch_list` — Watch List: unwatched videos (newest first), the Read list (`toRead`: Summarize channels' videos with a short summary: status, tldr, keyPoints, durationSeconds, plus moments unless `include_descriptions: false`), recently watched / read, followed channels (with `mode`), `summaries` (model, cap, spending); `include_descriptions: false` for a short answer
 - `mark_watched` — `video_ids` → watched (`unwatched: true` puts them back)
 - `get_calendar_events` — Matt's calendar occurrences between `from` and `to` (default today + 6 days), see "Calendar" below
-- `get_up_next` — the Up Next list in order (`now` = items[0]) with paths; `include_suggestions: true` adds planning candidates with their reasons
+- `get_up_next` — the Up Next list in order with paths: `now` (= items[0], the Now page's card), `next`, `remaining`, `session` (the Now page's work session, null in plan mode), `lastSessionSummary`, `autoTimer`; `include_suggestions: true` adds planning candidates with their reasons
+- `complete_current` — Done → Next in one step ("I'm done, what's next?"): completes Now (optional `cascade`), stops its timer, returns `completed` plus the same fields as `get_up_next` (the new Now); in a running session the next item's timer starts. Refused when Up Next is empty
 - `set_up_next` — replace the list with ordered `ids` (empty clears it); `add_to_up_next` — `id`, optional `position` (0 = Now, default the end; moves it if already there); `remove_from_up_next` — `id`
 - `get_countdowns` — every countdown with readiness %, per-part breakdown, next items, target date and `daysLeft`
 - `set_countdown` — with `id`: update title / target_date (null clears) / root_id, or `delete: true`; without `id`: create one tracking `root_id`
@@ -393,7 +396,7 @@ Sidebar **Money** page: Matt's **personal** accounts (Wells Fargo checking, BECU
 
 ### Sidebar: pinned pages + "More" (done)
 The sidebar shows only **pinned** pages; the rest sit in a collapsible **More** section below them (`components/Sidebar.tsx`, model in `src/shared/db/nav.ts`, covered in `test:db`).
-- **Adding a page:** add it to `NAV` in `Sidebar.tsx`. It goes under More unless it has `pinned: true` (or `pinned: { unlessPage: 'x' }` = pinned until page `x` exists). Defaults: Brief, Up Next, Tasks, Review, Board (Today is pinned only when there is no Brief page); everything else is under More.
+- **Adding a page:** add it to `NAV` in `Sidebar.tsx`. It goes under More unless it has `pinned: true` (or `pinned: { unlessPage: 'x' }` = pinned until page `x` exists). Defaults: Now, Brief, Up Next, Tasks, Review, Board (Today is pinned only when there is no Brief page); everything else is under More. A default-pinned page with `top: true` (Now) that saved prefs have never seen is put at the **top** of the pinned list instead of the end.
 - **Pin / unpin:** hover pin icon on any row, or right-click › Pin / Unpin (pinned rows also get Move up / Move down). **Reorder:** drag pinned rows; dragging a More row into the pinned list pins it there, dragging a pinned row onto More unpins it.
 - **Saved** in localStorage as `forge:nav` = `{ pinned: [ids in order], known: [every page id at save time] }` (only written once the user changes something; until then defaults apply). `resolveNav()` keeps the saved order, drops ids of removed pages, and gives pages not in `known` their default (default-pinned ones are appended). More's open/closed state is `forge:navMoreOpen`.
 - **Badges** are passed from `App.tsx` as `badges: { [view]: NavBadge[] }` (`count`, `title`, `tone`, `alert`) and show on rows in either section. The More button shows a dot while collapsed if any page under More has a badge with `alert` and a count > 0 (`moreHasAlert()`); the Completed count is not an alert. If the open page is under More and More is collapsed, the More button is highlighted.
@@ -447,6 +450,15 @@ Pick a handful of items once, then just follow the list instead of re-reading th
 - **Plan** (page button): `UpNextRepository.suggestions()` / `buildUpNextSuggestions()` — in progress (milestones/tasks/micro-tasks, not Claude Code's), overdue, due today, today's daily-minimum items, due within `UP_NEXT_DUE_SOON_DAYS` (3) days, Claude Code items in review; each once with all its reasons, most pressing first, minus done items and what's already listed. Matt ticks what he wants; "Add N to Up Next" appends them. Nothing is added automatically.
 - **Tasks page calm mode:** expanded/collapsed branches are remembered between sessions (`forge:expanded`); **Collapse to milestones** (`expandedToMilestones()`: opens visions + projects only); **Focus** toggle (`forge:tasksFocus`) shows only branches containing Up Next items (`upNextBranchIds()` + `filterTree()`: the items, their ancestors and their subtrees) and opens the paths to them.
 - **MCP:** `get_up_next` (+ `include_suggestions`), `set_up_next`, `add_to_up_next`, `remove_from_up_next`. Covered in `test:db` (rules, auto-advance, suggestions, tree helpers) and `test:mcp`.
+
+### Now page — one current-task card with Done → Next (Forge #181)
+Sidebar **Now** page (`views/NowView.tsx`, pinned at the very top): only Up Next's first item, as one big calm card (level, path, title, deadline, live timer), so the order is decided once and then Matt just works. Rules in `NowRepository` (`src/shared/db/now-repository.ts`), types in `now.ts`; state lives in `app_settings` (`now.session`, `now.autoTimer`, `now.undo`, `now.lastSummary`), so the app and the MCP server share it.
+- **Plan mode** (no session): the list in order with ↑ / ↓ / ×, "Add from suggestions" (the Up Next page's `PlanPanel`), "Edit in Up Next", and a big **Get started**. Empty list: "Nothing planned. Plan with Claude or pick from suggestions."
+- **Work mode** (`start()`): **Done → Next** (big button, card click, Enter/Space) = `completeCurrent()`: completes Now (a parent with open sub-items asks, then cascades), stops its timer, records it in the session and shows the next one. Small: **Skip for now** (S; moves Now to the end of the list), **Back** (B; undoes the last Done — reopens it — or Skip, making it Now again; a recurring item's logged occurrence stays logged), Open in Tasks, and a one-line peek ("Then: …" / "This is the last one."). Header: **Pause / Resume** (P; pause stops the timer and keeps the place, paused time doesn't count) and **Stop session**.
+- **Timer follows Now** (setting `now.autoTimer`, on by default; toggle in the header): in a running, unpaused session the item that becomes Now gets the timer (not visions); Done stops it. Without a session nothing starts a timer, and Skip leaves a hand-started timer alone.
+- **Session end:** when the list runs out (`finished`) or on Stop (`stopped`), the summary ("You finished 7 tasks in 3h 12m", `nowSummaryText()`, plus the items) shows until dismissed. Unfinished items stay at the top of Up Next. Back right after the last Done reopens it and resumes the session (the gap counts as a pause).
+- **Changes made elsewhere** (tree checkbox, MCP `complete_task`, reordering): `sync()` catches a running session up — counts the old Now as done if it was completed, moves the timer to the new Now only if it was on the old one or nothing runs, ends the session if the list is empty. The renderer's refresh calls it first (`now:get`); MCP `complete_current` calls it before completing.
+- **MCP:** `complete_current`; `get_up_next` returns `now` / `next` / `remaining` / `session`. Covered in `test:db` (plan mode, sessions, timer, pause, skip/back, sync, summary, recurring, visions) and `test:mcp`.
 
 ### Countdowns (done)
 A launch tracker, built for Together Forge going public and reusable for other countdowns (e.g. a Tether demo).

@@ -12,6 +12,11 @@ export interface NavPageDef {
    * is pinned until a Brief page is added). Omitted = under "More".
    */
   pinned?: boolean | { unlessPage: string }
+  /**
+   * A default-pinned page that is new to saved prefs goes to the top of the pinned list instead of the
+   * end (e.g. the Now page, Forge #181). Only affects pages the prefs have never seen.
+   */
+  top?: boolean
 }
 
 export interface NavPrefs {
@@ -53,7 +58,7 @@ export function parseNavPrefs(raw: unknown): NavPrefs | null {
 /**
  * Split the pages into pinned and "More". Without prefs, the defaults apply. With prefs: the saved
  * pinned order is kept (ids of pages that no longer exist are dropped), and pages the prefs have never
- * seen are added to the end of the pinned list if they are pinned by default.
+ * seen are added to the end of the pinned list if they are pinned by default (the top, with `top`).
  */
 export function resolveNav(pages: readonly NavPageDef[], prefs: NavPrefs | null): NavLayout {
   const ids = pages.map((p) => p.id)
@@ -65,9 +70,11 @@ export function resolveNav(pages: readonly NavPageDef[], prefs: NavPrefs | null)
     const known = new Set(prefs.known)
     pinned = []
     for (const id of prefs.pinned) if (exists.has(id) && !pinned.includes(id)) pinned.push(id)
+    const top: string[] = []
     for (const p of pages) {
-      if (!known.has(p.id) && !pinned.includes(p.id) && isDefaultPinned(p, pages)) pinned.push(p.id)
+      if (!known.has(p.id) && !pinned.includes(p.id) && isDefaultPinned(p, pages)) (p.top ? top : pinned).push(p.id)
     }
+    pinned = [...top, ...pinned]
   }
   const pinnedSet = new Set(pinned)
   return { pinned, more: ids.filter((id) => !pinnedSet.has(id)) }

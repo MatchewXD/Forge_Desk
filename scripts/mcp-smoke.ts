@@ -104,6 +104,7 @@ try {
     'add_idea',
     'add_note',
     'add_to_up_next',
+    'complete_current',
     'complete_task',
     'create_task',
     'get_brief',
@@ -416,7 +417,7 @@ try {
     const a = await call('create_task', { title: 'UN a', parent_id: ms1.id })
     const b = await call('create_task', { title: 'UN b', parent_id: ms1.id, status: 'in_progress' })
     const c = await call('create_task', { title: 'UN c', parent_id: ms1.id })
-    assert.deepEqual(await call('get_up_next'), { now: null, items: [] })
+    assert.deepEqual(await call('get_up_next'), { now: null, next: null, remaining: 0, session: null, lastSessionSummary: null, autoTimer: true, items: [] })
     let un = await call('set_up_next', { ids: [a.id, c.id] })
     assert.deepEqual(un.items.map((i: any) => i.id), [a.id, c.id])
     assert.equal(un.now.id, a.id)
@@ -435,6 +436,15 @@ try {
     un = await call('get_up_next')
     assert.equal(un.now.id, b.id, 'completing Now makes the next one Now')
     await assert.rejects(call('add_to_up_next', { id: a.id }), /already done/)
+    // Now page (Forge #181): complete_current = Done → Next in one step
+    un = await call('set_up_next', { ids: [b.id, c.id] })
+    assert.deepEqual([un.now.id, un.next.id, un.remaining, un.session], [b.id, c.id, 2, null])
+    let cur = await call('complete_current')
+    assert.deepEqual([cur.completed.id, cur.completed.status], [b.id, 'done'])
+    assert.deepEqual([cur.now.id, cur.next, cur.remaining], [c.id, null, 1])
+    cur = await call('complete_current')
+    assert.deepEqual([cur.now, cur.remaining], [null, 0])
+    await assert.rejects(call('complete_current'), /Nothing is planned/)
     await call('set_up_next', { ids: [] })
   }
 

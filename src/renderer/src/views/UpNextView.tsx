@@ -190,7 +190,7 @@ function UpNextPageRow(props: {
 }
 
 /** Planning helper: suggestions to tick into Up Next. Suggestions only; nothing is added unasked. */
-function PlanPanel(props: { today: string; onDone: () => void }): React.JSX.Element {
+export function PlanPanel(props: { today: string; onDone: () => void }): React.JSX.Element {
   const forge = useForge()
   const [suggestions, setSuggestions] = useState<UpNextSuggestion[] | null>(null)
   const [picked, setPicked] = useState<Set<number>>(new Set())

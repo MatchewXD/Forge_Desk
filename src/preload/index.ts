@@ -66,6 +66,18 @@ const api: ForgeApi = {
     remove: (id) => call(CHANNELS.upNextRemove, id),
     suggestions: (today) => call(CHANNELS.upNextSuggestions, today)
   },
+  now: {
+    get: () => call(CHANNELS.nowGet),
+    start: () => call(CHANNELS.nowStart),
+    complete: (cascade) => call(CHANNELS.nowComplete, cascade),
+    skip: () => call(CHANNELS.nowSkip),
+    back: () => call(CHANNELS.nowBack),
+    pause: () => call(CHANNELS.nowPause),
+    resume: () => call(CHANNELS.nowResume),
+    stop: () => call(CHANNELS.nowStop),
+    dismissSummary: () => call(CHANNELS.nowDismissSummary),
+    setAutoTimer: (on) => call(CHANNELS.nowSetAutoTimer, on)
+  },
   setWatchChannelMode: (channelId, mode) => call(CHANNELS.setWatchChannelMode, channelId, mode),
   getWatchSummarizer: () => call(CHANNELS.getWatchSummarizer),
   setAnthropicKey: (key) => call(CHANNELS.setAnthropicKey, key),

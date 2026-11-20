@@ -22,6 +22,7 @@ import { IdeasView } from './views/IdeasView'
 import { TimeView } from './views/TimeView'
 import { FocusView } from './views/FocusView'
 import { UpNextView } from './views/UpNextView'
+import { NowView } from './views/NowView'
 import { UpdateBanner } from './components/UpdateBanner'
 import { ancestorIds, countCompleted, indexTree, loadPref, savePref } from './lib'
 import type { AddTarget } from './components/TaskTree'
@@ -158,6 +159,8 @@ export default function App(): React.JSX.Element {
         <main className="content">
           {!forge.loaded ? null : view === 'brief' ? (
             <BriefView onOpenTask={openTask} onNavigate={navigateTo} today={today} onOpenUpNext={() => navigate('upnext')} />
+          ) : view === 'now' ? (
+            <NowView today={today} onOpenTask={openTask} onOpenUpNext={() => navigate('upnext')} />
           ) : view === 'upnext' ? (
             <UpNextView today={today} onOpenTask={openTask} />
           ) : view === 'today' ? (

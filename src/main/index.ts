@@ -9,6 +9,7 @@ import {
   AssetRepository,
   CountdownRepository,
   UpNextRepository,
+  NowRepository,
   TaskRepository,
   WatchRepository,
   FileWatchSecrets,
@@ -81,6 +82,7 @@ let watch: WatchRepository
 let calendars: CalendarService
 let countdowns: CountdownRepository
 let upNext: UpNextRepository
+let nowPage: NowRepository
 let ideas: IdeaRepository
 let time: TimeRepository
 /** Entries read by the last Clockify file pick, waiting for the mapping screen to finish. */
@@ -390,6 +392,17 @@ function registerIpc(dbPath: string): void {
   handle(CHANNELS.upNextAdd, (id: number, position?: number) => upNext.add(id, position ?? undefined))
   handle(CHANNELS.upNextRemove, (id: number) => upNext.remove(id))
   handle(CHANNELS.upNextSuggestions, (today?: string) => upNext.suggestions(today))
+  // Now page (Forge #181): rules in NowRepository. get() first catches up with changes made elsewhere.
+  handle(CHANNELS.nowGet, () => nowPage.sync())
+  handle(CHANNELS.nowStart, () => nowPage.start())
+  handle(CHANNELS.nowComplete, (cascade?: boolean) => nowPage.completeCurrent({ cascade }).state)
+  handle(CHANNELS.nowSkip, () => nowPage.skip())
+  handle(CHANNELS.nowBack, () => nowPage.back())
+  handle(CHANNELS.nowPause, () => nowPage.pause())
+  handle(CHANNELS.nowResume, () => nowPage.resume())
+  handle(CHANNELS.nowStop, () => nowPage.stop())
+  handle(CHANNELS.nowDismissSummary, () => nowPage.dismissSummary())
+  handle(CHANNELS.nowSetAutoTimer, (on: boolean) => nowPage.setAutoTimer(on))
   // Brief ("Since you were last here"): cards built in src/shared/brief, last visit kept in app_settings.
   handle(CHANNELS.getBrief, (lastSeenAt?: string | null) => brief.getBrief({ lastSeenAt }))
   handle(CHANNELS.markBriefSeen, () => brief.markSeen())
@@ -579,6 +592,7 @@ app.whenReady().then(() => {
   })
   countdowns = new CountdownRepository(db, repo)
   upNext = new UpNextRepository(db)
+  nowPage = new NowRepository(db)
   ideas = new IdeaRepository(db)
   time = new TimeRepository(db)
   // The Brief reads every feature (each source optional; Money respects "Hide amounts" in the UI).
