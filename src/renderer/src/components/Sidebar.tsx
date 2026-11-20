@@ -5,7 +5,7 @@ import appIcon from '../../../../build/icon.png'
 import { QueueBadge } from './QueueBadge'
 import { loadPref, savePref } from '../lib'
 
-export const VIEWS = ['brief', 'today', 'tasks', 'review', 'board', 'timeline', 'completed', 'assets', 'website', 'watch', 'settings', 'email', 'money', 'recap', 'countdown'] as const
+export const VIEWS = ['brief', 'today', 'tasks', 'review', 'board', 'timeline', 'completed', 'assets', 'website', 'watch', 'settings', 'email', 'money', 'recap', 'countdown', 'ideas'] as const
 export type View = (typeof VIEWS)[number]
 
 interface NavItem extends NavPageDef {
@@ -50,7 +50,8 @@ const NAV: NavItem[] = [
   { id: 'watch', label: 'Watch List', icon: icon('M4 6h16v12H4zM10 9.5v5l4.5-2.5z') },
   { id: 'settings', label: 'Settings', icon: icon('M12 15a3 3 0 100-6 3 3 0 000 6zM19.4 15a1.7 1.7 0 00.3 1.8l.1.1a2 2 0 11-2.8 2.8l-.1-.1a1.7 1.7 0 00-1.8-.3 1.7 1.7 0 00-1 1.5V21a2 2 0 11-4 0v-.1a1.7 1.7 0 00-1.1-1.5 1.7 1.7 0 00-1.8.3l-.1.1a2 2 0 11-2.8-2.8l.1-.1a1.7 1.7 0 00.3-1.8 1.7 1.7 0 00-1.5-1H3a2 2 0 110-4h.1a1.7 1.7 0 001.5-1.1 1.7 1.7 0 00-.3-1.8l-.1-.1a2 2 0 112.8-2.8l.1.1a1.7 1.7 0 001.8.3H9a1.7 1.7 0 001-1.5V3a2 2 0 114 0v.1a1.7 1.7 0 001 1.5 1.7 1.7 0 001.8-.3l.1-.1a2 2 0 112.8 2.8l-.1.1a1.7 1.7 0 00-.3 1.8V9a1.7 1.7 0 001.5 1H21a2 2 0 110 4h-.1a1.7 1.7 0 00-1.5 1z') },
   { id: 'email', label: 'Email', icon: icon('M3 6h18v12H3zM3 6l9 7 9-7') },
-  { id: 'money', label: 'Money', icon: icon('M3 7h18v10H3zM12 9.5a2.5 2.5 0 100 5 2.5 2.5 0 000-5zM6 10v4M18 10v4') }
+  { id: 'money', label: 'Money', icon: icon('M3 7h18v10H3zM12 9.5a2.5 2.5 0 100 5 2.5 2.5 0 000-5zM6 10v4M18 10v4') },
+  { id: 'ideas', label: 'Idea Vault', icon: icon('M9 18h6M10 21h4M12 3a6 6 0 00-3.5 10.9c.6.5 1 1.2 1 2V16h5v-.1c0-.8.4-1.5 1-2A6 6 0 0012 3z') }
 ]
 const BY_ID = new Map(NAV.map((p) => [p.id as string, p]))
 

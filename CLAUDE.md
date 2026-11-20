@@ -19,6 +19,7 @@ A personal Windows desktop app for managing all of my projects in one place: lon
 - `npm run test:watch` — Watch List: feed/URL parsing, Patreon RSS parsing and YouTube/Patreon matching, and `WatchRepository` rules against a temp database and a fake fetch (no network)
 - `npm run test:brief` — Brief: every card's rules, last-visit bookkeeping, the website timeout and error isolation, against a temp database and a fake website source (no network)
 - `npm run test:countdown` — countdowns: migration 11 + Go Public seed, `CountdownRepository` rules, readiness / per-milestone breakdown / next items / days left, and the celebration rule, against temp databases
+- `npm run test:ideas` — Idea Vault: `IdeaRepository` (create/search/filters, Inbox sorting + undo, images, turn into task) and the Markdown parser, against a temp database
 - `npm run test:mcp` — end-to-end test of the MCP server over stdio (spawns it, calls every tool) against a temp database
 - `npm run test:website` — tests the read-only website taskboard module (config validation, summary, GET-only requests, cache/offline) with a fake fetch; never contacts the real site
 - `npm run test:calendar` — tests the calendar module (iCal parsing, recurrence, time zones, feed cache/offline, secret handling) in plain Node; no network
@@ -58,6 +59,8 @@ src/
     watch-match.ts       Watch List: pure Patreon <-> YouTube episode matching (normalized title + date)
     watch-secrets.ts     Watch List: private links (Patreon RSS) in watch-secrets.json next to the DB
     watch-repository.ts  WatchRepository: Watch List reads/writes and rules (+ async feed checks)
+    ideas.ts        IdeaRepository: Idea Vault reads/writes, Inbox sorting, images, turn into task
+    markdown.ts     Safe Markdown -> block/inline tree (no HTML) for idea bodies. Renderer-safe.
     index.ts        Public entry point (Node-only: pulls in node:sqlite)
   shared/website/   Read-only togetherforge.net taskboard (Supabase) — NO Electron or React imports
     model.ts        Types + refresh constants. Renderer-safe.
@@ -104,7 +107,7 @@ src/
                     forge-asset:// protocol, thumbnail cache, asset file watcher, asset IPC
   preload/          contextBridge exposing a typed `window.forge` API
   renderer/         React UI (sidebar with pinned pages + More, Brief (landing page), Tasks tree, Today screen, Board, Timeline, Completed archive, AI Assets,
-                    Website page, Watch List, Email, Money, Review page, Recap, Countdown, Settings (calendars), detail panel)
+                    Website page, Watch List, Email, Money, Review page, Recap, Countdown, Idea Vault, Settings (calendars), detail panel)
 scripts/            Node scripts run directly with Node's type stripping: tests (*-smoke.ts), queue.ts
                     (the /work-queue runner), install-commands.ts, make-icon.py
 tools/claude-code/  Source of the user-level /next-task and /work-queue commands (installed to
@@ -121,9 +124,9 @@ electron-builder.yml  Windows installer config (NSIS, per-user) — `npm run dis
 
 ## Conventions
 
-- **All business rules live in `TaskRepository`** (assets: `AssetRepository`; Watch List: `WatchRepository`; countdowns: `CountdownRepository`), never in IPC handlers or UI. The app and the MCP server must behave identically, so anything both need goes in `src/shared/db`.
+- **All business rules live in `TaskRepository`** (assets: `AssetRepository`; Watch List: `WatchRepository`; countdowns: `CountdownRepository`; Idea Vault: `IdeaRepository`), never in IPC handlers or UI. The app and the MCP server must behave identically, so anything both need goes in `src/shared/db`.
 - `src/shared/db` uses only erasable TypeScript (no enums, no parameter properties, no namespaces) and `.ts` extensions on relative imports, so it runs directly under `node` with type stripping as well as through Vite.
-- The renderer may import **only** `db/model.ts`, `db/dates.ts`, `db/board.ts`, `db/timeline.ts`, `db/nav.ts`, `db/recap.ts`, `db/countdown.ts`, `website/model.ts`, `email/model.ts`, `email/sanitize.ts`, `money/model.ts`, `review/model.ts` and `brief/model.ts` from shared (types/pure helpers; each must also be listed in `tsconfig.web.json`). Never import an `index.ts`, `repository.ts`, `assets.ts` or `service.ts`, or anything in `shared/calendar`, into renderer code.
+- The renderer may import **only** `db/model.ts`, `db/dates.ts`, `db/board.ts`, `db/timeline.ts`, `db/nav.ts`, `db/recap.ts`, `db/countdown.ts`, `db/markdown.ts`, `website/model.ts`, `email/model.ts`, `email/sanitize.ts`, `money/model.ts`, `review/model.ts` and `brief/model.ts` from shared (types/pure helpers; each must also be listed in `tsconfig.web.json`). Never import an `index.ts`, `repository.ts`, `assets.ts` or `service.ts`, or anything in `shared/calendar`, into renderer code.
 - Calendar rules live in `CalendarService` (`src/shared/calendar`), the calendar counterpart of `TaskRepository`; the main process and the MCP server only wrap it.
 - `src/shared/website` and `src/shared/brief` follow the same erasable-TypeScript / `.ts`-import rules. The website module is **strictly read-only** towards the site: GET requests to `/rest/v1/` only, `apikey` header only (no Bearer), and only a public anon / `sb_publishable_` key is accepted.
 - `src/shared/email` follows the same rules and is **strictly read-only** towards Gmail: `ImapClient.command()` runs `assertReadOnly()` on every command (only CAPABILITY / LOGIN / LIST / EXAMINE / UID SEARCH / UID FETCH with `BODY.PEEK` / NOOP / LOGOUT; never SELECT, STORE, COPY, MOVE, EXPUNGE, APPEND, CREATE, DELETE, RENAME, CLOSE, non-PEEK `BODY[]` or `RFC822`). The address + app password live only in the DPAPI file, never in the DB, logs, errors or (after saving) the renderer.
@@ -182,6 +185,8 @@ Migrations 6–8 were each written as "migration 6" on separate review branches 
 
 `countdowns` (`title`, `root_id` → tasks, cascade delete: the tracked item, any level but micro-task; `target_date` nullable date; `sort_order`, `created_at`, `updated_at`). See **Countdowns** below.
 
+`ideas` (`title` (non-empty), `body` (Markdown), `status` `raw` / `exploring` / `approved` / `parked`, `project_id` → tasks (a project; `ON DELETE SET NULL`), `inbox` (1 = unsorted, default), `task_id` → tasks (the task made with Turn into task; `ON DELETE SET NULL`), `added_by` (same values as assignee), `created_at`, `updated_at`), `idea_tags` (lower-cased, cascade) and `idea_images` (`name`, `mime`, `data` BLOB, cascade). See Idea Vault below.
+
 **Database location:** `%APPDATA%\ForgeDesk\forge-desk.db` by default; override with the `FORGE_DESK_DB` environment variable (use this for tests and for pointing the MCP server at the same file).
 
 ## Roadmap
@@ -215,6 +220,9 @@ Tools (thin wrappers over `TaskRepository` — no logic of their own; tool args 
 - `get_calendar_events` — Matt's calendar occurrences between `from` and `to` (default today + 6 days), see "Calendar" below
 - `get_countdowns` — every countdown with readiness %, per-part breakdown, next items, target date and `daysLeft`
 - `set_countdown` — with `id`: update title / target_date (null clears) / root_id, or `delete: true`; without `id`: create one tracking `root_id`
+- `add_idea` — save an idea (title, Markdown body, tags, project_id, status, inbox (default true)); `added_by` = the server's agent
+- `list_ideas` — search/filter ideas (text / tag / project_id (null = none) / status / inbox / limit (default 50) / offset), newest first, with `total`
+- `update_idea` — patch title / body / tags (or add_tags / remove_tags) / project_id / status / inbox
 - `get_queue_status` — the `/work-queue` runner: status, current task, heartbeat age, `alive`, end time, stop reason
 - `list_emails` — read-only Gmail from the cache: `category` (primary default / promotions / social / updates / forums / starred / important), `unread_only`, `limit` (20), `refresh`; syncs first when the cache is older than 5 min; also per-tab unread/total counts, `configured`, `offline`
 - `get_email` — one message by id (from `list_emails`): plain-text body (`max_chars`, default 20000), to/cc, attachments, Gmail link; fetched with BODY.PEEK so it stays unread
@@ -387,6 +395,15 @@ A launch tracker, built for Together Forge going public and reusable for other c
 - **UI:** `components/CountdownCard.tsx` is the card: title, x of y items / milestones done, days left (or "No date yet"), big %, progress bar, milestone rows with mini bars, "Next up". Today shows a compact card per countdown at the top (3 next items, "Open countdown ›"). Sidebar **Countdown** page (`views/CountdownView.tsx`): full cards with launch date (set / clear), name, Remove, and **New countdown** (pick an item from the active tree). The card is self-contained, so it can be dropped on the Brief page (Forge #161, on its own branch) as `<CountdownCard status today onOpenTask onOpenPage nextLimit={3} />`.
 - **Celebrations** (`celebrationsFor()`): the card remembers, per countdown and per machine (localStorage `forge:countdownSeen:<id>`), which parts were done and whether it was complete. When a part becomes done it glows for a few seconds with a "Milestone done" line; reaching 100% sets off a CSS confetti burst and "<title> is 100% ready!". The first time a countdown is shown nothing is celebrated. Animations are off with `prefers-reduced-motion`.
 - **MCP:** `get_countdowns`, `set_countdown` (so the launch date can be set from chat).
+
+### Idea Vault (done)
+Sidebar **Idea Vault** page (`views/IdeasView.tsx`): ideas that aren't tasks yet. Rules in `IdeaRepository` (`src/shared/db/ideas.ts`).
+- **Idea:** title, Markdown body (rendered by `components/Markdown.tsx` from the safe parser in `db/markdown.ts`: headings, lists, quotes, code, bold/italic, http(s) links only, never raw HTML), tags (normalized like asset tags), linked project, status (Raw / Exploring / Approved / Parked), created date, who added it, images.
+- **Inbox:** new ideas land in the Inbox (`inbox = 1`) unless created with `inbox: false` (the All ideas tab's "New idea" does that; quick capture and MCP `add_idea` don't). The Inbox tab shows one idea at a time, oldest first, like the Money page's sort mode: pick a project (chips; 1–9 keys, 0 = none), tags (chips + suggestions) and status, **File it, next** (Enter) → `fileIdea()` sets them and clears `inbox`; **Skip** (S / →) moves it to the end of this session's queue; **Undo last** (U / Ctrl+Z) → `undoSort()` restores project/status/tags/inbox. Sidebar badge = Inbox count.
+- **All ideas:** search (title, body, tags; every word must match) and filters (tag, project or "No project", status, Inbox/sorted), newest first; filters remembered (`forge:ideasFilters`). Click a card for the detail panel: edit title, status, project, tags, body (Edit/Preview), images, Back to Inbox / Mark sorted, Delete.
+- **Images:** PNG/JPEG/GIF/WebP, ≤ 10 MB each, ≤ 20 per idea (`IDEA_IMAGE_*` in model.ts), stored as BLOBs in the DB and shown as `data:` URLs (CSP already allows `img-src data:`). Add with the file picker or paste into the detail panel. MCP sees only `imageCount`.
+- **Turn into task:** pick a milestone (the idea's project's milestones first; "show every project" toggle) and a priority → `turnIntoTask()` creates the task (title, body as description), adds a note on the task ("Created from Idea Vault idea #N …"), sets the idea's `task_id`, status Approved and takes it out of the Inbox, all in one transaction. One live task per idea; if the task is deleted the link clears and it can be turned into a task again. "Open task" jumps to it in the Tasks tree.
+- **MCP:** `add_idea`, `list_ideas`, `update_idea` so Claude in chat can save ideas as they come up (they wait in the Inbox).
 
 ### Phase 2 — Kanban + timeline views
 **Board (done)** — sidebar **Board** page (`src/renderer/src/views/BoardView.tsx`, model in `src/shared/db/board.ts`):

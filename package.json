@@ -14,6 +14,7 @@
     "test:assets": "node scripts/assets-smoke.ts",
     "test:watch": "node scripts/watch-smoke.ts",
     "test:countdown": "node scripts/countdown-smoke.ts",
+    "test:ideas": "node scripts/ideas-smoke.ts",
     "mcp": "node src/mcp/server.ts",
     "test:mcp": "node scripts/mcp-smoke.ts",
     "test:website": "node scripts/website-smoke.ts",

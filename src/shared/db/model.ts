@@ -552,3 +552,117 @@ export interface CalendarEvent {
   end: string
   recurring: boolean
 }
+
+// ---------- Idea Vault (ideas that aren't tasks yet) ----------
+
+export const IDEA_STATUSES = ['raw', 'exploring', 'approved', 'parked'] as const
+export type IdeaStatus = (typeof IDEA_STATUSES)[number]
+
+export const IDEA_STATUS_LABELS: Record<IdeaStatus, string> = {
+  raw: 'Raw',
+  exploring: 'Exploring',
+  approved: 'Approved',
+  parked: 'Parked'
+}
+
+/** Image types an idea can hold (stored in the database, shown as data: URLs). */
+export const IDEA_IMAGE_TYPES = ['image/png', 'image/jpeg', 'image/gif', 'image/webp'] as const
+/** Largest image an idea accepts, in bytes. */
+export const IDEA_IMAGE_MAX_BYTES = 10 * 1024 * 1024
+/** Most images one idea can hold. */
+export const IDEA_IMAGE_MAX_COUNT = 20
+
+export interface Idea {
+  id: number
+  title: string
+  /** Markdown */
+  body: string
+  status: IdeaStatus
+  /** Linked project (a project-level item), or null */
+  projectId: number | null
+  projectTitle: string | null
+  /** Unsorted: waiting in the Inbox to get a project / tags */
+  inbox: boolean
+  /** The task made from it with "Turn into task" (null if none, or that task was deleted) */
+  taskId: number | null
+  taskTitle: string | null
+  taskStatus: Status | null
+  /** Who saved it: 'me' in the app, 'claude' / 'claude-code' over MCP */
+  addedBy: Assignee
+  /** Lower-cased, sorted */
+  tags: string[]
+  imageCount: number
+  createdAt: string
+  updatedAt: string
+}
+
+export interface IdeaImage {
+  id: number
+  ideaId: number
+  name: string
+  mime: string
+  size: number
+  createdAt: string
+  /** data:<mime>;base64,... */
+  dataUrl: string
+}
+
+export interface IdeaQuery {
+  /** Matches title, body and tags (case-insensitive) */
+  text?: string
+  tag?: string
+  /** A project id, or null for ideas without a project */
+  projectId?: number | null
+  status?: IdeaStatus | IdeaStatus[]
+  /** true = only the Inbox, false = only sorted ideas */
+  inbox?: boolean
+  limit?: number
+  offset?: number
+}
+
+export interface IdeaSearchResult {
+  total: number
+  /** Newest first */
+  ideas: Idea[]
+}
+
+export interface CreateIdeaInput {
+  title: string
+  body?: string
+  tags?: string[]
+  projectId?: number | null
+  status?: IdeaStatus
+  /** Default true: new ideas wait in the Inbox to be sorted */
+  inbox?: boolean
+  addedBy?: Assignee
+}
+
+export interface UpdateIdeaInput {
+  title?: string
+  body?: string
+  /** Replaces all tags */
+  tags?: string[]
+  addTags?: string[]
+  removeTags?: string[]
+  projectId?: number | null
+  status?: IdeaStatus
+  inbox?: boolean
+}
+
+/** What an idea looked like before it was sorted out of the Inbox (for Undo). */
+export interface IdeaSortUndo {
+  ideaId: number
+  projectId: number | null
+  status: IdeaStatus
+  tags: string[]
+  inbox: boolean
+}
+
+export interface IdeaToTaskInput {
+  /** The milestone the new task goes under */
+  milestoneId: number
+  /** Default: the idea's title */
+  title?: string
+  priority?: Priority
+  assignee?: Assignee
+}

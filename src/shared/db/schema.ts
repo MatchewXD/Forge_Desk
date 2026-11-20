@@ -296,6 +296,42 @@ const MIGRATIONS: (string | Migration)[] = [
     SELECT 'Go Public', id, NULL, 0, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
     FROM tasks WHERE level = 'project' AND lower(title) = 'go public' ORDER BY id LIMIT 1;
   `
+  },
+  // 12: Idea Vault — ideas that aren't tasks yet, their tags and images (stored as BLOBs).
+  // Written while other review branches were open, so it is detected by its tables too.
+  {
+    present: (db) => ['ideas', 'idea_tags', 'idea_images'].every((n) => hasTable(db, n)),
+    sql: `
+  CREATE TABLE ideas (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    title       TEXT NOT NULL CHECK (length(trim(title)) > 0),
+    body        TEXT NOT NULL DEFAULT '',
+    status      TEXT NOT NULL DEFAULT 'raw' CHECK (status IN ('raw','exploring','approved','parked')),
+    project_id  INTEGER REFERENCES tasks(id) ON DELETE SET NULL,
+    inbox       INTEGER NOT NULL DEFAULT 1,
+    task_id     INTEGER REFERENCES tasks(id) ON DELETE SET NULL,
+    added_by    TEXT NOT NULL DEFAULT 'me' CHECK (added_by IN ('me','claude-code','claude')),
+    created_at  TEXT NOT NULL,
+    updated_at  TEXT NOT NULL
+  );
+  CREATE INDEX idx_ideas_inbox   ON ideas(inbox, created_at);
+  CREATE INDEX idx_ideas_project ON ideas(project_id) WHERE project_id IS NOT NULL;
+  CREATE TABLE idea_tags (
+    idea_id  INTEGER NOT NULL REFERENCES ideas(id) ON DELETE CASCADE,
+    tag      TEXT NOT NULL,
+    PRIMARY KEY (idea_id, tag)
+  ) WITHOUT ROWID;
+  CREATE INDEX idx_idea_tags_tag ON idea_tags(tag);
+  CREATE TABLE idea_images (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    idea_id     INTEGER NOT NULL REFERENCES ideas(id) ON DELETE CASCADE,
+    name        TEXT NOT NULL,
+    mime        TEXT NOT NULL,
+    data        BLOB NOT NULL,
+    created_at  TEXT NOT NULL
+  );
+  CREATE INDEX idx_idea_images_idea ON idea_images(idea_id, id);
+  `
   }
 ]
 

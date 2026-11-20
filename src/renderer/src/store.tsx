@@ -93,6 +93,8 @@ export interface ForgeData {
   createCountdown: (input: CreateCountdownInput) => Promise<boolean>
   updateCountdown: (id: number, patch: UpdateCountdownInput) => Promise<boolean>
   deleteCountdown: (id: number) => Promise<void>
+  /** Idea Vault: unsorted ideas waiting in the Inbox (sidebar badge) */
+  ideaInbox: number
 }
 
 let noticeSeq = 0
@@ -109,6 +111,7 @@ export function useForgeData(): ForgeData {
   const [watchChecking, setWatchChecking] = useState(false)
   const [email, setEmail] = useState<EmailList | null>(null)
   const [countdowns, setCountdowns] = useState<CountdownStatus[]>([])
+  const [ideaInbox, setIdeaInbox] = useState(0)
   const [assigneeFilter, setAssigneeFilterState] = useState<AssigneeFilter>(() => {
     try {
       return (localStorage.getItem('forge:assigneeFilter') as AssigneeFilter | null) ?? 'all'
@@ -149,7 +152,7 @@ export function useForgeData(): ForgeData {
     const mine = ++seq.current
     try {
       const day = toLocalDateString()
-      const [t, c, d, q, w, m, r, cd] = await Promise.all([
+      const [t, c, d, q, w, m, r, cd, ic] = await Promise.all([
         api.getTree({ view: 'active', assignee: assigneeFilter === 'all' ? undefined : assigneeFilter }),
         api.getTree({ view: 'completed' }),
         api.getToday(day),
@@ -157,7 +160,8 @@ export function useForgeData(): ForgeData {
         api.getWatchList(),
         api.email.list(),
         api.review.list(),
-        api.getCountdowns(day)
+        api.getCountdowns(day),
+        api.ideas.counts()
       ])
       if (mine !== seq.current) return // a newer refresh superseded this one
       setTree(t)
@@ -168,6 +172,7 @@ export function useForgeData(): ForgeData {
       setEmail(m)
       setReview(r)
       setCountdowns(cd)
+      setIdeaInbox(ic.inbox)
       setLoaded(true)
       setVersion((v) => v + 1)
     } catch (e) {
@@ -346,6 +351,7 @@ export function useForgeData(): ForgeData {
     createCountdown: async (input) => (await run(() => api.createCountdown(input))) !== null,
     updateCountdown: async (id, patch) => (await run(() => api.updateCountdown(id, patch))) !== null,
     deleteCountdown: async (id) => void (await run(() => api.deleteCountdown(id))),
+    ideaInbox,
     assigneeFilter,
     setAssigneeFilter,
     projectFilter,

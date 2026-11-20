@@ -8,7 +8,7 @@ import type {
   ReviewItem
 } from '@shared/review/model.ts'
 import { useForge } from '../store'
-import { Markdown } from '../components/Markdown'
+import { ReportMarkdown as Markdown } from '../components/ReportMarkdown'
 
 const api = window.forge
 

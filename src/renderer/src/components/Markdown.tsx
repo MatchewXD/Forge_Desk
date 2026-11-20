@@ -1,85 +1,75 @@
-// A small, safe Markdown renderer for report notes: headings, lists, fenced code, paragraphs,
-// and inline `code`, **bold** and [links](url). Builds React elements (no innerHTML).
-import type { ReactNode } from 'react'
+import { useMemo } from 'react'
+import { parseMarkdown, type MdInline } from '@shared/db/markdown.ts'
 
-function inline(text: string, keyBase: string): ReactNode[] {
-  const out: ReactNode[] = []
-  const re = /(`[^`]+`)|(\*\*[^*]+\*\*)|(\[[^\]]+\]\((https?:\/\/[^)\s]+)\))/g
-  let last = 0
-  let i = 0
-  for (const m of text.matchAll(re)) {
-    if (m.index > last) out.push(text.slice(last, m.index))
-    const k = `${keyBase}-${i++}`
-    if (m[1]) out.push(<code key={k}>{m[1].slice(1, -1)}</code>)
-    else if (m[2]) out.push(<strong key={k}>{inline(m[2].slice(2, -2), k)}</strong>)
-    else if (m[3]) {
-      const label = m[3].slice(1, m[3].indexOf(']('))
-      out.push(
-        <a key={k} href={m[4]} target="_blank" rel="noreferrer">
-          {label}
-        </a>
-      )
-    }
-    last = m.index + m[0].length
-  }
-  if (last < text.length) out.push(text.slice(last))
-  return out
+/** Renders Markdown as React elements (never as HTML), using the safe parser in shared/db/markdown.ts. */
+export function Markdown(props: { source: string; className?: string }): React.JSX.Element {
+  const blocks = useMemo(() => parseMarkdown(props.source), [props.source])
+  return (
+    <div className={`md${props.className ? ` ${props.className}` : ''}`}>
+      {blocks.map((b, i) => {
+        switch (b.t) {
+          case 'h':
+            return b.level === 1 ? (
+              <h3 key={i}>{inline(b.c)}</h3>
+            ) : b.level === 2 ? (
+              <h4 key={i}>{inline(b.c)}</h4>
+            ) : (
+              <h5 key={i}>{inline(b.c)}</h5>
+            )
+          case 'p':
+            return <p key={i}>{inline(b.c)}</p>
+          case 'quote':
+            return <blockquote key={i}>{inline(b.c)}</blockquote>
+          case 'code':
+            return (
+              <pre key={i}>
+                <code>{b.v}</code>
+              </pre>
+            )
+          case 'hr':
+            return <hr key={i} />
+          case 'ul':
+            return (
+              <ul key={i}>
+                {b.items.map((it, j) => (
+                  <li key={j}>{inline(it)}</li>
+                ))}
+              </ul>
+            )
+          case 'ol':
+            return (
+              <ol key={i} start={b.start}>
+                {b.items.map((it, j) => (
+                  <li key={j}>{inline(it)}</li>
+                ))}
+              </ol>
+            )
+        }
+      })}
+    </div>
+  )
 }
 
-const LIST_ITEM = /^(\s*)([-*+]|\d+[.)])\s+(.*)$/
-
-export function Markdown({ text, className }: { text: string; className?: string }): React.JSX.Element {
-  const lines = text.split(/\r?\n/)
-  const blocks: ReactNode[] = []
-  let i = 0
-  let key = 0
-  while (i < lines.length) {
-    const line = lines[i]
-    const k = `b${key++}`
-    if (!line.trim()) {
-      i++
-      continue
+function inline(nodes: MdInline[]): React.ReactNode[] {
+  return nodes.map((n, i) => {
+    switch (n.t) {
+      case 'text':
+        return n.v
+      case 'code':
+        return <code key={i}>{n.v}</code>
+      case 'br':
+        return <br key={i} />
+      case 'strong':
+        return <strong key={i}>{inline(n.c)}</strong>
+      case 'em':
+        return <em key={i}>{inline(n.c)}</em>
+      case 'link':
+        // Opens in the default browser via the main window's window-open handler.
+        return (
+          <a key={i} href={n.href} target="_blank" rel="noreferrer">
+            {inline(n.c)}
+          </a>
+        )
     }
-    if (/^```/.test(line.trim())) {
-      const body: string[] = []
-      i++
-      while (i < lines.length && !/^```/.test(lines[i].trim())) body.push(lines[i++])
-      i++
-      blocks.push(
-        <pre key={k} className="md-code">
-          {body.join('\n')}
-        </pre>
-      )
-      continue
-    }
-    const h = /^(#{1,6})\s+(.*)$/.exec(line)
-    if (h) {
-      const level = Math.min(h[1].length + 2, 6)
-      const Tag = `h${level}` as 'h3' | 'h4' | 'h5' | 'h6'
-      blocks.push(<Tag key={k}>{inline(h[2], k)}</Tag>)
-      i++
-      continue
-    }
-    const li = LIST_ITEM.exec(line)
-    if (li) {
-      const ordered = /\d/.test(li[2])
-      const items: string[] = []
-      while (i < lines.length) {
-        const m = LIST_ITEM.exec(lines[i])
-        if (m && m[1].length < 4) items.push(m[3])
-        else if (lines[i].trim() && /^\s+/.test(lines[i]) && items.length) items[items.length - 1] += ` ${lines[i].trim()}`
-        else break
-        i++
-      }
-      const children = items.map((t, j) => <li key={j}>{inline(t, `${k}-${j}`)}</li>)
-      blocks.push(ordered ? <ol key={k}>{children}</ol> : <ul key={k}>{children}</ul>)
-      continue
-    }
-    const para: string[] = []
-    while (i < lines.length && lines[i].trim() && !/^(#{1,6}\s|```)/.test(lines[i]) && !LIST_ITEM.test(lines[i])) {
-      para.push(lines[i++].trim())
-    }
-    blocks.push(<p key={k}>{inline(para.join(' '), k)}</p>)
-  }
-  return <div className={`markdown${className ? ` ${className}` : ''}`}>{blocks}</div>
+  })
 }

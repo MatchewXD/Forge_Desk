@@ -127,6 +127,22 @@ const api: ForgeApi = {
     requestConflictFix: (taskId, conflicts) => call(CHANNELS.reviewRequestConflictFix, taskId, conflicts),
     sendBack: (taskId, note) => call(CHANNELS.reviewSendBack, taskId, note),
     markDone: (taskId) => call(CHANNELS.reviewMarkDone, taskId)
+  },
+  ideas: {
+    search: (q) => call(CHANNELS.ideasSearch, q),
+    get: (id) => call(CHANNELS.ideasGet, id),
+    inbox: () => call(CHANNELS.ideasInbox),
+    counts: () => call(CHANNELS.ideasCounts),
+    tags: () => call(CHANNELS.ideasTags),
+    create: (input) => call(CHANNELS.ideasCreate, input),
+    update: (id, patch) => call(CHANNELS.ideasUpdate, id, patch),
+    file: (id, choice) => call(CHANNELS.ideasFile, id, choice),
+    undoSort: (undo) => call(CHANNELS.ideasUndoSort, undo),
+    delete: (id) => call(CHANNELS.ideasDelete, id),
+    images: (ideaId) => call(CHANNELS.ideasImages, ideaId),
+    addImage: (ideaId, name, dataUrl) => call(CHANNELS.ideasAddImage, ideaId, name, dataUrl),
+    removeImage: (imageId) => call(CHANNELS.ideasRemoveImage, imageId),
+    toTask: (ideaId, input) => call(CHANNELS.ideasToTask, ideaId, input)
   }
 }
 

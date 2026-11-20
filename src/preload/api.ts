@@ -15,6 +15,15 @@ import type {
   Note,
   QueueStatus,
   CreateTaskInput,
+  CreateIdeaInput,
+  Idea,
+  IdeaImage,
+  IdeaQuery,
+  IdeaSearchResult,
+  IdeaSortUndo,
+  IdeaStatus,
+  IdeaToTaskInput,
+  UpdateIdeaInput,
   Task,
   TaskNode,
   TodayView,
@@ -133,6 +142,7 @@ export interface ForgeApi {
   assets: AssetsApi
   money: MoneyApi
   review: ReviewApi
+  ideas: IdeasApi
 }
 
 /** Money (personal finances). Read-only towards the bank: SimpleFIN only ever fetches. */
@@ -205,6 +215,27 @@ export interface ReviewApi {
   requestConflictFix(taskId: number, conflicts: string[]): Promise<Task>
   sendBack(taskId: number, note: string): Promise<Task>
   markDone(taskId: number): Promise<Task>
+}
+
+/** Idea Vault: ideas that aren't tasks yet. */
+export interface IdeasApi {
+  search(q?: IdeaQuery): Promise<IdeaSearchResult>
+  get(id: number): Promise<Idea | null>
+  /** The Inbox, oldest first (the sorting order) */
+  inbox(): Promise<Idea[]>
+  counts(): Promise<{ total: number; inbox: number }>
+  tags(): Promise<{ tag: string; count: number }[]>
+  create(input: CreateIdeaInput): Promise<Idea>
+  update(id: number, patch: UpdateIdeaInput): Promise<Idea>
+  /** Sort out of the Inbox; returns the undo record */
+  file(id: number, choice: { projectId: number | null; tags: string[]; status?: IdeaStatus }): Promise<IdeaSortUndo>
+  undoSort(undo: IdeaSortUndo): Promise<Idea>
+  delete(id: number): Promise<void>
+  images(ideaId: number): Promise<IdeaImage[]>
+  /** dataUrl: base64 data: URL of a PNG / JPEG / GIF / WebP */
+  addImage(ideaId: number, name: string, dataUrl: string): Promise<IdeaImage>
+  removeImage(imageId: number): Promise<void>
+  toTask(ideaId: number, input: IdeaToTaskInput): Promise<{ idea: Idea; task: Task }>
 }
 
 /** AI asset library. Files are shown via forge-asset://file/<id> and forge-asset://thumb/<id>. */
@@ -325,5 +356,19 @@ export const CHANNELS = {
   reviewRunFollowUp: 'review:runFollowUp',
   reviewRequestConflictFix: 'review:requestConflictFix',
   reviewSendBack: 'review:sendBack',
-  reviewMarkDone: 'review:markDone'
+  reviewMarkDone: 'review:markDone',
+  ideasSearch: 'ideas:search',
+  ideasGet: 'ideas:get',
+  ideasInbox: 'ideas:inbox',
+  ideasCounts: 'ideas:counts',
+  ideasTags: 'ideas:tags',
+  ideasCreate: 'ideas:create',
+  ideasUpdate: 'ideas:update',
+  ideasFile: 'ideas:file',
+  ideasUndoSort: 'ideas:undoSort',
+  ideasDelete: 'ideas:delete',
+  ideasImages: 'ideas:images',
+  ideasAddImage: 'ideas:addImage',
+  ideasRemoveImage: 'ideas:removeImage',
+  ideasToTask: 'ideas:toTask'
 } as const

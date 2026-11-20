@@ -488,7 +488,10 @@ try {
       { name: 'v6 daily minimums (#142)', version: 6, apply: [6] },
       { name: 'v6 AI asset library (#63)', version: 6, apply: [7] },
       { name: 'v6 Watch List (#144)', version: 6, apply: [8] },
-      { name: 'v7 daily minimums + assets', version: 7, apply: [6, 7] }
+      { name: 'v7 daily minimums + assets', version: 7, apply: [6, 7] },
+      // Idea Vault (#164) was written as migration 9 while other branches were open
+      { name: 'v8 + Idea Vault', version: 9, apply: [6, 7, 8, 9] },
+      { name: 'v6 Watch List + Idea Vault', version: 9, apply: [8, 9] }
     ]
     for (const v of variants) {
       const p = join(dir, `variant-${v.version}-${v.apply.join('')}.db`)

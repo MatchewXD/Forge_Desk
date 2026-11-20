@@ -8,6 +8,13 @@ import {
   TaskRepository,
   WatchRepository,
   FileWatchSecrets,
+  IdeaRepository,
+  type CreateIdeaInput,
+  type IdeaQuery,
+  type IdeaSortUndo,
+  type IdeaStatus,
+  type IdeaToTaskInput,
+  type UpdateIdeaInput,
   WATCH_CHECK_INTERVAL_MINUTES,
   type WatchCheckResult,
   type CreateTaskInput,
@@ -54,6 +61,7 @@ let repo: TaskRepository
 let watch: WatchRepository
 let calendars: CalendarService
 let countdowns: CountdownRepository
+let ideas: IdeaRepository
 let mainWindow: BrowserWindow | null = null
 let website: WebsiteTaskboardService
 let email: EmailService
@@ -222,6 +230,23 @@ function registerIpc(dbPath: string): void {
     watch.addChannelFromInput(input, { hideShorts })
   )
   handle(CHANNELS.checkWatchFeeds, () => checkWatchFeeds())
+  // Idea Vault
+  handle(CHANNELS.ideasSearch, (q?: IdeaQuery) => ideas.search(q))
+  handle(CHANNELS.ideasGet, (id: number) => ideas.getIdea(id))
+  handle(CHANNELS.ideasInbox, () => ideas.inboxQueue())
+  handle(CHANNELS.ideasCounts, () => ideas.counts())
+  handle(CHANNELS.ideasTags, () => ideas.listTags())
+  handle(CHANNELS.ideasCreate, (input: CreateIdeaInput) => ideas.createIdea({ ...input, addedBy: 'me' }))
+  handle(CHANNELS.ideasUpdate, (id: number, patch: UpdateIdeaInput) => ideas.updateIdea(id, patch))
+  handle(CHANNELS.ideasFile, (id: number, choice: { projectId: number | null; tags: string[]; status?: IdeaStatus }) =>
+    ideas.fileIdea(id, choice).undo
+  )
+  handle(CHANNELS.ideasUndoSort, (undo: IdeaSortUndo) => ideas.undoSort(undo))
+  handle(CHANNELS.ideasDelete, (id: number) => ideas.deleteIdea(id))
+  handle(CHANNELS.ideasImages, (ideaId: number) => ideas.listImages(ideaId))
+  handle(CHANNELS.ideasAddImage, (ideaId: number, name: string, dataUrl: string) => ideas.addImage(ideaId, name, dataUrl))
+  handle(CHANNELS.ideasRemoveImage, (imageId: number) => ideas.removeImage(imageId))
+  handle(CHANNELS.ideasToTask, (ideaId: number, input: IdeaToTaskInput) => ideas.turnIntoTask(repo, ideaId, input, 'me'))
   handle(CHANNELS.getCountdowns, (today?: string) => countdowns.getStatuses(today))
   handle(CHANNELS.createCountdown, (input: CreateCountdownInput) => countdowns.create(input))
   handle(CHANNELS.updateCountdown, (id: number, patch: UpdateCountdownInput) => countdowns.update(id, patch))
@@ -365,6 +390,7 @@ app.whenReady().then(() => {
   review = new ReviewService(repo)
   brief = new BriefService(db, { tasks: repo, watch, website })
   countdowns = new CountdownRepository(db, repo)
+  ideas = new IdeaRepository(db)
   registerIpc(dbPath)
   registerMoneyIpc()
   setupAssets({

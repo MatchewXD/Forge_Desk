@@ -18,6 +18,7 @@ import { ReviewView } from './views/ReviewView'
 import { BriefView } from './views/BriefView'
 import { RecapView } from './views/RecapView'
 import { CountdownView } from './views/CountdownView'
+import { IdeasView } from './views/IdeasView'
 import { ancestorIds, countCompleted, indexTree, loadPref, savePref } from './lib'
 import type { AddTarget } from './components/TaskTree'
 
@@ -114,7 +115,8 @@ export default function App(): React.JSX.Element {
                 alert: true
               }
             ],
-            review: [{ count: forge.review.length, title: 'Items waiting for your review', alert: true }]
+            review: [{ count: forge.review.length, title: 'Items waiting for your review', alert: true }],
+            ideas: [{ count: forge.ideaInbox, title: 'Unsorted ideas in the Inbox', alert: true }]
           }}
         />
         <main className="content">
@@ -152,6 +154,8 @@ export default function App(): React.JSX.Element {
             <RecapView />
           ) : view === 'countdown' ? (
             <CountdownView today={today} onOpenTask={openTask} />
+          ) : view === 'ideas' ? (
+            <IdeasView onOpenTask={openTask} />
           ) : (
             <TasksView
               today={today}

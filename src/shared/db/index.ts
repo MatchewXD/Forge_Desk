@@ -32,6 +32,8 @@ export {
 } from './watch-secrets.ts'
 export * from './countdown.ts'
 export { CountdownRepository } from './countdown-repository.ts'
+export { IdeaRepository, parseImageDataUrl } from './ideas.ts'
+export { parseMarkdown, parseInline, markdownToPlain, type MdBlock, type MdInline } from './markdown.ts'
 export {
   WatchError,
   parseChannelInput,
