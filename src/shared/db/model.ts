@@ -721,6 +721,12 @@ export interface TimeEntry {
   importTask: string | null
   /** Work type set on this entry itself (overrides the item's); null = use the item's */
   workTypeId: number | null
+  /** Time category (a Clockify client › project, or one typed into a free-text timer); null = none */
+  categoryId: number | null
+  /** Clockify tags, comma-separated ('' = none) */
+  tags: string
+  /** Clockify's billable flag (null = unknown / not from Clockify) */
+  billable: boolean | null
 }
 
 /** A time entry with its item's title and the titles above it (project first, below the vision). */
@@ -732,6 +738,13 @@ export interface TimeEntryWithPath extends TimeEntry {
   projectId: number | null
   /** Effective work type: the entry's own, else the item's, else the nearest ancestor's; null = none */
   workType: WorkTypeRef | null
+  /**
+   * The item the time counts for: the entry's own item, else the item its category is linked to
+   * (null = neither: unlinked category time, or a deleted item).
+   */
+  itemId: number | null
+  /** The entry's category, if any */
+  category: TimeCategoryRef | null
 }
 
 export interface RunningTimer {
@@ -741,7 +754,10 @@ export interface RunningTimer {
 }
 
 export interface TimeEntryInput {
-  taskId: number
+  /** The item; may be left out when a category is given */
+  taskId?: number | null
+  /** A time category (client › project); an entry needs an item, a category, or both */
+  categoryId?: number | null
   startedAt: string
   endedAt: string
   note?: string
@@ -750,7 +766,10 @@ export interface TimeEntryInput {
 }
 
 export interface UpdateTimeEntryInput {
-  taskId?: number
+  /** null = no item (only when the entry has a category) */
+  taskId?: number | null
+  /** null = no category (only when the entry has an item) */
+  categoryId?: number | null
   startedAt?: string
   /** Can't be set to null (that would start a second running timer) */
   endedAt?: string
@@ -762,8 +781,10 @@ export interface UpdateTimeEntryInput {
 export interface TimeEntryFilter {
   /** Entries on this item and everything under it */
   underId?: number
-  /** Only entries on exactly this item */
+  /** Only entries on exactly this item (or on a category linked to it) */
   taskId?: number
+  /** Only entries of this time category */
+  categoryId?: number
   /** Local dates (YYYY-MM-DD), inclusive, by start time */
   from?: string
   to?: string
@@ -890,12 +911,16 @@ export interface Timesheet {
 
 /** One Clockify project found in an export, for the mapping screen. */
 export interface ClockifyProjectSummary {
+  /** Mapping key: categoryKey(client, name) */
+  key: string
   name: string
   client: string
   entryCount: number
   seconds: number
-  /** A Forge Desk project with the same title, if any */
+  /** The item its time category is already linked to, else a Forge Desk project with the same title */
   suggestedProjectId: number | null
+  /** The existing time category for this client › project (null = created by the import) */
+  categoryId: number | null
 }
 
 export interface ClockifyPreview {
@@ -912,8 +937,16 @@ export interface ClockifyPreview {
   alreadyImported: number
 }
 
-/** Clockify project name → Forge Desk project id, or null to keep it as imported. */
+/**
+ * categoryKey(client, project) → the Forge Desk item to link that Clockify project's category to
+ * (any timer level), or null to keep it unlinked. Keys left out keep the category's current link.
+ */
 export type ClockifyMapping = Record<string, number | null>
+
+/** Mapping / identity key of a client › project category (case-insensitive). */
+export function categoryKey(client: string, name: string): string {
+  return `${client.trim().toLowerCase()} › ${name.trim().toLowerCase()}`
+}
 
 export interface ClockifyImportResult {
   imported: number
@@ -922,6 +955,123 @@ export interface ClockifyImportResult {
   /** Matched to a milestone/task under the mapped project by the Clockify task name */
   matchedItems: number
   keptAsImported: number
+}
+
+// ---- Time categories (Clockify client › project) and lifetime totals (Forge #182) ----
+
+export const TIME_CATEGORY_SOURCES = ['clockify', 'manual'] as const
+export type TimeCategorySource = (typeof TIME_CATEGORY_SOURCES)[number]
+
+/** Longest client / category name. */
+export const TIME_CATEGORY_NAME_MAX = 120
+
+export interface TimeCategoryRef {
+  id: number
+  /** Clockify client (the umbrella: Big Picture, Together Forge, …); '' = none */
+  client: string
+  /** Clockify project (a piece of work, e.g. a video) */
+  name: string
+  /** Forge Desk item this category is linked to (its time rolls up there); null = unlinked */
+  taskId: number | null
+  source: TimeCategorySource
+  /** How reports show it when unlinked: "Clockify: <name>" for imported ones, else "client › name" */
+  label: string
+}
+
+export interface TimeCategory extends TimeCategoryRef {
+  entryCount: number
+  seconds: number
+  /** First / last entry start (ISO), null when it has no entries */
+  firstAt: string | null
+  lastAt: string | null
+  /** The linked item's title and path (project first, below the vision) */
+  linkedTitle: string | null
+  linkedPath: string[]
+  /** For unlinked categories: an item whose title matches the name (projects first), if any */
+  suggestedTaskId: number | null
+  createdAt: string
+}
+
+export interface TimeCategoryInput {
+  client?: string
+  name?: string
+  /** null = unlink */
+  taskId?: number | null
+}
+
+/** Start a timer like Clockify: a description plus an item, a category, or a client › project by name. */
+export interface TimerStartInput {
+  taskId?: number | null
+  categoryId?: number | null
+  /** With `project`: find or create that client › project category */
+  client?: string
+  project?: string
+  /** The description ("Reviewing new Forge Desk features") */
+  note?: string
+  workTypeId?: number | null
+}
+
+/** One item in the lifetime tree (vision › project › milestone). */
+export interface LifetimeNode {
+  taskId: number
+  title: string
+  level: Level
+  /** All time on this item and everything under it, ever */
+  seconds: number
+  entryCount: number
+  firstAt: string | null
+  /** Children with time, most first (visions: projects; projects: milestones; milestones: none) */
+  children: LifetimeNode[]
+  /** Per effective work type, most first */
+  byWorkType: WorkTypeTotal[]
+}
+
+export interface LifetimeClient {
+  /** '' = no client */
+  client: string
+  seconds: number
+  entryCount: number
+  projects: { categoryId: number; name: string; taskId: number | null; seconds: number; entryCount: number }[]
+}
+
+/** Lifetime totals: every vision › project › milestone and every Clockify client › project. */
+export interface LifetimeTime {
+  totalSeconds: number
+  entryCount: number
+  firstAt: string | null
+  visions: LifetimeNode[]
+  clients: LifetimeClient[]
+  /** Time on no item: unlinked categories and deleted items, by label */
+  unlinked: { title: string; seconds: number }[]
+  byWorkType: WorkTypeTotal[]
+}
+
+/** Hour marks that make a lifetime card "level up". */
+export const LIFETIME_MARKS_HOURS: readonly number[] = [1, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000]
+
+/** The last hour mark reached, the next one, and progress towards it (0..1). */
+export function lifetimeMark(seconds: number): { reached: number | null; next: number | null; progress: number } {
+  const hours = Math.max(0, seconds) / 3600
+  let reached: number | null = null
+  let next: number | null = null
+  for (const m of LIFETIME_MARKS_HOURS) {
+    if (hours >= m) reached = m
+    else {
+      next = m
+      break
+    }
+  }
+  if (next === null) return { reached, next, progress: 1 }
+  const base = reached ?? 0
+  return { reached, next, progress: Math.min(1, (hours - base) / (next - base)) }
+}
+
+/** "132h" for big totals (lifetime cards), "12.5h" from 10h, else formatDuration. */
+export function formatHours(seconds: number): string {
+  const h = Math.max(0, seconds) / 3600
+  if (h >= 100) return `${Math.round(h)}h`
+  if (h >= 10) return `${Math.round(h * 10) / 10}h`
+  return formatDuration(seconds)
 }
 
 /** "1h 05m", "25m", "40s" */

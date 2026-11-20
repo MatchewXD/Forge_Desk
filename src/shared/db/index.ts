@@ -95,3 +95,12 @@ export {
   type ClockifyEntry,
   type ClockifyParseResult
 } from './clockify.ts'
+export {
+  fetchClockifyHistory,
+  checkClockifyKey,
+  verifyClockifyKey,
+  ClockifyApiError,
+  CLOCKIFY_API_BASE,
+  CLOCKIFY_CREDENTIAL_TARGET,
+  type ClockifyApiResult
+} from './clockify-api.ts'

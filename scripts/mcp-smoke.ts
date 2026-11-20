@@ -109,6 +109,7 @@ try {
     'get_calendar_events',
     'get_countdowns',
     'get_email',
+    'get_lifetime_time',
     'get_queue_status',
     'get_task',
     'get_time_report',
@@ -120,6 +121,7 @@ try {
     'list_ideas',
     'list_notes',
     'list_tasks',
+    'list_time_categories',
     'list_work_types',
     'mark_watched',
     'move_task',
@@ -130,7 +132,8 @@ try {
     'stop_timer',
     'update_asset',
     'update_idea',
-    'update_task'
+    'update_task',
+    'update_time_category'
   ])
 
   const today = toLocalDateString()
@@ -436,6 +439,7 @@ try {
     assert.equal(started.entry.note, 'from chat')
     assert.equal((await call('stop_timer', { peek: true })).running.entry.id, started.entry.id)
     await assert.rejects(call('start_timer', { task_id: vision.id }), /can't be tracked on a vision/)
+    await assert.rejects(call('start_timer', { note: 'only words' }), /Pick an item or a client\/project/)
     const stopped = await call('stop_timer')
     assert.equal(stopped.stopped.id, started.entry.id)
     assert.ok(stopped.stopped.endedAt)
@@ -476,6 +480,25 @@ try {
       [['Video editing', 'string'], ['Website development', 'string']]
     )
     assert.equal(typed.entries.find((e: any) => e.id === started.entry.id).workType.name, 'Video editing')
+    // Free-text timer on a client › project (Forge #182), then link the category to an item.
+    const free = await call('start_timer', { client: 'Together Forge', project: 'Reviews', note: 'Reviewing new Forge Desk features' })
+    assert.equal(free.entry.category.label, 'Together Forge › Reviews')
+    assert.equal(free.entry.itemId, null)
+    await call('stop_timer')
+    const { categories } = await call('list_time_categories', { unlinked_only: true })
+    const reviews = categories.find((c: any) => c.name === 'Reviews')
+    assert.equal(reviews.entryCount, 1)
+    assert.equal(typeof reviews.duration, 'string')
+    const linkedCat = await call('update_time_category', { id: reviews.id, task_id: timed.id })
+    assert.equal(linkedCat.linkedTitle, 'Timed')
+    await assert.rejects(call('update_time_category', { id: reviews.id, task_id: vision.id }), /can't be tracked on a vision/)
+    assert.equal((await call('list_time_categories', { unlinked_only: true })).categories.length, 0)
+    const life = await call('get_lifetime_time')
+    assert.equal(typeof life.total, 'string')
+    assert.equal(life.clients[0].client, 'Together Forge')
+    assert.equal(life.visions[0].taskId, vision.id)
+    assert.equal(typeof life.visions[0].mark.progress, 'number')
+    assert.equal(life.visions[0].children[0].taskId, project.id)
     const grouped = await call('get_time_report', { group_by: 'work_type' })
     assert.equal(grouped.groupBy, 'work_type')
     assert.equal(grouped.buckets, undefined)

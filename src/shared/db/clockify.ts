@@ -10,7 +10,10 @@ export interface ClockifyEntry {
   client: string
   task: string
   description: string
+  /** Comma-separated tag names ('' = none) */
   tags: string
+  /** null when the export has no Billable column */
+  billable: boolean | null
   start: Date
   end: Date
 }
@@ -167,6 +170,7 @@ const COLS = {
   description: ['description'],
   task: ['task'],
   tags: ['tags'],
+  billable: ['billable'],
   startDate: ['start date'],
   startTime: ['start time'],
   endDate: ['end date'],
@@ -229,6 +233,7 @@ export function parseClockifyRows(rows: string[][]): ClockifyParseResult {
       task: cell(r, idx.task),
       description: cell(r, idx.description),
       tags: cell(r, idx.tags),
+      billable: idx.billable >= 0 ? parseBillable(cell(r, idx.billable)) : null,
       start,
       end
     })
@@ -243,6 +248,13 @@ export function parseClockifyFile(path: string): ClockifyParseResult {
   if (ext === '.xls') throw new Error('Old .xls files are not supported. Export as CSV or .xlsx instead.')
   const rows = ext === '.xlsx' ? readXlsx(buf) : parseCsv(buf.toString('utf8'))
   return parseClockifyRows(rows)
+}
+
+function parseBillable(v: string): boolean | null {
+  const s = v.trim().toLowerCase()
+  if (['yes', 'true', '1', 'y', 'ja', 'oui', 'sí', 'si'].includes(s)) return true
+  if (['no', 'false', '0', 'n', 'nein', 'non'].includes(s)) return false
+  return null
 }
 
 function detectDateOrder(samples: string[]): DateOrder {

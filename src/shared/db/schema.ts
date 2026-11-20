@@ -425,6 +425,37 @@ const MIGRATIONS: (string | Migration)[] = [
   ALTER TABLE tasks ADD COLUMN work_type_id INTEGER REFERENCES work_types(id) ON DELETE SET NULL;
   ALTER TABLE time_entries ADD COLUMN work_type_id INTEGER REFERENCES work_types(id) ON DELETE SET NULL;
   `
+  },
+  // 16: time categories (Forge #182): Clockify client › project pairs (and ones typed into a
+  // free-text timer) kept as categories instead of board tasks, optionally linked to an item so their
+  // time rolls up there. Entries get a category, Clockify tags and the billable flag. Existing
+  // Clockify entries get the category of their import_client / import_project.
+  {
+    present: (db) =>
+      hasTable(db, 'time_categories') && hasColumn(db, 'time_entries', 'category_id') && hasColumn(db, 'time_entries', 'billable'),
+    sql: `
+  CREATE TABLE time_categories (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    client      TEXT NOT NULL DEFAULT '' COLLATE NOCASE,
+    name        TEXT NOT NULL COLLATE NOCASE CHECK (length(trim(name)) > 0),
+    task_id     INTEGER REFERENCES tasks(id) ON DELETE SET NULL,
+    source      TEXT NOT NULL DEFAULT 'manual' CHECK (source IN ('clockify','manual')),
+    created_at  TEXT NOT NULL,
+    UNIQUE (client, name)
+  );
+  CREATE INDEX idx_time_categories_task ON time_categories(task_id);
+  ALTER TABLE time_entries ADD COLUMN category_id INTEGER REFERENCES time_categories(id) ON DELETE SET NULL;
+  ALTER TABLE time_entries ADD COLUMN tags TEXT NOT NULL DEFAULT '';
+  ALTER TABLE time_entries ADD COLUMN billable INTEGER;
+  CREATE INDEX idx_time_category ON time_entries(category_id);
+  INSERT OR IGNORE INTO time_categories (client, name, source, created_at)
+    SELECT DISTINCT trim(COALESCE(import_client, '')), trim(import_project), 'clockify', strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+    FROM time_entries WHERE import_project IS NOT NULL AND length(trim(import_project)) > 0;
+  UPDATE time_entries SET category_id = (
+    SELECT c.id FROM time_categories c
+    WHERE c.client = trim(COALESCE(time_entries.import_client, '')) AND c.name = trim(time_entries.import_project)
+  ) WHERE import_project IS NOT NULL;
+  `
   }
 ]
 

@@ -37,6 +37,10 @@ import type {
   ClockifyImportResult,
   ClockifyMapping,
   ClockifyPreview,
+  LifetimeTime,
+  TimeCategory,
+  TimeCategoryInput,
+  TimerStartInput,
   RunningTimer,
   TimeEntryFilter,
   TimeEntryInput,
@@ -308,6 +312,8 @@ export interface TimeApi {
   running(): Promise<RunningTimer | null>
   /** Start a timer on an item; stops any other running timer first */
   start(taskId: number): Promise<RunningTimer>
+  /** Free-text timer: description + item, category or client › project (Forge #182) */
+  startFree(input: TimerStartInput): Promise<RunningTimer>
   /** Stop the running timer (null if none was running) */
   stop(): Promise<TimeEntryWithPath | null>
   entries(filter?: TimeEntryFilter): Promise<TimeEntryWithPath[]>
@@ -331,6 +337,21 @@ export interface TimeApi {
   /** Items and entries that used it go back to inheriting */
   deleteWorkType(id: number): Promise<void>
   moveWorkType(id: number, index: number): Promise<WorkType[]>
+  /** Time categories (Clockify client › project), with totals and links */
+  categories(): Promise<TimeCategory[]>
+  createCategory(input: { client?: string; name: string; taskId?: number | null }): Promise<TimeCategory>
+  /** Rename, or link to an item (null unlinks) */
+  updateCategory(id: number, patch: TimeCategoryInput): Promise<TimeCategory>
+  deleteCategory(id: number): Promise<void>
+  /** All-time totals per vision › project › milestone and per Clockify client › project */
+  lifetime(): Promise<LifetimeTime>
+  /** Whether a Clockify API key is saved (the key itself never comes back) */
+  clockifyKeyStatus(): Promise<{ hasKey: boolean }>
+  /** Verify and save the Clockify API key in Windows Credential Manager; resolves the Clockify user name */
+  setClockifyKey(key: string): Promise<{ hasKey: boolean; user: string }>
+  removeClockifyKey(): Promise<{ hasKey: boolean }>
+  /** Read the whole Clockify history over the API (saved key) for the mapping screen */
+  fetchClockifyApi(): Promise<ClockifyPreview>
 }
 
 /** AI asset library. Files are shown via forge-asset://file/<id> and forge-asset://thumb/<id>. */
@@ -496,5 +517,15 @@ export const CHANNELS = {
   timeCreateWorkType: 'time:createWorkType',
   timeUpdateWorkType: 'time:updateWorkType',
   timeDeleteWorkType: 'time:deleteWorkType',
-  timeMoveWorkType: 'time:moveWorkType'
+  timeMoveWorkType: 'time:moveWorkType',
+  timeStartFree: 'time:startFree',
+  timeCategories: 'time:categories',
+  timeCreateCategory: 'time:createCategory',
+  timeUpdateCategory: 'time:updateCategory',
+  timeDeleteCategory: 'time:deleteCategory',
+  timeLifetime: 'time:lifetime',
+  timeClockifyKeyStatus: 'time:clockifyKeyStatus',
+  timeSetClockifyKey: 'time:setClockifyKey',
+  timeRemoveClockifyKey: 'time:removeClockifyKey',
+  timeFetchClockifyApi: 'time:fetchClockifyApi'
 } as const

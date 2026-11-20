@@ -16,6 +16,7 @@ import { addDays, parseLocalDate, toLocalDateString } from '@shared/db/dates.ts'
 import { useForge } from '../store'
 import { loadPref, savePref } from '../lib'
 import { WorkTypeChip, WorkTypeEditor, WorkTypeSelect, useWorkTypes } from '../components/WorkTypes'
+import { CategoriesTab, FreeTimerBar, ItemSelect, LifetimeTab, useTimerItems, type ItemOption } from '../components/TimeCategories'
 
 const api = window.forge
 
@@ -32,12 +33,14 @@ const PRESETS: { id: Preset; label: string }[] = [
   { id: 'custom', label: 'Custom' }
 ]
 
-type Tab = 'summary' | 'detailed' | 'timesheet' | 'types'
+type Tab = 'summary' | 'detailed' | 'timesheet' | 'lifetime' | 'categories' | 'types'
 
 const TABS: { id: Tab; label: string }[] = [
   { id: 'summary', label: 'Summary' },
   { id: 'detailed', label: 'Detailed' },
   { id: 'timesheet', label: 'Weekly timesheet' },
+  { id: 'lifetime', label: 'Lifetime' },
+  { id: 'categories', label: 'Clients & projects' },
   { id: 'types', label: 'Work types' }
 ]
 
@@ -320,7 +323,7 @@ export function TimeView(props: { onOpenTask: (id: number) => void }): React.JSX
           <div>
             <h1>Time</h1>
             <p className="muted">
-              {report && tab !== 'timesheet' && tab !== 'types'
+              {report && (tab === 'summary' || tab === 'detailed')
                 ? `${formatDuration(report.totalSeconds)} tracked · ${report.entryCount} entr${report.entryCount === 1 ? 'y' : 'ies'}`
                 : ' '}
             </p>
@@ -334,6 +337,8 @@ export function TimeView(props: { onOpenTask: (id: number) => void }): React.JSX
             </button>
           </div>
         </header>
+
+        <FreeTimerBar />
 
         <div className="money-tabs">
           <div className="segmented" role="tablist">
@@ -385,10 +390,12 @@ export function TimeView(props: { onOpenTask: (id: number) => void }): React.JSX
             />
           )}
           {tab === 'timesheet' && <WeeklyTimesheet today={today} workTypeId={workTypeId} onOpenTask={props.onOpenTask} />}
+          {tab === 'lifetime' && <LifetimeTab onOpenTask={props.onOpenTask} />}
+          {tab === 'categories' && <CategoriesTab onOpenTask={props.onOpenTask} />}
           {tab === 'types' && <WorkTypeEditor />}
         </div>
       </div>
-      {importing && <ClockifyImport projects={projects} onClose={() => setImporting(false)} />}
+      {importing && <ClockifyImport onClose={() => setImporting(false)} />}
     </div>
   )
 }
@@ -515,7 +522,9 @@ function Detailed(props: {
   const words = search.toLowerCase().split(/\s+/).filter(Boolean)
   const shown = entries.filter((e) => {
     if (props.projectId !== null && e.projectId !== props.projectId) return false
-    const hay = [e.title, ...e.path, e.note, e.workType?.name ?? ''].join(' ').toLowerCase()
+    const hay = [e.title, ...e.path, e.note, e.workType?.name ?? '', e.category?.client ?? '', e.category?.name ?? '', e.tags]
+      .join(' ')
+      .toLowerCase()
     return words.every((w) => hay.includes(w))
   })
   const total = shown.reduce((s, e) => s + e.seconds, 0)
@@ -669,14 +678,19 @@ function Detailed(props: {
                     <button
                       type="button"
                       className="link-btn time-table-item"
-                      disabled={e.taskId === null}
-                      onClick={() => e.taskId !== null && props.onOpenTask(e.taskId)}
+                      disabled={e.itemId === null}
+                      onClick={() => e.itemId !== null && props.onOpenTask(e.itemId)}
                     >
                       {e.title}
                     </button>
                     {e.path.length > 0 && <div className="muted time-table-path">{e.path.join(' › ')}</div>}
                     {e.note && <div className="time-table-note">{e.note}</div>}
+                    {e.category && e.itemId !== null && (
+                      <div className="muted time-table-path">{e.category.client ? `${e.category.client} › ${e.category.name}` : e.category.name}</div>
+                    )}
                     {e.source === 'clockify' && <span className="time-src">Clockify</span>}
+                    {e.tags && <span className="time-src">{e.tags}</span>}
+                    {e.billable && <span className="time-src">$</span>}
                   </td>
                   <td>
                     <select
@@ -823,54 +837,92 @@ function WeeklyTimesheet(props: {
 }
 
 /**
- * One-time Clockify import: pick the Detailed report export, then map each Clockify project to a
- * Forge Desk project (or keep it as imported), one at a time, then import.
+ * Clockify import (Forge #182): read the whole history over the Clockify API (key in Windows
+ * Credential Manager) or from a Detailed report export, then go through the Clockify projects one at
+ * a time: link each to a Forge Desk item or keep it as a category. Re-running skips what is in.
  */
-function ClockifyImport(props: { projects: { id: number; title: string }[]; onClose: () => void }): React.JSX.Element {
+function ClockifyImport(props: { onClose: () => void }): React.JSX.Element {
   const forge = useForge()
+  const items = useTimerItems()
   const [preview, setPreview] = useState<ClockifyPreview | null>(null)
   const [step, setStep] = useState(0)
   const [mapping, setMapping] = useState<ClockifyMapping>({})
-  const [busy, setBusy] = useState(false)
+  const [busy, setBusy] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [done, setDone] = useState<string | null>(null)
+  const [hasKey, setHasKey] = useState<boolean | null>(null)
+  const [keyInput, setKeyInput] = useState('')
 
-  const pick = async (): Promise<void> => {
+  useEffect(() => {
+    api.time
+      .clockifyKeyStatus()
+      .then((s) => setHasKey(s.hasKey))
+      .catch(() => setHasKey(false))
+  }, [])
+
+  const load = async (what: string, fn: () => Promise<ClockifyPreview | null>): Promise<void> => {
     setError(null)
-    setBusy(true)
+    setBusy(what)
     try {
-      const p = await api.time.pickClockifyFile()
+      const p = await fn()
       if (!p) return
       setPreview(p)
-      setMapping(Object.fromEntries(p.projects.map((cp) => [cp.name, cp.suggestedProjectId])))
+      setMapping(Object.fromEntries(p.projects.map((cp) => [cp.key, cp.suggestedProjectId])))
       setStep(0)
     } catch (e) {
       setError((e as Error).message)
     } finally {
-      setBusy(false)
+      setBusy(null)
+    }
+  }
+
+  const saveKey = async (): Promise<void> => {
+    setError(null)
+    setBusy('key')
+    try {
+      const r = await api.time.setClockifyKey(keyInput)
+      setKeyInput('')
+      setHasKey(r.hasKey)
+      setDone(null)
+    } catch (e) {
+      setError((e as Error).message)
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  const removeKey = async (): Promise<void> => {
+    try {
+      setHasKey((await api.time.removeClockifyKey()).hasKey)
+    } catch (e) {
+      setError((e as Error).message)
     }
   }
 
   const runImport = async (): Promise<void> => {
-    setBusy(true)
+    setBusy('import')
     try {
       const r = await api.time.importClockify(mapping)
       setDone(
         `Imported ${r.imported} entr${r.imported === 1 ? 'y' : 'ies'}` +
           (r.matchedItems ? ` (${r.matchedItems} matched to items by Clockify task name)` : '') +
-          (r.keptAsImported ? `, ${r.keptAsImported} kept as imported` : '') +
+          (r.keptAsImported ? `, ${r.keptAsImported} in unlinked categories` : '') +
           (r.skipped ? `. ${r.skipped} were already imported and skipped.` : '.')
       )
       await forge.refresh()
     } catch (e) {
       setError((e as Error).message)
     } finally {
-      setBusy(false)
+      setBusy(null)
     }
   }
 
   const cp = preview?.projects[step]
   const atSummary = preview !== null && step >= preview.projects.length
+  const itemTitle = (id: number | null | undefined): string => {
+    const i = id != null ? items.find((x: ItemOption) => x.id === id) : undefined
+    return i ? (i.path ? `${i.path} › ${i.title}` : i.title) : 'Keep as a category'
+  }
 
   return (
     <div className="modal-backdrop" onClick={props.onClose}>
@@ -885,6 +937,7 @@ function ClockifyImport(props: { projects: { id: number; title: string }[]; onCl
         {done ? (
           <>
             <p>{done}</p>
+            <p className="muted small-print">Link the remaining categories one at a time under Time › Clients &amp; projects.</p>
             <div className="modal-actions">
               <button type="button" className="btn primary" onClick={props.onClose}>
                 Done
@@ -893,14 +946,53 @@ function ClockifyImport(props: { projects: { id: number; title: string }[]; onCl
           </>
         ) : !preview ? (
           <>
-            <p>
-              In Clockify, open <b>Reports › Detailed</b>, choose the whole date range you want, then{' '}
-              <b>Export › Save as CSV</b> (or Excel). Pick that file here. Nothing is imported until you've mapped the
-              projects and confirmed; importing the same file again skips entries that are already in.
+            <h3>Whole history from Clockify (API)</h3>
+            {hasKey ? (
+              <>
+                <p className="muted">
+                  An API key is saved in Windows Credential Manager. This reads every finished entry in every workspace
+                  (client, project, task, description, tags, billable, start and end).
+                </p>
+                <div className="modal-actions">
+                  <button type="button" className="btn ghost" onClick={() => void removeKey()}>
+                    Forget key
+                  </button>
+                  <span className="spacer" />
+                  <button type="button" className="btn primary" disabled={busy !== null} onClick={() => void load('api', () => api.time.fetchClockifyApi())}>
+                    {busy === 'api' ? 'Reading Clockify…' : 'Read from Clockify'}
+                  </button>
+                </div>
+              </>
+            ) : (
+              <>
+                <p className="muted">
+                  In Clockify open <b>Profile settings</b> (your avatar, top right) › <b>API</b> › <b>Generate</b>, copy the
+                  key and paste it here. It's kept only in Windows Credential Manager.
+                </p>
+                <div className="toolbar">
+                  <input
+                    type="password"
+                    placeholder="Clockify API key"
+                    value={keyInput}
+                    onChange={(e) => setKeyInput(e.target.value)}
+                    onKeyDown={(e) => e.key === 'Enter' && keyInput && void saveKey()}
+                    aria-label="Clockify API key"
+                  />
+                  <button type="button" className="btn primary" disabled={!keyInput || busy !== null} onClick={() => void saveKey()}>
+                    {busy === 'key' ? 'Checking…' : 'Save key'}
+                  </button>
+                </div>
+              </>
+            )}
+            <h3>Or a Detailed report file</h3>
+            <p className="muted">
+              In Clockify, open <b>Reports › Detailed</b>, choose the whole date range, then <b>Export › Save as CSV</b> (or
+              Excel). Nothing is imported until you've gone through the projects and confirmed; importing again skips entries
+              that are already in.
             </p>
             <div className="modal-actions">
-              <button type="button" className="btn primary" disabled={busy} onClick={() => void pick()}>
-                {busy ? 'Reading…' : 'Choose file…'}
+              <button type="button" className="btn" disabled={busy !== null} onClick={() => void load('file', () => api.time.pickClockifyFile())}>
+                {busy === 'file' ? 'Reading…' : 'Choose file…'}
               </button>
             </div>
           </>
@@ -912,25 +1004,25 @@ function ClockifyImport(props: { projects: { id: number; title: string }[]; onCl
               {preview.alreadyImported > 0 && ` · ${preview.alreadyImported} already imported (will be skipped)`}
             </p>
             <ul className="clockify-summary">
-              {preview.projects.map((p) => {
-                const target = mapping[p.name]
-                return (
-                  <li key={p.name}>
-                    <span>{p.name}</span>
-                    <span className="muted"> → </span>
-                    <span>{target != null ? props.projects.find((fp) => fp.id === target)?.title : 'Keep as imported'}</span>
-                    <span className="muted"> · {formatDuration(p.seconds)}</span>
-                  </li>
-                )
-              })}
+              {preview.projects.map((p) => (
+                <li key={p.key}>
+                  <span>
+                    {p.client && <span className="muted">{p.client} › </span>}
+                    {p.name}
+                  </span>
+                  <span className="muted"> → </span>
+                  <span>{itemTitle(mapping[p.key])}</span>
+                  <span className="muted"> · {formatDuration(p.seconds)}</span>
+                </li>
+              ))}
             </ul>
             <div className="modal-actions">
               <button type="button" className="btn ghost" onClick={() => setStep(preview.projects.length - 1)}>
                 Back
               </button>
               <span className="spacer" />
-              <button type="button" className="btn primary" disabled={busy} onClick={() => void runImport()}>
-                {busy ? 'Importing…' : `Import ${preview.entryCount - preview.alreadyImported} entries`}
+              <button type="button" className="btn primary" disabled={busy !== null} onClick={() => void runImport()}>
+                {busy === 'import' ? 'Importing…' : `Import ${preview.entryCount - preview.alreadyImported} entries`}
               </button>
             </div>
           </>
@@ -948,26 +1040,22 @@ function ClockifyImport(props: { projects: { id: number; title: string }[]; onCl
                 </p>
               </div>
               <label className="field">
-                <span>Put this time on</span>
-                <select
-                  value={mapping[cp.name] ?? ''}
-                  onChange={(e) => setMapping({ ...mapping, [cp.name]: e.target.value ? Number(e.target.value) : null })}
-                >
-                  <option value="">Keep as imported (“Clockify: {cp.name}”)</option>
-                  {props.projects.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.title}
-                    </option>
-                  ))}
-                </select>
+                <span>Roll this time up to</span>
+                <ItemSelect
+                  value={mapping[cp.key] ?? null}
+                  items={items}
+                  emptyLabel={`Keep as a category (“${cp.client ? `${cp.client} › ` : ''}${cp.name}”)`}
+                  onChange={(id) => setMapping({ ...mapping, [cp.key]: id })}
+                />
               </label>
               <p className="muted small-print">
-                Mapped entries go on the item under that project whose title matches the Clockify task name, else on the
-                project itself.
+                No board tasks are created. A linked project's entries go on the item under it whose title matches the
+                Clockify task name, else they count for the linked item. You can link or unlink later under Clients &amp;
+                projects.
               </p>
               {preview.warnings.length > 0 && step === 0 && (
                 <details className="small-print">
-                  <summary>{preview.warnings.length} row(s) couldn't be read</summary>
+                  <summary>{preview.warnings.length} note(s) from reading</summary>
                   <ul>
                     {preview.warnings.map((w) => (
                       <li key={w}>{w}</li>
@@ -978,6 +1066,9 @@ function ClockifyImport(props: { projects: { id: number; title: string }[]; onCl
               <div className="modal-actions">
                 <button type="button" className="btn ghost" disabled={step === 0} onClick={() => setStep(step - 1)}>
                   Back
+                </button>
+                <button type="button" className="btn ghost" onClick={() => setStep(preview.projects.length)}>
+                  Skip to summary
                 </button>
                 <span className="spacer" />
                 <button type="button" className="btn primary" onClick={() => setStep(step + 1)}>

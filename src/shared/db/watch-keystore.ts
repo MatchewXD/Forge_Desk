@@ -33,14 +33,14 @@ public static class ForgeDeskCred {
   [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
   static extern bool CredDeleteW(string target, UInt32 type, UInt32 flags);
   [DllImport("advapi32.dll")] static extern void CredFree(IntPtr p);
-  public static void Write(string target, string secret) {
+  public static void Write(string target, string secret, string comment) {
     byte[] b = Encoding.Unicode.GetBytes(secret);
     IntPtr p = Marshal.AllocHGlobal(b.Length);
     Marshal.Copy(b, 0, p, b.Length);
     try {
       CREDENTIAL c = new CREDENTIAL();
       c.Type = 1; c.TargetName = target; c.UserName = "Forge Desk"; c.Persist = 2;
-      c.Comment = "Anthropic API key for Forge Desk Watch List summaries";
+      c.Comment = comment;
       c.CredentialBlobSize = (UInt32)b.Length; c.CredentialBlob = p;
       if (!CredWriteW(ref c, 0)) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
     } finally { Marshal.FreeHGlobal(p); }
@@ -95,10 +95,13 @@ function runPowerShell(script: string, stdin = ''): Promise<string> {
 /** The API key in Windows Credential Manager (Control Panel › Credential Manager › Windows Credentials). */
 export class WindowsCredentialStore implements ApiKeyStore {
   readonly target: string
+  readonly comment: string
 
-  constructor(target: string = DEFAULT_CREDENTIAL_TARGET) {
+  constructor(target: string = DEFAULT_CREDENTIAL_TARGET, comment = 'Anthropic API key for Forge Desk Watch List summaries') {
     if (!/^[\w ./-]+$/.test(target)) throw new Error('Invalid credential name')
+    if (!/^[\w ./()-]*$/.test(comment)) throw new Error('Invalid credential comment')
     this.target = target
+    this.comment = comment
   }
 
   async get(): Promise<string | null> {
@@ -109,7 +112,7 @@ export class WindowsCredentialStore implements ApiKeyStore {
   }
 
   async set(key: string): Promise<void> {
-    await runPowerShell(`${CRED_TYPE}\n[ForgeDeskCred]::Write('${this.target}', [Console]::In.ReadToEnd())`, key)
+    await runPowerShell(`${CRED_TYPE}\n[ForgeDeskCred]::Write('${this.target}', [Console]::In.ReadToEnd(), '${this.comment}')`, key)
   }
 
   async delete(): Promise<void> {

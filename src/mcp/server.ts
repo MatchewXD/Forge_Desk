@@ -29,6 +29,9 @@ import {
   type TimeGroupBy,
   WatchRepository,
   formatDuration,
+  formatHours,
+  lifetimeMark,
+  type LifetimeNode,
   addDays,
   defaultDbPath,
   recapToMarkdown,
@@ -915,16 +918,33 @@ server.registerTool(
   {
     title: 'Start timer',
     description:
-      "Start the user's time-tracking timer on an item (project, milestone, task or micro-task; not a vision). " +
-      'Only one timer runs at a time: a running timer on another item is stopped first (its time is kept). ' +
-      'Starting the item that is already running changes nothing. The timer shows in the Forge Desk sidebar.',
+      "Start the user's time-tracking timer, like Clockify: a free-text description (note) plus an item " +
+      '(task_id: project, milestone, task or micro-task; not a vision), a time category (category_id, see ' +
+      'list_time_categories), or a Clockify-style client + project by name (found or created; e.g. client ' +
+      '"Together Forge", project "Reviews"). Give at least one of task_id / category_id / project. Only one ' +
+      'timer runs at a time: a running timer is stopped first (its time is kept). Starting the same item and ' +
+      'category again changes nothing unless a different note is given (that starts a new entry). The timer ' +
+      'shows in the Forge Desk sidebar.',
     inputSchema: {
-      task_id: id,
-      note: z.string().optional().describe('Optional note on the time entry'),
+      task_id: id.optional().describe('The item to track time on'),
+      category_id: id.optional().describe('A time category (client › project) from list_time_categories'),
+      client: z.string().optional().describe('With project: the Clockify-style client (umbrella), e.g. "Big Picture"'),
+      project: z.string().optional().describe('A Clockify-style project name; the category is created if new'),
+      note: z.string().optional().describe('Description of the work ("Reviewing new Forge Desk features")'),
       work_type_id: id.optional().describe("Work type for this entry only (default: the item's, see list_work_types)")
     }
   },
-  (a) => run(() => time.startTimer(a.task_id, { note: a.note, workTypeId: a.work_type_id }))
+  (a) =>
+    run(() =>
+      time.start({
+        taskId: a.task_id,
+        categoryId: a.category_id,
+        client: a.client,
+        project: a.project,
+        note: a.note,
+        workTypeId: a.work_type_id
+      })
+    )
 )
 
 server.registerTool(
@@ -1034,6 +1054,79 @@ server.registerTool(
     annotations: { readOnlyHint: true }
   },
   () => run(() => ({ workTypes: time.listWorkTypes() }))
+)
+
+server.registerTool(
+  'list_time_categories',
+  {
+    title: 'List time categories',
+    description:
+      'Time categories: Clockify client › project pairs from the Clockify import (source "clockify") and ones ' +
+      'typed into a free-text timer ("manual"), with their entry count, total seconds, first/last entry and the ' +
+      'Forge Desk item each is linked to (taskId; null = unlinked, its time shows under its own label). A linked ' +
+      "category's time rolls up to that item and its parents. suggestedTaskId = an item with the same title.",
+    inputSchema: {
+      unlinked_only: z.boolean().optional().describe('Only categories not linked to an item')
+    },
+    annotations: { readOnlyHint: true }
+  },
+  (a) =>
+    run(() => {
+      const list = time.listCategories().filter((c) => !a.unlinked_only || c.taskId === null)
+      return { categories: list.map((c) => ({ ...c, duration: formatDuration(c.seconds) })) }
+    })
+)
+
+server.registerTool(
+  'update_time_category',
+  {
+    title: 'Update time category',
+    description:
+      'Link a time category (Clockify client › project) to a Forge Desk item so its time rolls up there ' +
+      '(task_id: project, milestone, task or micro-task; null unlinks), or rename its client / project. ' +
+      'No board tasks are created.',
+    inputSchema: {
+      id,
+      task_id: id.nullable().optional().describe('Item to link to (null = unlink)'),
+      client: z.string().optional(),
+      name: z.string().optional().describe('Project name')
+    }
+  },
+  (a) => run(() => time.updateCategory(a.id, { taskId: a.task_id, client: a.client, name: a.name }))
+)
+
+server.registerTool(
+  'get_lifetime_time',
+  {
+    title: 'Get lifetime time totals',
+    description:
+      'All time ever tracked (including the imported Clockify history): per vision › project › milestone ' +
+      '(time on an item or on a category linked to it), per Clockify client › project, time on no item, and ' +
+      'per work type. Each total has a "duration" and "hours" text, and visions/projects carry their last ' +
+      'reached hour mark (1, 5, 10, 25, 50, 100, 250, 500, 1000 … h) and the next one.',
+    inputSchema: {},
+    annotations: { readOnlyHint: true }
+  },
+  () =>
+    run(() => {
+      const life = time.getLifetime()
+      const node = (n: LifetimeNode): unknown => ({
+        ...n,
+        hours: formatHours(n.seconds),
+        mark: lifetimeMark(n.seconds),
+        children: n.children.map(node)
+      })
+      return {
+        ...life,
+        total: formatHours(life.totalSeconds),
+        visions: life.visions.map(node),
+        clients: life.clients.map((c) => ({
+          ...c,
+          hours: formatHours(c.seconds),
+          projects: c.projects.map((p) => ({ ...p, hours: formatHours(p.seconds) }))
+        }))
+      }
+    })
 )
 
 const shutdown = (): void => {
