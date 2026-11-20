@@ -10,7 +10,7 @@ import { join, resolve } from 'node:path'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { addDays, toLocalDateString } from '../src/shared/db/dates.ts'
-import { VideoRepository, WatchRepository, openDatabase } from '../src/shared/db/index.ts'
+import { TaskRepository, VideoRepository, WatchRepository, openDatabase } from '../src/shared/db/index.ts'
 import { CalendarService } from '../src/shared/calendar/index.ts'
 import { DpapiCredentialStore } from '../src/shared/email/index.ts'
 import { startMockImap } from './imap-mock.ts'
@@ -133,6 +133,7 @@ try {
     'search_assets',
     'set_countdown',
     'set_queue_paused',
+    'set_queue_shutdown_when_done',
     'set_up_next',
     'start_timer',
     'stop_timer',
@@ -278,6 +279,23 @@ try {
   assert.equal(qs.paused, true)
   assert.equal(qs.status, 'stopped') // pausing can't start a stopped runner
   assert.equal((await call('set_queue_paused', { paused: false })).paused, false)
+  // "shut down when done": off by default, refused while stopped, switchable during a run
+  assert.deepEqual([qs.shutdownWhenDone, qs.shutdownAt], [false, null])
+  await assert.rejects(call('set_queue_shutdown_when_done', { on: true }), /work queue is stopped/)
+  {
+    const qdb = openDatabase(join(dir, 'test.db'))
+    new TaskRepository(qdb).queueStart(1) // what `queue.ts start` does
+    qdb.close()
+  }
+  qs = await call('set_queue_shutdown_when_done', { on: true })
+  assert.deepEqual([qs.status, qs.shutdownWhenDone, qs.shutdownAt], ['idle', true, null])
+  assert.equal((await call('get_queue_status')).shutdownWhenDone, true)
+  assert.equal((await call('set_queue_shutdown_when_done', { on: false })).shutdownWhenDone, false)
+  {
+    const qdb = openDatabase(join(dir, 'test.db'))
+    new TaskRepository(qdb).queueStop('stopped by the test')
+    qdb.close()
+  }
 
   // AI asset library
   let found2 = await call('search_assets', {})

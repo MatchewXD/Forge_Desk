@@ -116,6 +116,8 @@ const PRIORITY_RANK: Record<Priority, number> = { urgent: 0, high: 1, medium: 2,
 export const QUEUE_STALE_SECONDS = 150
 /** While on a task the runner can't heartbeat (a subagent is working), so allow much longer. */
 export const QUEUE_STALE_RUNNING_SECONDS = 4 * 3600
+/** queue_state.stopped_reason when a session ends at its time limit (the only end that shuts down). */
+export const QUEUE_TIME_LIMIT_REASON = 'time limit reached'
 
 interface QueueRow {
   id: number
@@ -127,6 +129,9 @@ interface QueueRow {
   heartbeat_at: string | null
   stopped_reason: string | null
   blocked_streak: number
+  shutdown_when_done: number
+  shutdown_at: string | null
+  last_task_id: number | null
   updated_at: string | null
 }
 
@@ -740,7 +745,10 @@ export class TaskRepository {
       heartbeatAgeSeconds: age,
       alive: r.status !== 'stopped' && age !== null && age <= limit,
       stoppedReason: r.stopped_reason,
-      blockedStreak: r.blocked_streak
+      blockedStreak: r.blocked_streak,
+      shutdownWhenDone: r.shutdown_when_done === 1,
+      shutdownAt: r.shutdown_at,
+      lastTaskId: r.last_task_id
     }
   }
 
@@ -748,7 +756,7 @@ export class TaskRepository {
    * Start a queue session for `hours` (0 < hours <= QUEUE_MAX_HOURS = 16). Refuses if another runner is alive,
    * unless `force` (e.g. the previous session crashed but its heartbeat is still recent).
    */
-  queueStart(hours: number, opts: { force?: boolean; now?: Date } = {}): QueueStatus {
+  queueStart(hours: number, opts: { force?: boolean; shutdownWhenDone?: boolean; now?: Date } = {}): QueueStatus {
     if (!(hours > 0 && hours <= QUEUE_MAX_HOURS)) {
       throw new TaskError(`Queue hours must be more than 0 and at most ${QUEUE_MAX_HOURS}`)
     }
@@ -763,7 +771,8 @@ export class TaskRepository {
     const ends = new Date(now.getTime() + hours * 3_600_000).toISOString()
     this.updateQueue({
       status: 'idle', paused: 0, current_task_id: null, started_at: now.toISOString(), ends_at: ends,
-      heartbeat_at: now.toISOString(), stopped_reason: null, blocked_streak: 0
+      heartbeat_at: now.toISOString(), stopped_reason: null, blocked_streak: 0,
+      shutdown_when_done: opts.shutdownWhenDone ? 1 : 0, shutdown_at: null, last_task_id: null
     })
     return this.getQueueStatus(now)
   }
@@ -793,7 +802,9 @@ export class TaskRepository {
     const r = this.queueRow()
     const streak = task.status === 'blocked' ? r.blocked_streak + 1 : 0
     const status: QueueStatusValue = r.status === 'stopped' ? 'stopped' : r.paused ? 'paused' : 'idle'
-    this.updateQueue({ status, current_task_id: null, blocked_streak: streak, heartbeat_at: now.toISOString() })
+    this.updateQueue({
+      status, current_task_id: null, last_task_id: taskId, blocked_streak: streak, heartbeat_at: now.toISOString()
+    })
     return { taskStatus: task.status, queue: this.getQueueStatus(now) }
   }
 
@@ -812,6 +823,50 @@ export class TaskRepository {
     if (status === 'idle' && paused) status = 'paused'
     else if (status === 'paused' && !paused) status = 'idle'
     this.updateQueue({ paused: paused ? 1 : 0, status })
+    return this.getQueueStatus(now)
+  }
+
+  /**
+   * Switch "shut down the PC when done" on or off for the current session (MCP
+   * set_queue_shutdown_when_done, the app's queue badge). Only while a session is going: a stopped
+   * runner has nothing left to finish (start one with `/work-queue <hours> shutdown`), and once the
+   * shutdown is scheduled it can only be cancelled on the PC itself (`shutdown /a`).
+   */
+  setQueueShutdownWhenDone(on: boolean, now: Date = new Date()): QueueStatus {
+    const r = this.queueRow()
+    if (r.status === 'stopped') {
+      throw new TaskError(
+        'The work queue is stopped, so there is no run to finish. Start it with "/work-queue <hours> shutdown" in Claude Code.'
+      )
+    }
+    this.updateQueue({ shutdown_when_done: on ? 1 : 0 })
+    return this.getQueueStatus(now)
+  }
+
+  /**
+   * Should the runner schedule the shutdown now? Only when the switch is on, the session has
+   * stopped because its time limit was reached, no task is running, and it isn't scheduled yet.
+   * Stopping for any other reason (Matt, 3 blocked in a row, a denied permission) never shuts down.
+   */
+  queueShutdownDue(): boolean {
+    const r = this.queueRow()
+    return (
+      r.shutdown_when_done === 1 &&
+      r.status === 'stopped' &&
+      r.stopped_reason === QUEUE_TIME_LIMIT_REASON &&
+      r.current_task_id == null &&
+      r.shutdown_at == null
+    )
+  }
+
+  /**
+   * Record a scheduled shutdown at `at`: in the queue status, and as a note on the session's last
+   * task (`note` is its text; nothing is noted if the session handled no task).
+   */
+  queueShutdownScheduled(at: Date, note: string, now: Date = new Date()): QueueStatus {
+    const r = this.queueRow()
+    this.updateQueue({ shutdown_at: at.toISOString() })
+    if (r.last_task_id != null && this.getTask(r.last_task_id)) this.addNote(r.last_task_id, note, 'claude-code')
     return this.getQueueStatus(now)
   }
 

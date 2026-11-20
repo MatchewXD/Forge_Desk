@@ -508,6 +508,17 @@ const MIGRATIONS: (string | Migration)[] = [
     added_at  TEXT NOT NULL
   );
   `
+  },
+  // 19: /work-queue "shut down the PC when done" (Forge #183; its branch's "migration 15"): the switch, when the shutdown was
+  // scheduled (null = not scheduled), and the last task the runner handled (for the note).
+  // Written while other review branches are open, so it carries a present() check too.
+  {
+    present: (db) => hasColumn(db, 'queue_state', 'shutdown_when_done'),
+    sql: `
+  ALTER TABLE queue_state ADD COLUMN shutdown_when_done INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE queue_state ADD COLUMN shutdown_at TEXT;
+  ALTER TABLE queue_state ADD COLUMN last_task_id INTEGER REFERENCES tasks(id) ON DELETE SET NULL;
+  `
   }
 ]
 
@@ -523,7 +534,7 @@ const isPresent = (db: DatabaseSync, m: string | Migration): boolean | undefined
  *   there.
  * - Migrations without a check (1-5, all shipped in order on main) trust user_version.
  * - Migrations 9-14 (renumbered from parallel branches' "migration 9"/"10") have checks too, and so
- *   does 15 (Up Next).
+ *   do 15-19 (renumbered from the Nov 20 branches' "migration 15"/"16"/"17"; Forge #188).
  */
 function nextMigration(db: DatabaseSync, version: number): { index: number; skip: boolean } | null {
   for (let i = 0; i < MIGRATIONS.length; i++) {
@@ -541,7 +552,7 @@ function nextMigration(db: DatabaseSync, version: number): { index: number; skip
  * Runs pending migrations, each in its own transaction. Foreign keys are switched off while
  * they run (the PRAGMA is a no-op inside a transaction, so it's set outside) so a migration can
  * rebuild a table, and each one must pass foreign_key_check before it commits. Which migrations are
- * pending is decided by nextMigration(): user_version, plus a schema check for migrations 6-14.
+ * pending is decided by nextMigration(): user_version, plus a schema check for migrations 6-19.
  */
 export function migrate(db: DatabaseSync): void {
   const userVersion = (): number =>

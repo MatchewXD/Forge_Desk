@@ -1,6 +1,6 @@
 // Up Next: a short, ordered list of items Matt picked to work on next (Forge #176). The first one is
 // "Now". Pure module (types + helpers): safe to import from the renderer. The table lives in SQLite
-// (`up_next`, migration 15) and its rules in UpNextRepository (up-next-repository.ts).
+// (`up_next`, migration 18) and its rules in UpNextRepository (up-next-repository.ts).
 import type { Level, TaskNode, TaskWithPath, TodayView } from './model.ts'
 import { addDays } from './dates.ts'
 

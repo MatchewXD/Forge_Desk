@@ -502,14 +502,18 @@ try {
   // 6-14 by the integration branches (Forge #148, #170). A real DB may have been opened with any one of
   // those branches (its user_version, only that branch's schema); every shape must upgrade to the full
   // schema, keep its data, and run each seed at most once.
+  // Migrations 15-19 again came from parallel branches (Forge #188): #178 work types "15", #182 time
+  // categories "16" and #180 Video Stats "17" (a chain), #176 Up Next "15" (also in #177 and #181) and
+  // #183 queue shutdown "15". Renumbered 15 work types, 16 time categories, 17 Video Stats, 18 Up Next,
+  // 19 queue shutdown.
   {
-    assert.equal(SCHEMA_VERSION, 18)
+    assert.equal(SCHEMA_VERSION, 19)
     const tableExists = (d: DatabaseSync, name: string): boolean =>
       d.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name) !== undefined
     const columnExists = (d: DatabaseSync, table: string, col: string): boolean =>
       d.prepare('SELECT 1 FROM pragma_table_info(?) WHERE name = ?').get(table, col) !== undefined
     const base = [6, 7, 8] // claude/integration-2026-11-19 (#148), where every "migration 9" branch started
-    const variants: { name: string; version: number; apply: number[] }[] = [
+    const variants: { name: string; version: number; apply: number[]; clockify?: boolean }[] = [
       { name: 'v5 (main before the merges; the real DB)', version: 5, apply: [] },
       { name: 'v6 daily minimums (#142)', version: 6, apply: [6] },
       { name: 'v6 AI asset library (#63)', version: 6, apply: [7] },
@@ -523,8 +527,11 @@ try {
       { name: 'v9 time tracking (#165)', version: 9, apply: [...base, 13] },
       { name: 'v10 Watch List summaries (#166, on top of Patreon)', version: 10, apply: [...base, 10, 14] },
       { name: 'v14 main before work types (#178)', version: 14, apply: [...base, 9, 10, 11, 12, 13, 14] },
-      { name: 'v15 work types (#178), with Clockify imports', version: 15, apply: [...base, 9, 10, 11, 12, 13, 14, 15] },
-      { name: 'v16 time categories (#182)', version: 16, apply: [...base, 9, 10, 11, 12, 13, 14, 15, 16] }
+      { name: 'v15 work types (#178), with Clockify imports', version: 15, apply: [...base, 9, 10, 11, 12, 13, 14, 15], clockify: true },
+      { name: 'v16 time categories (#182)', version: 16, apply: [...base, 9, 10, 11, 12, 13, 14, 15, 16] },
+      { name: 'v17 Video Stats (#180)', version: 17, apply: [...base, 9, 10, 11, 12, 13, 14, 15, 16, 17] },
+      { name: 'v15 Up Next (#176, #177 Map, #181 Now)', version: 15, apply: [...base, 9, 10, 11, 12, 13, 14, 18] },
+      { name: 'v15 queue shutdown (#183)', version: 15, apply: [...base, 9, 10, 11, 12, 13, 14, 19] }
     ]
     const tables = [
       'app_settings', 'asset_roots', 'assets', 'asset_tags', 'watch_channels', 'watch_videos',
@@ -547,7 +554,9 @@ try {
         raw.exec("INSERT INTO time_entries (task_id, started_at, ended_at, created_at, updated_at) VALUES (2, '2026-11-19T10:00:00.000Z', '2026-11-19T11:00:00.000Z', 'x', 'x')")
       }
       if (v.apply.includes(14)) raw.exec("UPDATE watch_channels SET mode = 'summarize'")
-      if (v.version === 15) {
+      if (v.apply.includes(18)) raw.exec("INSERT INTO up_next (task_id, position, added_at) VALUES (2, 0, 'x')")
+      if (v.apply.includes(19)) raw.exec('UPDATE queue_state SET last_task_id = 2')
+      if (v.clockify) {
         // Two Clockify entries of one client › project: migration 16 gives them one category.
         for (const h of ['12', '13']) {
           raw.exec(
@@ -569,6 +578,7 @@ try {
           assert.ok(columnExists(d, 'watch_channels', 'mode'), v.name)
           assert.ok(columnExists(d, 'tasks', 'work_type_id') && columnExists(d, 'time_entries', 'work_type_id'), v.name)
           assert.equal((d.prepare('SELECT count(*) AS n FROM work_types').get() as { n: number }).n, 7, `${v.name}: work types seeded once`)
+          assert.ok(columnExists(d, 'queue_state', 'shutdown_when_done') && columnExists(d, 'queue_state', 'last_task_id'), v.name)
           for (const t of tables) assert.ok(tableExists(d, t), `${v.name}: ${t}`)
           const task = d.prepare('SELECT title, daily_minimum FROM tasks WHERE id = 1').get() as {
             title: string
@@ -588,11 +598,18 @@ try {
           assert.equal((d.prepare('SELECT count(*) AS n FROM ideas').get() as { n: number }).n, v.apply.includes(12) ? 1 : 0, v.name)
           assert.equal(
             (d.prepare('SELECT count(*) AS n FROM time_entries').get() as { n: number }).n,
-            (v.apply.includes(13) ? 1 : 0) + (v.version === 15 ? 2 : 0),
+            (v.apply.includes(13) ? 1 : 0) + (v.clockify ? 2 : 0),
             v.name
           )
           assert.ok(columnExists(d, 'time_entries', 'category_id') && columnExists(d, 'time_entries', 'billable'), v.name)
-          if (v.version === 15) {
+          assert.deepEqual(
+            (d.prepare('SELECT task_id FROM up_next').all() as { task_id: number }[]).map((x) => x.task_id),
+            v.apply.includes(18) ? [2] : [],
+            `${v.name}: Up Next kept`
+          )
+          const q = d.prepare('SELECT shutdown_when_done, last_task_id FROM queue_state').get() as { shutdown_when_done: number; last_task_id: number | null }
+          assert.deepEqual([q.shutdown_when_done, q.last_task_id], [0, v.apply.includes(19) ? 2 : null], `${v.name}: shutdown off after upgrade`)
+          if (v.clockify) {
             const cats = d.prepare('SELECT id, client, name, source FROM time_categories').all() as { id: number; client: string; name: string; source: string }[]
             assert.deepEqual(cats.map((c) => [c.client, c.name, c.source]), [['MatchewXD Game Guides', 'Arc Raiders: DPS Guide', 'clockify']], v.name)
             const linked = d.prepare('SELECT count(*) AS n FROM time_entries WHERE category_id = ?').get(cats[0].id) as { n: number }
@@ -620,6 +637,18 @@ try {
     assert.ok(tableExists(d1, 'ideas') && tableExists(d1, 'idea_images'))
     assert.equal((d1.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, SCHEMA_VERSION)
     d1.close()
+
+    // 19 (Forge #183, its branch's 15): a DB at user_version 15 from another branch's migration 15 (no shutdown
+    // columns) still gets them; queue status reads them (off by default).
+    const p15 = join(dir, 'variant-15-other.db')
+    const d2 = openDatabase(p15)
+    d2.exec('ALTER TABLE queue_state DROP COLUMN last_task_id; ALTER TABLE queue_state DROP COLUMN shutdown_at; ALTER TABLE queue_state DROP COLUMN shutdown_when_done')
+    d2.close()
+    const d3 = openDatabase(p15)
+    assert.ok(columnExists(d3, 'queue_state', 'shutdown_when_done') && columnExists(d3, 'queue_state', 'shutdown_at'))
+    const qs15 = new TaskRepository(d3).getQueueStatus()
+    assert.deepEqual([qs15.shutdownWhenDone, qs15.shutdownAt, qs15.lastTaskId], [false, null, null])
+    d3.close()
   }
 
   // Kanban board grouping (src/shared/db/board.ts) over a real active tree

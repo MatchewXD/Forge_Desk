@@ -138,6 +138,8 @@ export interface ForgeApi {
   deleteTask(id: number): Promise<void>
   dbPath(): Promise<string>
   getQueueStatus(): Promise<QueueStatus>
+  /** "Shut down the PC when done" for the running /work-queue session (refused while stopped) */
+  setQueueShutdownWhenDone(on: boolean): Promise<QueueStatus>
   /** Saved Supabase URL + public anon key for the website taskboard, or null */
   getWebsiteConfig(): Promise<WebsiteConfig | null>
   /** Validate and save it (rejects service-role / secret keys) */
@@ -449,6 +451,7 @@ export const CHANNELS = {
   deleteTask: 'tasks:delete',
   dbPath: 'app:dbPath',
   getQueueStatus: 'queue:status',
+  setQueueShutdownWhenDone: 'queue:setShutdownWhenDone',
   getWebsiteConfig: 'website:getConfig',
   saveWebsiteConfig: 'website:saveConfig',
   getWebsiteTaskboard: 'website:getTaskboard',

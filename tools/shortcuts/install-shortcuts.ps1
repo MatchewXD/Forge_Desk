@@ -3,12 +3,15 @@
   Creates (or refreshes) the "Forge Workday" and "Forge Weekend" desktop shortcuts.
   Run with: npm run install:shortcuts            (Workday runs /work-queue 16)
        or:  npm run install:shortcuts -- -Hours 6
+       or:  npm run install:shortcuts -- -Shutdown   (Workday runs /work-queue 16 shutdown: the PC
+            shuts down when the run reaches its time limit; off by default)
   Both shortcuts run tools\shortcuts\launch.ps1 from this checkout with a minimized window.
 #>
 param(
   [ValidateRange(1, 16)][double]$Hours = 16,
   [string]$WorkDir = 'E:\Coding',
-  [string]$Desktop = [Environment]::GetFolderPath('Desktop')
+  [string]$Desktop = [Environment]::GetFolderPath('Desktop'),
+  [switch]$Shutdown
 )
 $ErrorActionPreference = 'Stop'
 $launcher = Join-Path $PSScriptRoot 'launch.ps1'
@@ -18,8 +21,8 @@ $hoursText = $Hours.ToString([System.Globalization.CultureInfo]::InvariantCultur
 
 $defs = @(
   @{ Name = 'Forge Workday'; Icon = 'workday.ico'
-     Args = "-Mode Workday -Hours $hoursText -WorkDir `"$WorkDir`""
-     Text = "Claude + Forge Desk + Claude Code /work-queue $hoursText (Remote Control)" },
+     Args = "-Mode Workday -Hours $hoursText -WorkDir `"$WorkDir`"$(if ($Shutdown) { ' -Shutdown' })"
+     Text = "Claude + Forge Desk + Claude Code /work-queue $hoursText$(if ($Shutdown) { ' shutdown' }) (Remote Control)" },
   @{ Name = 'Forge Weekend'; Icon = 'weekend.ico'
      Args = '-Mode Weekend'
      Text = 'Claude + Forge Desk only' }
