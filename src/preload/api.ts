@@ -32,7 +32,18 @@ import type {
   WatchChannel,
   WatchCheckResult,
   WatchList,
-  WatchVideo
+  WatchVideo,
+  ClockifyImportResult,
+  ClockifyMapping,
+  ClockifyPreview,
+  RunningTimer,
+  TimeEntryFilter,
+  TimeEntryInput,
+  TimeEntryWithPath,
+  TimeReport,
+  TimeReportQuery,
+  UpdateTimeEntryInput,
+  WeekTime
 } from '../shared/db/model.ts'
 import type { WeeklyRecap } from '../shared/db/recap.ts'
 import type { WebsiteConfig, WebsiteTaskboard } from '../shared/website/model.ts'
@@ -143,6 +154,7 @@ export interface ForgeApi {
   money: MoneyApi
   review: ReviewApi
   ideas: IdeasApi
+  time: TimeApi
 }
 
 /** Money (personal finances). Read-only towards the bank: SimpleFIN only ever fetches. */
@@ -236,6 +248,27 @@ export interface IdeasApi {
   addImage(ideaId: number, name: string, dataUrl: string): Promise<IdeaImage>
   removeImage(imageId: number): Promise<void>
   toTask(ideaId: number, input: IdeaToTaskInput): Promise<{ idea: Idea; task: Task }>
+}
+
+/** Time tracking (timer, entries, reports, Clockify import). */
+export interface TimeApi {
+  running(): Promise<RunningTimer | null>
+  /** Start a timer on an item; stops any other running timer first */
+  start(taskId: number): Promise<RunningTimer>
+  /** Stop the running timer (null if none was running) */
+  stop(): Promise<TimeEntryWithPath | null>
+  entries(filter?: TimeEntryFilter): Promise<TimeEntryWithPath[]>
+  addEntry(input: TimeEntryInput): Promise<TimeEntryWithPath>
+  updateEntry(id: number, patch: UpdateTimeEntryInput): Promise<TimeEntryWithPath>
+  deleteEntry(id: number): Promise<void>
+  report(query: TimeReportQuery): Promise<TimeReport>
+  week(today?: string): Promise<WeekTime>
+  /** Save dialog + write the report's entries as CSV; resolves the path, or null if cancelled */
+  exportCsv(query: TimeReportQuery): Promise<string | null>
+  /** File dialog + read a Clockify Detailed report (CSV/XLSX); null if cancelled */
+  pickClockifyFile(): Promise<ClockifyPreview | null>
+  /** Import the file read by pickClockifyFile with this project mapping */
+  importClockify(mapping: ClockifyMapping): Promise<ClockifyImportResult>
 }
 
 /** AI asset library. Files are shown via forge-asset://file/<id> and forge-asset://thumb/<id>. */
@@ -370,5 +403,17 @@ export const CHANNELS = {
   ideasImages: 'ideas:images',
   ideasAddImage: 'ideas:addImage',
   ideasRemoveImage: 'ideas:removeImage',
-  ideasToTask: 'ideas:toTask'
+  ideasToTask: 'ideas:toTask',
+  timeRunning: 'time:running',
+  timeStart: 'time:start',
+  timeStop: 'time:stop',
+  timeEntries: 'time:entries',
+  timeAddEntry: 'time:addEntry',
+  timeUpdateEntry: 'time:updateEntry',
+  timeDeleteEntry: 'time:deleteEntry',
+  timeReport: 'time:report',
+  timeWeek: 'time:week',
+  timeExportCsv: 'time:exportCsv',
+  timePickClockify: 'time:pickClockify',
+  timeImportClockify: 'time:importClockify'
 } as const

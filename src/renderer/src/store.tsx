@@ -11,12 +11,15 @@ import type {
   TodayView,
   UpdateTaskInput,
   WatchList,
-  WatchVideo
+  WatchVideo,
+  RunningTimer,
+  WeekTime
 } from '@shared/db/model.ts'
 import { addDays, toLocalDateString } from '@shared/db/dates.ts'
 import type { EmailList } from '@shared/email/model.ts'
 import type { ReviewItem } from '@shared/review/model.ts'
 import type { CountdownStatus, CreateCountdownInput, UpdateCountdownInput } from '@shared/db/countdown.ts'
+import { formatDuration } from '@shared/db/model.ts'
 import { loadPref, longDate, savePref } from './lib'
 
 const api = window.forge
@@ -95,6 +98,13 @@ export interface ForgeData {
   deleteCountdown: (id: number) => Promise<void>
   /** Idea Vault: unsorted ideas waiting in the Inbox (sidebar badge) */
   ideaInbox: number
+  /** The running time-tracking timer (null = none). Lives in the DB, so it survives restarts. */
+  timer: RunningTimer | null
+  /** Time tracked this week (Monday to today) */
+  weekTime: WeekTime | null
+  /** Start a timer on an item (stops any other running timer) */
+  startTimer: (taskId: number) => Promise<void>
+  stopTimer: () => Promise<void>
 }
 
 let noticeSeq = 0
@@ -112,6 +122,8 @@ export function useForgeData(): ForgeData {
   const [email, setEmail] = useState<EmailList | null>(null)
   const [countdowns, setCountdowns] = useState<CountdownStatus[]>([])
   const [ideaInbox, setIdeaInbox] = useState(0)
+  const [timer, setTimer] = useState<RunningTimer | null>(null)
+  const [weekTime, setWeekTime] = useState<WeekTime | null>(null)
   const [assigneeFilter, setAssigneeFilterState] = useState<AssigneeFilter>(() => {
     try {
       return (localStorage.getItem('forge:assigneeFilter') as AssigneeFilter | null) ?? 'all'
@@ -152,7 +164,7 @@ export function useForgeData(): ForgeData {
     const mine = ++seq.current
     try {
       const day = toLocalDateString()
-      const [t, c, d, q, w, m, r, cd, ic] = await Promise.all([
+      const [t, c, d, q, w, m, r, cd, ic, tm, wk] = await Promise.all([
         api.getTree({ view: 'active', assignee: assigneeFilter === 'all' ? undefined : assigneeFilter }),
         api.getTree({ view: 'completed' }),
         api.getToday(day),
@@ -161,7 +173,9 @@ export function useForgeData(): ForgeData {
         api.email.list(),
         api.review.list(),
         api.getCountdowns(day),
-        api.ideas.counts()
+        api.ideas.counts(),
+        api.time.running(),
+        api.time.week(day)
       ])
       if (mine !== seq.current) return // a newer refresh superseded this one
       setTree(t)
@@ -173,6 +187,8 @@ export function useForgeData(): ForgeData {
       setReview(r)
       setCountdowns(cd)
       setIdeaInbox(ic.inbox)
+      setTimer(tm)
+      setWeekTime(wk)
       setLoaded(true)
       setVersion((v) => v + 1)
     } catch (e) {
@@ -319,10 +335,19 @@ export function useForgeData(): ForgeData {
     return () => window.removeEventListener('online', onOnline)
   }, [])
 
+  const stopTimer = async (): Promise<void> => {
+    const out = await run(() => api.time.stop())
+    if (out) notify({ kind: 'info', text: `Stopped “${out.title}” · ${formatDuration(out.seconds)}` })
+  }
+
   return {
     tree,
     queue,
     review,
+    timer,
+    weekTime,
+    startTimer: async (taskId) => void (await run(() => api.time.start(taskId))),
+    stopTimer,
     watch,
     email,
     watchChecking,

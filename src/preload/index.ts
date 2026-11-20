@@ -143,6 +143,20 @@ const api: ForgeApi = {
     addImage: (ideaId, name, dataUrl) => call(CHANNELS.ideasAddImage, ideaId, name, dataUrl),
     removeImage: (imageId) => call(CHANNELS.ideasRemoveImage, imageId),
     toTask: (ideaId, input) => call(CHANNELS.ideasToTask, ideaId, input)
+  },
+  time: {
+    running: () => call(CHANNELS.timeRunning),
+    start: (taskId) => call(CHANNELS.timeStart, taskId),
+    stop: () => call(CHANNELS.timeStop),
+    entries: (filter) => call(CHANNELS.timeEntries, filter),
+    addEntry: (input) => call(CHANNELS.timeAddEntry, input),
+    updateEntry: (id, patch) => call(CHANNELS.timeUpdateEntry, id, patch),
+    deleteEntry: (id) => call(CHANNELS.timeDeleteEntry, id),
+    report: (query) => call(CHANNELS.timeReport, query),
+    week: (today) => call(CHANNELS.timeWeek, today),
+    exportCsv: (query) => call(CHANNELS.timeExportCsv, query),
+    pickClockifyFile: () => call(CHANNELS.timePickClockify),
+    importClockify: (mapping) => call(CHANNELS.timeImportClockify, mapping)
   }
 }
 

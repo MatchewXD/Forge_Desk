@@ -10,6 +10,8 @@ import {
   ProgressBar,
   RecurrenceTag
 } from './Badges'
+import { TimerButton } from './Timer'
+import { formatDuration } from '@shared/db/model.ts'
 
 export type AddTarget = number | 'root' | null
 
@@ -123,6 +125,11 @@ function TreeRow(props: Props & { node: TaskNode; depth: number; open: boolean }
       {n.status === 'review' && <span className="mini-status review">Review</span>}
       <AssigneeTag assignee={n.assignee} />
       <span className="tree-meta">
+        {n.trackedSeconds > 0 && (
+          <span className="tracked-chip" title="Time tracked (with sub-items)">
+            {formatDuration(n.trackedSeconds)}
+          </span>
+        )}
         <RecurrenceTag recurrence={n.recurrence} compact />
         <DeadlineChip deadline={n.deadline} today={props.today} done={done} />
         <PriorityDot priority={n.priority} />
@@ -136,6 +143,7 @@ function TreeRow(props: Props & { node: TaskNode; depth: number; open: boolean }
             </>
           ) : null}
         </span>
+        {!n.isContext ? <TimerButton task={n} /> : <span className="timer-btn placeholder" />}
         {canHaveChildren ? (
           <button
             type="button"

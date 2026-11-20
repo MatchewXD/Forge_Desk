@@ -20,6 +20,7 @@ A personal Windows desktop app for managing all of my projects in one place: lon
 - `npm run test:brief` — Brief: every card's rules, last-visit bookkeeping, the website timeout and error isolation, against a temp database and a fake website source (no network)
 - `npm run test:countdown` — countdowns: migration 11 + Go Public seed, `CountdownRepository` rules, readiness / per-milestone breakdown / next items / days left, and the celebration rule, against temp databases
 - `npm run test:ideas` — Idea Vault: `IdeaRepository` (create/search/filters, Inbox sorting + undo, images, turn into task) and the Markdown parser, against a temp database
+- `npm run test:time` — time tracking: timer rules, manual entries, roll-up, reports/CSV, Clockify CSV/XLSX parsing and import, against a temp database
 - `npm run test:mcp` — end-to-end test of the MCP server over stdio (spawns it, calls every tool) against a temp database
 - `npm run test:website` — tests the read-only website taskboard module (config validation, summary, GET-only requests, cache/offline) with a fake fetch; never contacts the real site
 - `npm run test:calendar` — tests the calendar module (iCal parsing, recurrence, time zones, feed cache/offline, secret handling) in plain Node; no network
@@ -61,6 +62,8 @@ src/
     watch-repository.ts  WatchRepository: Watch List reads/writes and rules (+ async feed checks)
     ideas.ts        IdeaRepository: Idea Vault reads/writes, Inbox sorting, images, turn into task
     markdown.ts     Safe Markdown -> block/inline tree (no HTML) for idea bodies. Renderer-safe.
+    time.ts         TimeRepository: timer, time entries, reports, CSV, Clockify import; trackedSecondsByTask()
+    clockify.ts     Clockify Detailed-report reader: CSV parser, minimal .xlsx reader, rows -> entries
     index.ts        Public entry point (Node-only: pulls in node:sqlite)
   shared/website/   Read-only togetherforge.net taskboard (Supabase) — NO Electron or React imports
     model.ts        Types + refresh constants. Renderer-safe.
@@ -107,7 +110,7 @@ src/
                     forge-asset:// protocol, thumbnail cache, asset file watcher, asset IPC
   preload/          contextBridge exposing a typed `window.forge` API
   renderer/         React UI (sidebar with pinned pages + More, Brief (landing page), Tasks tree, Today screen, Board, Timeline, Completed archive, AI Assets,
-                    Website page, Watch List, Email, Money, Review page, Recap, Countdown, Idea Vault, Settings (calendars), detail panel)
+                    Website page, Watch List, Email, Money, Review page, Recap, Countdown, Idea Vault, Time page, focus mode, Settings (calendars), detail panel)
 scripts/            Node scripts run directly with Node's type stripping: tests (*-smoke.ts), queue.ts
                     (the /work-queue runner), install-commands.ts, make-icon.py
 tools/claude-code/  Source of the user-level /next-task and /work-queue commands (installed to
@@ -124,7 +127,7 @@ electron-builder.yml  Windows installer config (NSIS, per-user) — `npm run dis
 
 ## Conventions
 
-- **All business rules live in `TaskRepository`** (assets: `AssetRepository`; Watch List: `WatchRepository`; countdowns: `CountdownRepository`; Idea Vault: `IdeaRepository`), never in IPC handlers or UI. The app and the MCP server must behave identically, so anything both need goes in `src/shared/db`.
+- **All business rules live in `TaskRepository`** (assets: `AssetRepository`; Watch List: `WatchRepository`; countdowns: `CountdownRepository`; Idea Vault: `IdeaRepository`; time tracking: `TimeRepository`), never in IPC handlers or UI. The app and the MCP server must behave identically, so anything both need goes in `src/shared/db`.
 - `src/shared/db` uses only erasable TypeScript (no enums, no parameter properties, no namespaces) and `.ts` extensions on relative imports, so it runs directly under `node` with type stripping as well as through Vite.
 - The renderer may import **only** `db/model.ts`, `db/dates.ts`, `db/board.ts`, `db/timeline.ts`, `db/nav.ts`, `db/recap.ts`, `db/countdown.ts`, `db/markdown.ts`, `website/model.ts`, `email/model.ts`, `email/sanitize.ts`, `money/model.ts`, `review/model.ts` and `brief/model.ts` from shared (types/pure helpers; each must also be listed in `tsconfig.web.json`). Never import an `index.ts`, `repository.ts`, `assets.ts` or `service.ts`, or anything in `shared/calendar`, into renderer code.
 - Calendar rules live in `CalendarService` (`src/shared/calendar`), the calendar counterpart of `TaskRepository`; the main process and the MCP server only wrap it.
@@ -187,6 +190,8 @@ Migrations 6–8 were each written as "migration 6" on separate review branches 
 
 `ideas` (`title` (non-empty), `body` (Markdown), `status` `raw` / `exploring` / `approved` / `parked`, `project_id` → tasks (a project; `ON DELETE SET NULL`), `inbox` (1 = unsorted, default), `task_id` → tasks (the task made with Turn into task; `ON DELETE SET NULL`), `added_by` (same values as assignee), `created_at`, `updated_at`), `idea_tags` (lower-cased, cascade) and `idea_images` (`name`, `mime`, `data` BLOB, cascade). See Idea Vault below.
 
+`time_entries` (`task_id` → tasks, **`ON DELETE SET NULL`** so a deleted item's hours stay in reports as "(deleted item)"; `started_at` / `ended_at` ISO instants, `ended_at` NULL = the running timer, at most one (partial unique index `idx_time_running`); `note`; `source` `timer` / `manual` / `clockify`; `import_project` / `import_client` / `import_task` = Clockify labels; `import_key` unique, for re-import dedupe). See Phase 1.12.
+
 **Database location:** `%APPDATA%\ForgeDesk\forge-desk.db` by default; override with the `FORGE_DESK_DB` environment variable (use this for tests and for pointing the MCP server at the same file).
 
 ## Roadmap
@@ -213,7 +218,7 @@ Tools (thin wrappers over `TaskRepository` — no logic of their own; tool args 
 - `list_notes` — an item's notes, oldest first
 - `move_task` — new_parent_id and/or index (validated against level rules)
 - `complete_task` — mark done, optionally `cascade` to descendants; on a recurring task, logs the occurrence and returns it with the next deadline
-- `get_today` — overdue / due today / next N days (same query as the Today screen), plus `goals`: each daily-minimum goal's today items, done count, streak, remaining, projected finish, behind / required pace
+- `get_today` — overdue / due today / next N days (same query as the Today screen), `weekTime` (time tracked this week), plus `goals`: each daily-minimum goal's today items, done count, streak, remaining, projected finish, behind / required pace
 - `get_weekly_recap` — everything completed in the week (Mon–Sun) containing `date` (default this week): totals by level and day, projects › milestones › items, highlights (finished milestones/projects), daily-minimum streaks, plus `markdown` (same text as the app's Copy as text)
 - `get_watch_list` — Watch List: unwatched videos (newest first), recently watched, followed channels; `include_descriptions: false` for a short answer
 - `mark_watched` — `video_ids` → watched (`unwatched: true` puts them back)
@@ -228,6 +233,9 @@ Tools (thin wrappers over `TaskRepository` — no logic of their own; tool args 
 - `get_email` — one message by id (from `list_emails`): plain-text body (`max_chars`, default 20000), to/cc, attachments, Gmail link; fetched with BODY.PEEK so it stays unread
 - `get_website_taskboard` — read-only togetherforge.net taskboard: summary, per-project/category progress, recent activity, open tasks (`refresh`, `recent_limit`, `open_task_limit`); see Phase 1.10
 - `get_brief` — the Brief (same cards as the app's landing page) since the last visit, or `since`; `text` is a plain-text version; read-only unless `mark_seen: true` (records a visit, like "Mark all seen")
+- `start_timer` — start the time-tracking timer on an item (`task_id`, optional `note`); stops any other running timer
+- `stop_timer` — stop it (returns the finished entry); `peek: true` just returns the running timer
+- `get_time_report` — time in a range (default this week, by day): total, buckets (`group_by` day/week/month), project › milestone › task rows, imported Clockify groups, running timer; `project_id`, `include_entries`
 - `set_queue_paused` — pause/resume the runner (takes effect between tasks; can't start a stopped one)
 - `search_assets` — search the AI asset library (text / kind / folder / tag / project_id / from / to / sort / limit / offset; `rescan: true` refreshes the index from disk first)
 - `update_asset` — set tags (or add_tags / remove_tags), prompt, tool, project_id (a project-level item; null unlinks), notes
@@ -405,6 +413,14 @@ Sidebar **Idea Vault** page (`views/IdeasView.tsx`): ideas that aren't tasks yet
 - **Turn into task:** pick a milestone (the idea's project's milestones first; "show every project" toggle) and a priority → `turnIntoTask()` creates the task (title, body as description), adds a note on the task ("Created from Idea Vault idea #N …"), sets the idea's `task_id`, status Approved and takes it out of the Inbox, all in one transaction. One live task per idea; if the task is deleted the link clears and it can be turned into a task again. "Open task" jumps to it in the Tasks tree.
 - **MCP:** `add_idea`, `list_ideas`, `update_idea` so Claude in chat can save ideas as they come up (they wait in the Inbox).
 
+### Phase 1.12 — Time tracking + focus timer (done; replaces Clockify)
+- **Timer** (`TimeRepository`, `time_entries`): ▶ / ■ button (`components/Timer.tsx` `TimerButton`) on tree rows, Board cards, Timeline rows, Today rows (incl. Today's N) and the detail panel. Runs on projects, milestones, tasks and micro-tasks (`TIMER_LEVELS`), not visions. **One at a time**: starting another stops the current one at the same instant; starting the running item is a no-op. The running timer lives in the DB, so it survives restarts and MCP starts show up live. Sidebar `TimerBadge`: item, live elapsed time, **Focus**, **Stop**.
+- **Focus mode** (`views/FocusView.tsx`): full-window overlay with the item's path, title, a large clock, its description and notes. Optional session length (15/25/45/60 min or no limit; default `FOCUS_DEFAULT_MINUTES` = 25, remembered as `forge:focusMinutes`). When a session is up it only asks "Keep going or stop here?" (keep going for another session, keep going without a limit, or stop). The timer never stops by itself. Esc / Back leaves focus; the session (`forge:focusSession`) and the open state (`forge:focus`) survive restarts.
+- **Manual entries** (detail panel `components/TimePanel.tsx`): "+ Add time" (date, start, end, note; an end before the start means past midnight), edit and delete per entry. Lists entries on the item and everything under it. Rules: end after start, not in the future; the running entry can't be given an end through an edit (stop it instead).
+- **Tracked time on items:** `TaskNode.trackedSeconds` = own + descendants (running timer counted up to the query time), computed in `getTree` on the full tree; shown in the tree, on Board cards and in the detail panel.
+- **Time page** (sidebar **Time**; there is no "More" menu on this branch, so it's a top-level item): range presets (this/last week, this/last month, last 30 days, this year, custom), project filter, group by day/week/month; bar chart of every bucket in the range (empty ones included); breakdown project › milestone › task … (rows include sub-items; click opens the item), then Clockify groups kept as imported; **Export CSV** (one line per entry: date, start, end, duration, hours, project, path, item, level, note, source; UTF-8 with BOM for Excel). Entries count on the local day they started; weeks start Monday.
+- **Today screen:** "Tracked this week" stat (hover: per project). MCP `get_today` returns `weekTime`. (The Brief/Recap pages live on other branches; they should show `TimeRepository.getWeekTime()` once merged.)
+- **Clockify import** (Time page › Import from Clockify): Clockify › Reports › Detailed › Export as CSV or Excel (.xlsx). `clockify.ts` reads either (CSV with `,`/`;`/tab; xlsx via a small built-in unzip + XML reader; MM/DD/YYYY, DD/MM/YYYY (detected), DD.MM.YYYY, ISO dates; 12/24-hour times; Excel serial dates; duration-only rows). Then a one-at-a-time mapping screen per Clockify project: a Forge Desk project (pre-selected when the titles match) or **Keep as imported** ("Clockify: <name>" in reports). Mapped entries go on the item under that project whose title matches the Clockify task name, else on the project. `import_key` makes re-importing the same export skip existing entries. The Clockify **API** is not implemented (the file export covers the one-time move without storing an API key).
 ### Phase 2 — Kanban + timeline views
 **Board (done)** — sidebar **Board** page (`src/renderer/src/views/BoardView.tsx`, model in `src/shared/db/board.ts`):
 - Columns To Do / In Progress / Review / Blocked, plus a **Done** drop zone at the end. Done items never show (they're in Completed). Dropping a card on Done calls the normal `complete` (Undo notice; recurring tasks log the occurrence and roll forward; an item with open sub-items asks before cascading, like the tree's checkbox).

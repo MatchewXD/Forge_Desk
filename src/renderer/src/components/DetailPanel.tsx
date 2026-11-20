@@ -12,6 +12,7 @@ import {
   RECURRING_LEVELS,
   STATUSES,
   STATUS_LABELS,
+  TIMER_LEVELS,
   childLevel,
   parentLevel,
   type Assignee,
@@ -24,6 +25,7 @@ import { useForge } from '../store'
 import { ancestorIds, countDescendants, type IndexedNode } from '../lib'
 import { LevelTag, ProgressBar } from './Badges'
 import { NotesLog } from './NotesLog'
+import { TimePanel } from './TimePanel'
 
 interface Props {
   node: TaskNode
@@ -345,6 +347,8 @@ export function DetailPanel({ node, index, onClose, onSelect, onAddChild }: Prop
           onBlur={saveDescription}
         />
       </label>
+
+      {TIMER_LEVELS.includes(node.level) && <TimePanel node={node} />}
 
       <NotesLog taskId={node.id} />
 

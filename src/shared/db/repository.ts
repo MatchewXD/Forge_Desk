@@ -33,6 +33,7 @@ import {
 } from './model.ts'
 import { addDays, daysBetween, firstOccurrence, isValidDate, nextOccurrence, toLocalDateString } from './dates.ts'
 import { buildWeeklyRecap, type WeeklyRecap } from './recap.ts'
+import { trackedSecondsByTask } from './time.ts'
 
 interface TaskRow {
   id: number
@@ -238,7 +239,7 @@ export class TaskRepository {
     const { rootId, view = 'all', assignee } = opts
     const nodes = new Map<number, TaskNode>()
     for (const t of this.listTasks()) {
-      nodes.set(t.id, { ...t, children: [], progress: 0, leafCount: 0, leafDone: 0 })
+      nodes.set(t.id, { ...t, children: [], progress: 0, leafCount: 0, leafDone: 0, trackedSeconds: 0 })
     }
     const roots: TaskNode[] = []
     for (const n of nodes.values()) {
@@ -252,6 +253,8 @@ export class TaskRepository {
     }
     sortRec(roots)
     for (const r of roots) computeProgress(r)
+    const tracked = trackedSecondsByTask(this.db)
+    for (const r of roots) computeTracked(r, tracked)
 
     let forest = roots
     if (rootId !== undefined) {
@@ -393,7 +396,7 @@ export class TaskRepository {
       if (node.recurrence) return
       if (node !== goal) covered.add(node.id)
       if (node.children.length === 0) {
-        const { children: _c, progress: _p, leafCount: _l, leafDone: _d, isContext: _x, completions: _y, ...task } = node
+        const { children: _c, progress: _p, leafCount: _l, leafDone: _d, isContext: _x, completions: _y, trackedSeconds: _s, ...task } = node
         leaves.push({ ...task, path })
         covered.add(node.id)
         return
@@ -436,7 +439,7 @@ export class TaskRepository {
       requiredPace = days > 0 ? Math.ceil((remaining + doneToday) / days) : null
     }
 
-    const { children: _c, progress: _p, leafCount: _l, leafDone: _d, isContext: _x, completions: _y, ...goalTask } = goal
+    const { children: _c, progress: _p, leafCount: _l, leafDone: _d, isContext: _x, completions: _y, trackedSeconds: _s, ...goalTask } = goal
     return {
       goal: withPath(goalTask),
       dailyMinimum: n,
@@ -919,6 +922,14 @@ function prune(
     if (kept || children.length > 0) out.push({ ...n, children, isContext: !kept || context(n) })
   }
   return out
+}
+
+/** trackedSeconds = time logged on the item plus everything under it. */
+function computeTracked(n: TaskNode, own: Map<number, number>): number {
+  let sum = own.get(n.id) ?? 0
+  for (const c of n.children) sum += computeTracked(c, own)
+  n.trackedSeconds = sum
+  return sum
 }
 
 function computeProgress(n: TaskNode): void {

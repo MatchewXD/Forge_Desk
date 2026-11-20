@@ -17,6 +17,8 @@ import { indexTree, loadPref, savePref } from '../lib'
 import { DetailPanel } from '../components/DetailPanel'
 import { AssigneeFilterToggle, ProjectFilter } from '../components/ViewFilters'
 import { DeadlineChip, LevelTag, PriorityDot, ProgressBar, RecurrenceTag } from '../components/Badges'
+import { TimerButton } from '../components/Timer'
+import { formatDuration } from '@shared/db/model.ts'
 
 interface Props {
   today: string
@@ -223,6 +225,7 @@ function Card(props: {
         <RecurrenceTag recurrence={n.recurrence} compact />
         <span className="spacer" />
         <PriorityDot priority={n.priority} />
+        <TimerButton task={n} />
       </div>
       <div className="board-card-title">{n.title}</div>
       {path.length > 0 && (
@@ -236,6 +239,7 @@ function Card(props: {
           {ASSIGNEE_LABELS[n.assignee]}
         </span>
         <span className="spacer" />
+        {n.trackedSeconds > 0 && <span className="tracked-chip">{formatDuration(n.trackedSeconds)}</span>}
         <DeadlineChip deadline={n.deadline} today={props.today} />
       </div>
     </div>

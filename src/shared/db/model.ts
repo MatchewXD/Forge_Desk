@@ -129,6 +129,8 @@ export interface TaskNode extends Task {
   isContext?: boolean
   /** Completed view only: logged occurrences of a recurring task, newest first. */
   completions?: Completion[]
+  /** Seconds of time tracked on this item and everything under it (a running timer counts up to now). */
+  trackedSeconds: number
 }
 
 /** A task with its ancestor titles, root first — used for breadcrumbs in flat lists. */
@@ -665,4 +667,184 @@ export interface IdeaToTaskInput {
   title?: string
   priority?: Priority
   assignee?: Assignee
+}
+
+// ---- Time tracking ----
+
+/** Where a time entry came from: the Start/Stop timer, typed in by hand, or a Clockify import. */
+export const TIME_SOURCES = ['timer', 'manual', 'clockify'] as const
+export type TimeSource = (typeof TIME_SOURCES)[number]
+
+/** Levels a timer can run on (everything but a vision). */
+export const TIMER_LEVELS: readonly Level[] = ['project', 'milestone', 'task', 'microtask']
+
+/** Default focus-session length in minutes (a starting trick, not a deadline; 0 = no limit). */
+export const FOCUS_DEFAULT_MINUTES = 25
+
+export interface TimeEntry {
+  id: number
+  /** The item the time was spent on; null for imported time kept as imported (or a deleted item). */
+  taskId: number | null
+  /** ISO timestamps. endedAt null = the running timer. */
+  startedAt: string
+  endedAt: string | null
+  /** Duration; for the running timer, up to now. */
+  seconds: number
+  note: string
+  source: TimeSource
+  /** Clockify labels of an imported entry */
+  importProject: string | null
+  importClient: string | null
+  importTask: string | null
+}
+
+/** A time entry with its item's title and the titles above it (project first, below the vision). */
+export interface TimeEntryWithPath extends TimeEntry {
+  /** Item title, or a label like "Clockify: <project>" / "(deleted item)" */
+  title: string
+  path: string[]
+}
+
+export interface RunningTimer {
+  entry: TimeEntryWithPath
+  /** The item (null if it was deleted while the timer ran) */
+  task: Task | null
+}
+
+export interface TimeEntryInput {
+  taskId: number
+  startedAt: string
+  endedAt: string
+  note?: string
+}
+
+export interface UpdateTimeEntryInput {
+  taskId?: number
+  startedAt?: string
+  /** Can't be set to null (that would start a second running timer) */
+  endedAt?: string
+  note?: string
+}
+
+export interface TimeEntryFilter {
+  /** Entries on this item and everything under it */
+  underId?: number
+  /** Only entries on exactly this item */
+  taskId?: number
+  /** Local dates (YYYY-MM-DD), inclusive, by start time */
+  from?: string
+  to?: string
+  limit?: number
+}
+
+export const TIME_GROUPS = ['day', 'week', 'month'] as const
+export type TimeGroupBy = (typeof TIME_GROUPS)[number]
+
+export interface TimeReportQuery {
+  /** Local dates (YYYY-MM-DD), inclusive. An entry counts on the day it started. */
+  from: string
+  to: string
+  /** Only this project (and its items); imported entries kept as imported are left out */
+  projectId?: number | null
+  groupBy?: TimeGroupBy
+}
+
+export interface TimeBucket {
+  /** First day of the bucket: the date, the Monday of the week, or the 1st of the month */
+  start: string
+  seconds: number
+}
+
+export interface TimeReportRow {
+  /** 'task:<id>' or 'import:<clockify project>' */
+  key: string
+  taskId: number | null
+  title: string
+  /** null for imported (unmapped) time */
+  level: Level | null
+  /** 0 = project (or imported group) */
+  depth: number
+  /** This row and everything under it */
+  seconds: number
+  /** Time logged directly on this row's item */
+  ownSeconds: number
+}
+
+export interface TimeReport {
+  from: string
+  to: string
+  groupBy: TimeGroupBy
+  projectId: number | null
+  totalSeconds: number
+  entryCount: number
+  /** Every bucket in the range, empty ones included, oldest first */
+  buckets: TimeBucket[]
+  /** project › milestone › task … in tree order, then imported groups */
+  rows: TimeReportRow[]
+}
+
+/** Time tracked this week (Monday to today) — for the Today screen and Claude. */
+export interface WeekTime {
+  weekStart: string
+  today: string
+  totalSeconds: number
+  todaySeconds: number
+  /** Per project (or Clockify project when kept as imported), most first */
+  byProject: { projectId: number | null; title: string; seconds: number }[]
+}
+
+/** One Clockify project found in an export, for the mapping screen. */
+export interface ClockifyProjectSummary {
+  name: string
+  client: string
+  entryCount: number
+  seconds: number
+  /** A Forge Desk project with the same title, if any */
+  suggestedProjectId: number | null
+}
+
+export interface ClockifyPreview {
+  fileName: string
+  entryCount: number
+  totalSeconds: number
+  /** Local dates of the first and last entry */
+  from: string | null
+  to: string | null
+  projects: ClockifyProjectSummary[]
+  /** Rows that couldn't be read, etc. */
+  warnings: string[]
+  /** Entries already imported earlier (same start, end, project and description) */
+  alreadyImported: number
+}
+
+/** Clockify project name → Forge Desk project id, or null to keep it as imported. */
+export type ClockifyMapping = Record<string, number | null>
+
+export interface ClockifyImportResult {
+  imported: number
+  /** Already imported earlier */
+  skipped: number
+  /** Matched to a milestone/task under the mapped project by the Clockify task name */
+  matchedItems: number
+  keptAsImported: number
+}
+
+/** "1h 05m", "25m", "40s" */
+export function formatDuration(seconds: number): string {
+  const s = Math.max(0, Math.round(seconds))
+  if (s < 60) return `${s}s`
+  const h = Math.floor(s / 3600)
+  const m = Math.floor((s % 3600) / 60)
+  return h > 0 ? `${h}h ${String(m).padStart(2, '0')}m` : `${m}m`
+}
+
+/** "1:05:09" (timer display) */
+export function formatClock(seconds: number): string {
+  const s = Math.max(0, Math.floor(seconds))
+  const h = Math.floor(s / 3600)
+  const m = Math.floor((s % 3600) / 60)
+  const sec = s % 60
+  const mm = String(m).padStart(2, '0')
+  const ss = String(sec).padStart(2, '0')
+  return h > 0 ? `${h}:${mm}:${ss}` : `${m}:${ss}`
 }

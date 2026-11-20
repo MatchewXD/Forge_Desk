@@ -1,5 +1,7 @@
 import { app, BrowserWindow, dialog, ipcMain, shell } from 'electron'
 import { readFile } from 'node:fs/promises'
+import { basename } from 'node:path'
+import { writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
 import {
@@ -15,6 +17,14 @@ import {
   type IdeaStatus,
   type IdeaToTaskInput,
   type UpdateIdeaInput,
+  TimeRepository,
+  parseClockifyFile,
+  type ClockifyEntry,
+  type ClockifyMapping,
+  type TimeEntryFilter,
+  type TimeEntryInput,
+  type TimeReportQuery,
+  type UpdateTimeEntryInput,
   WATCH_CHECK_INTERVAL_MINUTES,
   type WatchCheckResult,
   type CreateTaskInput,
@@ -62,6 +72,9 @@ let watch: WatchRepository
 let calendars: CalendarService
 let countdowns: CountdownRepository
 let ideas: IdeaRepository
+let time: TimeRepository
+/** Entries read by the last Clockify file pick, waiting for the mapping screen to finish. */
+let pendingClockify: ClockifyEntry[] | null = null
 let mainWindow: BrowserWindow | null = null
 let website: WebsiteTaskboardService
 let email: EmailService
@@ -230,6 +243,48 @@ function registerIpc(dbPath: string): void {
     watch.addChannelFromInput(input, { hideShorts })
   )
   handle(CHANNELS.checkWatchFeeds, () => checkWatchFeeds())
+  // Time tracking
+  handle(CHANNELS.timeRunning, () => time.getRunning())
+  handle(CHANNELS.timeStart, (taskId: number) => time.startTimer(taskId))
+  handle(CHANNELS.timeStop, () => time.stopTimer())
+  handle(CHANNELS.timeEntries, (filter?: TimeEntryFilter) => time.listEntries(filter))
+  handle(CHANNELS.timeAddEntry, (input: TimeEntryInput) => time.addEntry(input))
+  handle(CHANNELS.timeUpdateEntry, (id: number, patch: UpdateTimeEntryInput) => time.updateEntry(id, patch))
+  handle(CHANNELS.timeDeleteEntry, (id: number) => time.deleteEntry(id))
+  handle(CHANNELS.timeReport, (query: TimeReportQuery) => time.getReport(query))
+  handle(CHANNELS.timeWeek, (today?: string) => time.getWeekTime(today))
+  handle(CHANNELS.timeExportCsv, async (query: TimeReportQuery) => {
+    const csv = time.reportCsv(query)
+    const res = await dialog.showSaveDialog(mainWindow!, {
+      title: 'Export time report',
+      defaultPath: `forge-desk-time-${query.from}-to-${query.to}.csv`,
+      filters: [{ name: 'CSV', extensions: ['csv'] }]
+    })
+    if (res.canceled || !res.filePath) return null
+    // BOM so Excel reads the UTF-8 (› in paths, accents) correctly.
+    writeFileSync(res.filePath, String.fromCharCode(0xfeff) + csv, 'utf8')
+    return res.filePath
+  })
+  handle(CHANNELS.timePickClockify, async () => {
+    const res = await dialog.showOpenDialog(mainWindow!, {
+      title: 'Import a Clockify Detailed report',
+      properties: ['openFile'],
+      filters: [{ name: 'Clockify export (CSV or Excel)', extensions: ['csv', 'xlsx'] }]
+    })
+    if (res.canceled || !res.filePaths[0]) return null
+    const parsed = parseClockifyFile(res.filePaths[0])
+    if (parsed.entries.length === 0) {
+      throw new Error(`No time entries found in ${basename(res.filePaths[0])}. ${parsed.warnings.slice(0, 3).join('; ')}`)
+    }
+    pendingClockify = parsed.entries
+    return time.previewClockify(basename(res.filePaths[0]), parsed.entries, parsed.warnings.slice(0, 20))
+  })
+  handle(CHANNELS.timeImportClockify, (mapping: ClockifyMapping) => {
+    if (!pendingClockify) throw new Error('Pick the Clockify file again')
+    const result = time.importClockify(pendingClockify, mapping)
+    pendingClockify = null
+    return result
+  })
   // Idea Vault
   handle(CHANNELS.ideasSearch, (q?: IdeaQuery) => ideas.search(q))
   handle(CHANNELS.ideasGet, (id: number) => ideas.getIdea(id))
@@ -391,6 +446,7 @@ app.whenReady().then(() => {
   brief = new BriefService(db, { tasks: repo, watch, website })
   countdowns = new CountdownRepository(db, repo)
   ideas = new IdeaRepository(db)
+  time = new TimeRepository(db)
   registerIpc(dbPath)
   registerMoneyIpc()
   setupAssets({

@@ -111,6 +111,7 @@ try {
     'get_email',
     'get_queue_status',
     'get_task',
+    'get_time_report',
     'get_today',
     'get_watch_list',
     'get_website_taskboard',
@@ -124,6 +125,8 @@ try {
     'search_assets',
     'set_countdown',
     'set_queue_paused',
+    'start_timer',
+    'stop_timer',
     'update_asset',
     'update_idea',
     'update_task'
@@ -421,6 +424,33 @@ try {
   assert.deepEqual(ideaList.ideas.map((i: any) => i.id), [idea.id])
   await assert.rejects(call('update_idea', { id: idea.id, project_id: ms1.id }), /not a project/)
   await assert.rejects(call('update_idea', { id: 9999, title: 'x' }), /not found/)
+
+  // Time tracking
+  {
+    const timed = await call('create_task', { title: 'Timed', parent_id: ms1.id, level: 'task' })
+    assert.equal((await call('stop_timer')).running, false)
+    const started = await call('start_timer', { task_id: timed.id, note: 'from chat' })
+    assert.equal(started.entry.taskId, timed.id)
+    assert.equal(started.entry.endedAt, null)
+    assert.equal(started.entry.note, 'from chat')
+    assert.equal((await call('stop_timer', { peek: true })).running.entry.id, started.entry.id)
+    await assert.rejects(call('start_timer', { task_id: vision.id }), /can't be tracked on a vision/)
+    const stopped = await call('stop_timer')
+    assert.equal(stopped.stopped.id, started.entry.id)
+    assert.ok(stopped.stopped.endedAt)
+    assert.equal(typeof stopped.duration, 'string')
+    const report = await call('get_time_report', { include_entries: true })
+    assert.equal(report.groupBy, 'day')
+    assert.equal(report.running, null)
+    assert.equal(report.entries.length, 1)
+    assert.equal(report.rows.some((r: any) => r.taskId === timed.id), true)
+    assert.equal(typeof report.total, 'string')
+    const byMonth = await call('get_time_report', { from: '2026-01-01', to: '2026-03-31', group_by: 'month' })
+    assert.equal(byMonth.buckets.length, 3)
+    await assert.rejects(call('get_time_report', { from: '2026-02-01', to: '2026-01-01' }), /ends before/)
+    const todayView = await call('get_today')
+    assert.equal(typeof todayView.weekTime.totalSeconds, 'number')
+  }
 
   // Repository rules surface as tool errors
   await assert.rejects(call('create_task', { title: 'Bad', parent_id: vision.id, level: 'task' }), /must be a project/)

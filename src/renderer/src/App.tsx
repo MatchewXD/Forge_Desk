@@ -19,6 +19,8 @@ import { BriefView } from './views/BriefView'
 import { RecapView } from './views/RecapView'
 import { CountdownView } from './views/CountdownView'
 import { IdeasView } from './views/IdeasView'
+import { TimeView } from './views/TimeView'
+import { FocusView } from './views/FocusView'
 import { ancestorIds, countCompleted, indexTree, loadPref, savePref } from './lib'
 import type { AddTarget } from './components/TaskTree'
 
@@ -33,6 +35,12 @@ export default function App(): React.JSX.Element {
   const [selectedId, setSelectedId] = useState<number | null>(null)
   const [addTarget, setAddTarget] = useState<AddTarget>(null)
   const firstLoad = useRef(true)
+  // Focus mode is a full-window overlay over the current page (remembered across restarts).
+  const [focus, setFocusState] = useState<boolean>(() => loadPref('focus', false))
+  const setFocus = (on: boolean): void => {
+    setFocusState(on)
+    savePref('focus', on)
+  }
 
   const setExpanded = (update: ExpandedUpdate): void => setExpandedState(update)
   useEffect(() => savePref('expanded', [...expanded]), [expanded])
@@ -118,6 +126,8 @@ export default function App(): React.JSX.Element {
             review: [{ count: forge.review.length, title: 'Items waiting for your review', alert: true }],
             ideas: [{ count: forge.ideaInbox, title: 'Unsorted ideas in the Inbox', alert: true }]
           }}
+          onOpenTask={openTask}
+          onFocus={() => setFocus(true)}
         />
         <main className="content">
           {!forge.loaded ? null : view === 'brief' ? (
@@ -156,6 +166,8 @@ export default function App(): React.JSX.Element {
             <CountdownView today={today} onOpenTask={openTask} />
           ) : view === 'ideas' ? (
             <IdeasView onOpenTask={openTask} />
+          ) : view === 'time' ? (
+            <TimeView onOpenTask={openTask} />
           ) : (
             <TasksView
               today={today}
@@ -168,6 +180,7 @@ export default function App(): React.JSX.Element {
             />
           )}
         </main>
+        {focus && forge.loaded && <FocusView onExit={() => setFocus(false)} />}
         {forge.notice && (
           <div
             key={forge.notice.id}
