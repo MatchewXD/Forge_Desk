@@ -483,7 +483,7 @@ try {
   // those branches (its user_version, only that branch's schema); every shape must upgrade to the full
   // schema, keep its data, and run each seed at most once.
   {
-    assert.equal(SCHEMA_VERSION, 16)
+    assert.equal(SCHEMA_VERSION, 17)
     const tableExists = (d: DatabaseSync, name: string): boolean =>
       d.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name) !== undefined
     const columnExists = (d: DatabaseSync, table: string, col: string): boolean =>
@@ -503,13 +503,14 @@ try {
       { name: 'v9 time tracking (#165)', version: 9, apply: [...base, 13] },
       { name: 'v10 Watch List summaries (#166, on top of Patreon)', version: 10, apply: [...base, 10, 14] },
       { name: 'v14 main before work types (#178)', version: 14, apply: [...base, 9, 10, 11, 12, 13, 14] },
-      { name: 'v15 work types (#178), with Clockify imports', version: 15, apply: [...base, 9, 10, 11, 12, 13, 14, 15] }
+      { name: 'v15 work types (#178), with Clockify imports', version: 15, apply: [...base, 9, 10, 11, 12, 13, 14, 15] },
+      { name: 'v16 time categories (#182)', version: 16, apply: [...base, 9, 10, 11, 12, 13, 14, 15, 16] }
     ]
     const tables = [
       'app_settings', 'asset_roots', 'assets', 'asset_tags', 'watch_channels', 'watch_videos',
       'email_messages', 'email_category_messages', 'email_categories', 'email_sync', 'countdowns',
       'ideas', 'idea_tags', 'idea_images', 'time_entries', 'watch_summaries', 'watch_api_usage', 'work_types',
-      'time_categories'
+      'time_categories', 'video_stats', 'video_stats_history'
     ]
     for (const v of variants) {
       const p = join(dir, `variant-${v.version}-${v.apply.join('-')}.db`)

@@ -10,7 +10,7 @@ import { join, resolve } from 'node:path'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { addDays, toLocalDateString } from '../src/shared/db/dates.ts'
-import { WatchRepository, openDatabase } from '../src/shared/db/index.ts'
+import { VideoRepository, WatchRepository, openDatabase } from '../src/shared/db/index.ts'
 import { CalendarService } from '../src/shared/calendar/index.ts'
 import { DpapiCredentialStore } from '../src/shared/email/index.ts'
 import { startMockImap } from './imap-mock.ts'
@@ -114,6 +114,7 @@ try {
     'get_task',
     'get_time_report',
     'get_today',
+    'get_video_stats',
     'get_watch_list',
     'get_website_taskboard',
     'get_weekly_recap',
@@ -507,6 +508,33 @@ try {
     assert.equal(onlyWeb.entryCount, 1)
     assert.equal(onlyWeb.entries[0].workType.id, web.id)
     assert.equal((await call('get_time_report', { work_type_id: null })).entryCount, 0)
+
+    // Video Stats (Forge #180): the app stores videos + stats; the MCP tool reads them.
+    {
+      const app = openDatabase(join(dir, 'test.db'))
+      const vr = new VideoRepository(app)
+      const [video] = vr.add(['https://youtu.be/aaaaaaaaaa1'], { categoryId: reviews.id }).added
+      vr.applyStats({
+        videos: [{ videoId: 'aaaaaaaaaa1', title: 'Reviews video', channelId: 'UC1', channelTitle: 'MatchewXD Game Guides', thumbnailUrl: null, publishedAt: '2026-11-01T00:00:00.000Z', durationSeconds: 600, views: 5000, likes: 100, comments: 7 }],
+        missing: []
+      })
+      vr.update(video.id, { concept: 'Tier list' })
+      app.close()
+      const stats = await call('get_video_stats')
+      assert.equal(stats.videos.length, 1)
+      assert.equal(stats.videos[0].title, 'Reviews video')
+      assert.equal(stats.videos[0].concept, 'Tier list')
+      assert.equal(stats.videos[0].group, 'Together Forge', "the linked category's client")
+      assert.equal(stats.videos[0].categoryLabel, 'Together Forge › Reviews')
+      assert.equal(typeof stats.videos[0].hoursText, 'string')
+      assert.equal(typeof stats.summary.correlation, 'string')
+      assert.equal(stats.videos[0].history, undefined)
+      const one = await call('get_video_stats', { video_id: video.id })
+      assert.equal(one.history.length, 1)
+      assert.equal(one.history[0].views, 5000)
+      assert.equal((await call('get_video_stats', { group: 'Nobody' })).videos.length, 0)
+      await assert.rejects(call('get_video_stats', { video_id: 99999 }), /not found/)
+    }
   }
   // Summarize channels: summaries come with get_watch_list in short form (Read list = toRead).
   {

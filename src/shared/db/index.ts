@@ -104,3 +104,16 @@ export {
   CLOCKIFY_CREDENTIAL_TARGET,
   type ClockifyApiResult
 } from './clockify-api.ts'
+export * from './video-model.ts'
+export { VideoRepository, VideoError, videoTitleScore } from './videos.ts'
+export {
+  fetchYouTubeStats,
+  verifyYouTubeKey,
+  checkYouTubeKey,
+  YouTubeApiError,
+  YOUTUBE_API_BASE,
+  YOUTUBE_CREDENTIAL_TARGET,
+  type YouTubeFetch,
+  type YouTubeStatsResult,
+  type YouTubeVideoData
+} from './youtube-api.ts'

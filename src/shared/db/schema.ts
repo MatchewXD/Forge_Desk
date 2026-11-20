@@ -456,6 +456,47 @@ const MIGRATIONS: (string | Migration)[] = [
     WHERE c.client = trim(COALESCE(time_entries.import_client, '')) AND c.name = trim(time_entries.import_project)
   ) WHERE import_project IS NOT NULL;
   `
+  },
+  // 17: Video Stats (Forge #180): YouTube videos with their public stats (YouTube Data API v3),
+  // linked to a time category and/or an item for "time spent vs views", notes per video, and one
+  // stats snapshot per video per local day for growth over time.
+  {
+    present: (db) => hasTable(db, 'video_stats') && hasTable(db, 'video_stats_history'),
+    sql: `
+  CREATE TABLE video_stats (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    video_id          TEXT NOT NULL UNIQUE,
+    title             TEXT NOT NULL DEFAULT '',
+    channel_id        TEXT,
+    channel_title     TEXT NOT NULL DEFAULT '',
+    thumbnail_url     TEXT,
+    published_at      TEXT,
+    duration_seconds  INTEGER,
+    views             INTEGER,
+    likes             INTEGER,
+    comments          INTEGER,
+    stats_updated_at  TEXT,
+    last_error        TEXT,
+    category_id       INTEGER REFERENCES time_categories(id) ON DELETE SET NULL,
+    task_id           INTEGER REFERENCES tasks(id) ON DELETE SET NULL,
+    concept           TEXT NOT NULL DEFAULT '',
+    thumbnail_idea    TEXT NOT NULL DEFAULT '',
+    notes             TEXT NOT NULL DEFAULT '',
+    created_at        TEXT NOT NULL,
+    updated_at        TEXT NOT NULL
+  );
+  CREATE INDEX idx_video_stats_category ON video_stats(category_id);
+  CREATE INDEX idx_video_stats_task ON video_stats(task_id);
+  CREATE TABLE video_stats_history (
+    video_id    INTEGER NOT NULL REFERENCES video_stats(id) ON DELETE CASCADE,
+    day         TEXT NOT NULL,
+    fetched_at  TEXT NOT NULL,
+    views       INTEGER,
+    likes       INTEGER,
+    comments    INTEGER,
+    PRIMARY KEY (video_id, day)
+  );
+  `
   }
 ]
 

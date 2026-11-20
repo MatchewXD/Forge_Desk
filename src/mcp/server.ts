@@ -27,6 +27,8 @@ import {
   TIME_GROUPS,
   TimeRepository,
   type TimeGroupBy,
+  VideoRepository,
+  describeCorrelation,
   WatchRepository,
   formatDuration,
   formatHours,
@@ -60,6 +62,7 @@ const email = new EmailService(db, { credentials: new DpapiCredentialStore() })
 const countdowns = new CountdownRepository(db, repo)
 const ideas = new IdeaRepository(db)
 const time = new TimeRepository(db)
+const videos = new VideoRepository(db)
 // get_brief shows the same cards as the app, except Money: only when Matt turned on "Let Claude read
 // money summaries" (checked on every call, like get_money_summary).
 let briefMoney: MoneyService | null = null
@@ -1125,6 +1128,54 @@ server.registerTool(
           hours: formatHours(c.seconds),
           projects: c.projects.map((p) => ({ ...p, hours: formatHours(p.seconds) }))
         }))
+      }
+    })
+)
+
+server.registerTool(
+  'get_video_stats',
+  {
+    title: 'Get video stats (time spent vs views)',
+    description:
+      "Matt's YouTube videos with the time spent on each (from the linked time category / item, incl. the " +
+      'imported Clockify history) and their public stats (views, likes, comments, duration, publish date; ' +
+      'refreshed daily by the app from the YouTube Data API): hours, views per hour, likes per 1k views, days ' +
+      'since publish, notes (concept, thumbnail idea), and a summary with the log-scale correlation of hours ' +
+      'vs views. Read-only; reads what the app last stored. Use it to analyse whether time, concept or both ' +
+      'drive views.',
+    inputSchema: {
+      group: z.string().optional().describe('Only this channel / client (e.g. "MatchewXD Game Guides", "Together Forge")'),
+      video_id: z.number().int().positive().optional().describe('One video (Forge Desk id) with its daily history'),
+      include_history: z.boolean().optional().describe("Add each video's daily view/like/comment snapshots (default false)")
+    },
+    annotations: { readOnlyHint: true }
+  },
+  ({ group, video_id, include_history }) =>
+    run(() => {
+      const shape = (v: ReturnType<typeof videos.list>['videos'][number]): Record<string, unknown> => ({
+        ...v,
+        hours: Math.round((v.trackedSeconds / 3600) * 100) / 100,
+        hoursText: formatHours(v.trackedSeconds),
+        viewsPerHour: v.viewsPerHour === null ? null : Math.round(v.viewsPerHour * 10) / 10,
+        likesPer1k: v.likesPer1k === null ? null : Math.round(v.likesPer1k * 10) / 10,
+        ...(include_history || video_id ? { history: videos.history(v.id) } : {})
+      })
+      if (video_id) {
+        const v = videos.get(video_id)
+        if (!v) throw new Error(`Video ${video_id} not found`)
+        return shape(v)
+      }
+      const list = videos.list({ group })
+      return {
+        groups: list.groups,
+        lastRefreshAt: list.lastRefreshAt,
+        lastRefreshError: list.lastRefreshError,
+        summary: {
+          ...list.summary,
+          totalHours: Math.round((list.summary.totalSeconds / 3600) * 10) / 10,
+          correlation: describeCorrelation(list.summary.logCorrelation)
+        },
+        videos: list.videos.map(shape)
       }
     })
 )

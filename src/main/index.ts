@@ -33,6 +33,14 @@ import {
   type TimeReportQuery,
   type UpdateTimeEntryInput,
   type WorkTypeInput,
+  VideoRepository,
+  fetchYouTubeStats,
+  verifyYouTubeKey,
+  checkYouTubeKey,
+  YOUTUBE_CREDENTIAL_TARGET,
+  type VideoRefreshResult,
+  type VideoStatsQuery,
+  type VideoUpdateInput,
   WatchSummarizer,
   WindowsCredentialStore,
   findYtDlp,
@@ -105,6 +113,9 @@ let summarizer: WatchSummarizer
 let keyStore: ApiKeyStore
 /** The Clockify API key (Forge #182): Windows Credential Manager only; read when an API import runs. */
 let clockifyKeys: ApiKeyStore
+/** Video Stats (Forge #180): the YouTube Data API key, Windows Credential Manager only. */
+let youtubeKeys: ApiKeyStore
+let videos: VideoRepository
 let apiKey: string | null | undefined
 let hasYtDlp = false
 
@@ -190,6 +201,32 @@ function scheduleEmailSync(): void {
   setInterval(() => {
     syncEmail().catch((err) => console.error('[email] sync failed:', err instanceof Error ? err.message : err))
   }, EMAIL_REFRESH_MINUTES * 60_000)
+}
+
+// ---- Video Stats (Forge #180): YouTube stats refresh, daily per video while the app is open ----
+let videoRefreshing: Promise<VideoRefreshResult> | null = null
+
+/** One refresh at a time. Without a saved key it does nothing. */
+function refreshVideoStats(force = false): Promise<VideoRefreshResult> {
+  videoRefreshing ??= (async (): Promise<VideoRefreshResult> => {
+    const key = await youtubeKeys.get()
+    if (!key) return { updated: 0, missing: [], error: 'Save a YouTube Data API key first', ran: false }
+    return videos.refresh((ids) => fetchYouTubeStats(key, ids), { force })
+  })().finally(() => {
+    videoRefreshing = null
+    mainWindow?.webContents.send(CHANNELS.dbChanged)
+  })
+  return videoRefreshing
+}
+
+function scheduleVideoRefresh(): void {
+  // Each video is re-fetched once its stats are a day old; checking hourly keeps that close.
+  const tick = (): void => {
+    if (!videos.dueForRefresh().length) return
+    refreshVideoStats().catch((err) => console.error('[videos] refresh failed:', err instanceof Error ? err.message : err))
+  }
+  setTimeout(tick, 20_000)
+  setInterval(tick, 60 * 60_000)
 }
 
 // ---- "A newer Forge Desk is ready" (Forge #175): installed version vs the checkout's base branch ----
@@ -404,6 +441,30 @@ function registerIpc(dbPath: string): void {
     pendingClockify = null
     return result
   })
+  // Video Stats (Forge #180)
+  handle(CHANNELS.videosList, (query?: VideoStatsQuery) => videos.list(query))
+  handle(CHANNELS.videosAdd, (inputs: string[], link?: { categoryId?: number | null; taskId?: number | null }) => {
+    const res = videos.add(inputs, link)
+    if (res.added.length) void refreshVideoStats().catch(() => undefined)
+    return res
+  })
+  handle(CHANNELS.videosUpdate, (id: number, patch: VideoUpdateInput) => videos.update(id, patch))
+  handle(CHANNELS.videosRemove, (id: number) => videos.remove(id))
+  handle(CHANNELS.videosHistory, (id: number) => videos.history(id))
+  handle(CHANNELS.videosRefresh, (force?: boolean) => refreshVideoStats(!!force))
+  handle(CHANNELS.videosKeyStatus, async () => ({ hasKey: (await youtubeKeys.get()) !== null }))
+  // The key only travels renderer -> main; it is verified, saved to Credential Manager, never sent back.
+  handle(CHANNELS.videosSetKey, async (raw: string) => {
+    const key = checkYouTubeKey(raw)
+    await verifyYouTubeKey(key)
+    await youtubeKeys.set(key)
+    void refreshVideoStats().catch(() => undefined)
+    return { hasKey: true }
+  })
+  handle(CHANNELS.videosRemoveKey, async () => {
+    await youtubeKeys.delete()
+    return { hasKey: false }
+  })
   // Idea Vault
   handle(CHANNELS.ideasSearch, (q?: IdeaQuery) => ideas.search(q))
   handle(CHANNELS.ideasGet, (id: number) => ideas.getIdea(id))
@@ -615,6 +676,7 @@ app.whenReady().then(() => {
   countdowns = new CountdownRepository(db, repo)
   ideas = new IdeaRepository(db)
   time = new TimeRepository(db)
+  videos = new VideoRepository(db)
   // The Brief reads every feature (each source optional; Money respects "Hide amounts" in the UI).
   brief = new BriefService(db, {
     tasks: repo,
@@ -629,6 +691,7 @@ app.whenReady().then(() => {
   })
   keyStore = new WindowsCredentialStore()
   clockifyKeys = new WindowsCredentialStore(CLOCKIFY_CREDENTIAL_TARGET, 'Clockify API key for the Forge Desk time import')
+  youtubeKeys = new WindowsCredentialStore(YOUTUBE_CREDENTIAL_TARGET, 'YouTube Data API key for Forge Desk Video Stats')
   summarizer = new WatchSummarizer({
     repo: watch,
     getClient: async () => {
@@ -654,6 +717,7 @@ app.whenReady().then(() => {
   scheduleEmailSync()
   scheduleMoneyRefresh()
   scheduleUpdateChecks()
+  scheduleVideoRefresh()
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow()

@@ -86,6 +86,15 @@ import type {
   ReviewItem
 } from '../shared/review/model.ts'
 import type { Brief } from '../shared/brief/model.ts'
+import type {
+  VideoAddResult,
+  VideoHistoryPoint,
+  VideoRefreshResult,
+  VideoStat,
+  VideoStatsList,
+  VideoStatsQuery,
+  VideoUpdateInput
+} from '../shared/db/video-model.ts'
 import type { UpdateBuildResult, UpdateStatus } from '../shared/update/model.ts'
 import type {
   Countdown,
@@ -195,6 +204,7 @@ export interface ForgeApi {
   update: UpdateApi
   ideas: IdeasApi
   time: TimeApi
+  videos: VideosApi
 }
 
 /** Money (personal finances). Read-only towards the bank: SimpleFIN only ever fetches. */
@@ -352,6 +362,23 @@ export interface TimeApi {
   removeClockifyKey(): Promise<{ hasKey: boolean }>
   /** Read the whole Clockify history over the API (saved key) for the mapping screen */
   fetchClockifyApi(): Promise<ClockifyPreview>
+}
+
+/** Video Stats (Forge #180): time spent vs views per YouTube video. */
+export interface VideosApi {
+  list(query?: VideoStatsQuery): Promise<VideoStatsList>
+  /** Links or ids, one per line; stats are fetched right after (when a key is saved) */
+  add(inputs: string[], link?: { categoryId?: number | null; taskId?: number | null }): Promise<VideoAddResult>
+  update(id: number, patch: VideoUpdateInput): Promise<VideoStat>
+  remove(id: number): Promise<void>
+  history(id: number): Promise<VideoHistoryPoint[]>
+  /** Fetch stats now (force = every video, not only the ones older than a day) */
+  refresh(force?: boolean): Promise<VideoRefreshResult>
+  /** Whether a YouTube Data API key is saved (the key itself never comes back) */
+  keyStatus(): Promise<{ hasKey: boolean }>
+  /** Verify and save the key in Windows Credential Manager */
+  setKey(key: string): Promise<{ hasKey: boolean }>
+  removeKey(): Promise<{ hasKey: boolean }>
 }
 
 /** AI asset library. Files are shown via forge-asset://file/<id> and forge-asset://thumb/<id>. */
@@ -527,5 +554,14 @@ export const CHANNELS = {
   timeClockifyKeyStatus: 'time:clockifyKeyStatus',
   timeSetClockifyKey: 'time:setClockifyKey',
   timeRemoveClockifyKey: 'time:removeClockifyKey',
-  timeFetchClockifyApi: 'time:fetchClockifyApi'
+  timeFetchClockifyApi: 'time:fetchClockifyApi',
+  videosList: 'videos:list',
+  videosAdd: 'videos:add',
+  videosUpdate: 'videos:update',
+  videosRemove: 'videos:remove',
+  videosHistory: 'videos:history',
+  videosRefresh: 'videos:refresh',
+  videosKeyStatus: 'videos:keyStatus',
+  videosSetKey: 'videos:setKey',
+  videosRemoveKey: 'videos:removeKey'
 } as const

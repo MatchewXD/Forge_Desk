@@ -20,6 +20,7 @@ import { RecapView } from './views/RecapView'
 import { CountdownView } from './views/CountdownView'
 import { IdeasView } from './views/IdeasView'
 import { TimeView } from './views/TimeView'
+import { VideoStatsView } from './views/VideoStatsView'
 import { FocusView } from './views/FocusView'
 import { UpdateBanner } from './components/UpdateBanner'
 import { ancestorIds, countCompleted, indexTree, loadPref, savePref } from './lib'
@@ -175,6 +176,8 @@ export default function App(): React.JSX.Element {
             <IdeasView onOpenTask={openTask} />
           ) : view === 'time' ? (
             <TimeView onOpenTask={openTask} />
+          ) : view === 'videos' ? (
+            <VideoStatsView onOpenTask={openTask} />
           ) : (
             <TasksView
               today={today}
