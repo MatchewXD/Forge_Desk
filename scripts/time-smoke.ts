@@ -310,6 +310,141 @@ try {
   assert.equal(orphan.title, '(deleted item)')
   assert.ok(time.getReport({ from: yesterday, to: yesterday }).rows.some((r) => r.title === '(deleted item)'))
 
+  // ---------- work types (Forge #178) ----------
+  {
+    const types = time.listWorkTypes()
+    assert.deepEqual(
+      types.map((t) => t.name),
+      ['Video editing', 'Website development', 'Game development', 'Writing', 'Art/AI generation', 'Admin', 'Planning']
+    )
+    const id = (name: string): number => time.listWorkTypes().find((t) => t.name === name)!.id
+    const VIDEO = id('Video editing')
+    const WEB = id('Website development')
+    const WRITING = id('Writing')
+    assert.throws(() => time.createWorkType({ name: ' video EDITING ' }), /already a work type/)
+    assert.throws(() => time.createWorkType({ name: 'No work type' }), /reserved/)
+    assert.throws(() => time.createWorkType({ name: '   ' }), /needs a name/)
+    assert.throws(() => time.createWorkType({ name: 'Music', color: 'red' }), /Invalid colour/)
+    const music = time.createWorkType({ name: '  Music   production ' })
+    assert.equal(music.name, 'Music production')
+    assert.match(music.color, /^#[0-9a-f]{6}$/)
+    assert.equal(time.listWorkTypes().at(-1)!.id, music.id, 'new work types go last')
+    assert.equal(time.updateWorkType(music.id, { name: 'Music', color: '#ABCDEF' }).color, '#abcdef')
+    assert.throws(() => time.updateWorkType(music.id, { name: 'Admin' }), /already a work type/)
+    assert.equal(time.updateWorkType(music.id, { name: 'music' }).name, 'music', 'renaming to a different case is fine')
+    assert.equal(time.moveWorkType(music.id, 0)[0].id, music.id)
+    assert.throws(() => time.updateWorkType(9999, { name: 'x' }), /not found/)
+
+    // Items: a project's work type is the default below it; milestones/tasks override; not on visions.
+    const studio = repo.createTask({ title: 'Channel' })
+    assert.throws(() => repo.updateTask(studio.id, { workTypeId: VIDEO }), /vision has no work type/)
+    assert.throws(() => repo.createTask({ title: 'Bad', workTypeId: VIDEO }), /vision has no work type/)
+    const yt = repo.createTask({ parentId: studio.id, title: 'YouTube', workTypeId: VIDEO })
+    assert.equal(yt.workTypeId, VIDEO)
+    assert.throws(() => repo.updateTask(yt.id, { workTypeId: 9999 }), /Work type 9999 not found/)
+    const howWins = repo.createTask({ parentId: yt.id, title: 'How Together Forge Wins' })
+    const site = repo.createTask({ parentId: howWins.id, title: 'Landing page', workTypeId: WEB })
+    const copy = repo.createTask({ parentId: site.id, title: 'Copy' })
+    const weForge = repo.createTask({ parentId: yt.id, title: 'Together We Forge', workTypeId: WRITING })
+    assert.equal(time.effectiveWorkType(howWins.id)!.name, 'Video editing')
+    assert.equal(time.effectiveWorkType(copy.id)!.name, 'Website development', 'inherited from its task')
+    assert.equal(time.effectiveWorkType(studio.id), null)
+    assert.equal(repo.updateTask(howWins.id, { workTypeId: null }).workTypeId, null)
+
+    // A week two weeks ago, so nothing ends in the future.
+    const mon = time.getTimesheet(addDays(today, -14)).weekStart
+    const add = (taskId: number, day: number, hm: string, min: number, workTypeId?: number | null): number => {
+      const start = at(addDays(mon, day), hm)
+      return time.addEntry({
+        taskId,
+        startedAt: start.toISOString(),
+        endedAt: new Date(start.getTime() + min * 60_000).toISOString(),
+        workTypeId
+      }).id
+    }
+    add(howWins.id, 0, '09:00', 60) // Video editing (the project's)
+    add(site.id, 0, '11:00', 30) // Website development (the task's)
+    add(copy.id, 1, '09:00', 15) // Website development (inherited from its task)
+    const override = add(site.id, 1, '10:00', 20, WRITING) // Writing (set on the entry)
+    add(weForge.id, 2, '09:00', 45) // Writing (the milestone's)
+    add(yt.id, 6, '09:00', 10) // Video editing (on the project itself)
+    assert.equal(time.getEntry(override)!.workTypeId, WRITING)
+    assert.equal(time.getEntry(override)!.workType!.name, 'Writing')
+    assert.equal(time.getEntry(override)!.projectId, yt.id)
+    assert.throws(() => add(site.id, 3, '09:00', 5, 9999), /Work type 9999 not found/)
+
+    const range = { from: mon, to: addDays(mon, 6), projectId: yt.id }
+    const wrep = time.getReport(range)
+    assert.deepEqual(
+      wrep.byWorkType.map((t) => [t.name, t.seconds / 60]),
+      [['Video editing', 70], ['Writing', 65], ['Website development', 45]]
+    )
+    assert.equal(wrep.byWorkType[0].color, '#e5484d')
+    assert.equal(time.getReport({ ...range, workTypeId: WEB }).totalSeconds, 45 * 60)
+    assert.deepEqual(
+      time.getReport({ ...range, workTypeId: WRITING }).rows.map((r) => [r.title, r.seconds / 60]),
+      [['YouTube', 65], ['How Together Forge Wins', 20], ['Landing page', 20], ['Together We Forge', 45]]
+    )
+    assert.equal(time.getReport({ ...range, workTypeId: null }).totalSeconds, 0)
+    assert.throws(() => time.getReport({ ...range, workTypeId: 9999 }), /not found/)
+    assert.deepEqual(
+      time.listEntries({ from: mon, to: addDays(mon, 6), workTypeId: WEB, limit: 1 }).map((e) => e.title),
+      ['Copy'],
+      'work-type filter applies before the limit'
+    )
+    // Milestone totals roll up (the How Together Forge Wins milestone = the sum of its lines).
+    const node = (nid: number): { trackedSeconds: number; ownTrackedSeconds: number } => {
+      const walk = (ns: ReturnType<typeof repo.getTree>): ReturnType<typeof repo.getTree>[number] | undefined => {
+        for (const n of ns) {
+          if (n.id === nid) return n
+          const f = walk(n.children)
+          if (f) return f
+        }
+      }
+      return walk(repo.getTree())!
+    }
+    assert.deepEqual([node(howWins.id).trackedSeconds / 60, node(howWins.id).ownTrackedSeconds / 60], [60 + 30 + 15 + 20, 60])
+    assert.deepEqual([node(yt.id).trackedSeconds / 60, node(yt.id).ownTrackedSeconds / 60], [180, 10])
+
+    // Weekly timesheet: days × projects
+    const sheet = time.getTimesheet(addDays(mon, 3))
+    assert.equal(sheet.weekStart, mon)
+    assert.equal(sheet.days.length, 7)
+    const ytRow = sheet.rows.find((r) => r.projectId === yt.id)!
+    assert.deepEqual(ytRow.seconds.map((s) => s / 60), [90, 35, 45, 0, 0, 0, 10])
+    assert.equal(ytRow.totalSeconds, 180 * 60)
+    assert.equal(sheet.totalSeconds, sheet.dayTotals.reduce((a, b) => a + b, 0))
+    assert.deepEqual(time.getTimesheet(mon, { workTypeId: WRITING }).rows.map((r) => [r.title, r.seconds.map((s) => s / 60)]), [
+      ['YouTube', [0, 20, 45, 0, 0, 0, 0]]
+    ])
+
+    // CSV has the effective work type
+    const wcsv = parseCsv(time.reportCsv(range))
+    const col = wcsv[0].indexOf('Work type')
+    assert.ok(col > 0)
+    assert.deepEqual(wcsv.slice(1).map((l) => l[col]), [
+      'Video editing',
+      'Website development',
+      'Website development',
+      'Writing',
+      'Writing',
+      'Video editing'
+    ])
+
+    // An entry's override can be cleared; the timer can carry one too.
+    assert.equal(time.updateEntry(override, { workTypeId: null }).workType!.name, 'Website development')
+    assert.equal(time.startTimer(howWins.id, { workTypeId: WEB }).entry.workType!.name, 'Website development')
+    assert.equal(time.stopTimer()!.workTypeId, WEB)
+    assert.ok(time.getWeekTime(today).byWorkType.some((t) => t.workTypeId === WEB))
+
+    // Deleting a work type makes its items and entries inherit again.
+    time.deleteWorkType(WEB)
+    assert.equal(repo.getTask(site.id)!.workTypeId, null)
+    assert.equal(time.effectiveWorkType(copy.id)!.name, 'Video editing')
+    assert.deepEqual(time.getReport(range).byWorkType.map((t) => t.name), ['Video editing', 'Writing'])
+    assert.throws(() => time.deleteWorkType(WEB), /not found/)
+  }
+
   db.close()
   console.log('time-smoke: all checks passed')
 } finally {

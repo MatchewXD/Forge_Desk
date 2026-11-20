@@ -120,6 +120,7 @@ try {
     'list_ideas',
     'list_notes',
     'list_tasks',
+    'list_work_types',
     'mark_watched',
     'move_task',
     'search_assets',
@@ -456,6 +457,33 @@ try {
     assert.equal(recapTime.projects.length, 1)
     assert.equal(recapTime.projects[0].milestones[0].milestoneId, ms1.id)
     assert.equal(typeof recapTime.projects[0].milestones[0].seconds, 'number')
+
+    // Work types (Forge #178): the project's is the default, an item or a timer can override it
+    const { workTypes } = await call('list_work_types')
+    assert.equal(workTypes.length, 7)
+    const video = workTypes.find((w: any) => w.name === 'Video editing')
+    const web = workTypes.find((w: any) => w.name === 'Website development')
+    assert.equal((await call('update_task', { id: project.id, work_type_id: video.id })).workTypeId, video.id)
+    await assert.rejects(call('update_task', { id: vision.id, work_type_id: video.id }), /vision has no work type/)
+    await assert.rejects(call('update_task', { id: project.id, work_type_id: 9999 }), /Work type 9999 not found/)
+    const webTask = await call('create_task', { title: 'Site', parent_id: ms1.id, level: 'task', work_type_id: web.id })
+    assert.equal(webTask.workTypeId, web.id)
+    await call('start_timer', { task_id: timed.id, work_type_id: web.id })
+    await call('stop_timer')
+    const typed = await call('get_time_report', { include_entries: true })
+    assert.deepEqual(
+      typed.byWorkType.map((t: any) => [t.name, typeof t.duration]).sort(),
+      [['Video editing', 'string'], ['Website development', 'string']]
+    )
+    assert.equal(typed.entries.find((e: any) => e.id === started.entry.id).workType.name, 'Video editing')
+    const grouped = await call('get_time_report', { group_by: 'work_type' })
+    assert.equal(grouped.groupBy, 'work_type')
+    assert.equal(grouped.buckets, undefined)
+    assert.deepEqual(grouped.groups.map((g: any) => g.projects.map((p: any) => p.projectId)), [[project.id], [project.id]])
+    const onlyWeb = await call('get_time_report', { work_type_id: web.id, include_entries: true })
+    assert.equal(onlyWeb.entryCount, 1)
+    assert.equal(onlyWeb.entries[0].workType.id, web.id)
+    assert.equal((await call('get_time_report', { work_type_id: null })).entryCount, 0)
   }
   // Summarize channels: summaries come with get_watch_list in short form (Read list = toRead).
   {

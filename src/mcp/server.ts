@@ -26,6 +26,7 @@ import {
   TaskRepository,
   TIME_GROUPS,
   TimeRepository,
+  type TimeGroupBy,
   WatchRepository,
   formatDuration,
   addDays,
@@ -127,6 +128,15 @@ const dailyMinimum = z
 const finishBy = date
   .nullable()
   .describe('Milestones/tasks only: target date for finishing a daily-minimum goal (null clears it)')
+const workTypeId = z
+  .number()
+  .int()
+  .positive()
+  .nullable()
+  .describe(
+    "Kind of work for time reports (id from list_work_types). Not on visions. A project's work type is the " +
+      'default for everything under it; milestones/tasks can override. null = inherit from the parent'
+  )
 
 const HIERARCHY =
   'Hierarchy (strict, one level per step): vision > project > milestone > task > microtask. ' +
@@ -217,7 +227,8 @@ server.registerTool(
       assignee: assignee.optional().describe("Default 'me'"),
       repo_path: repoPath.optional(),
       daily_minimum: dailyMinimum.optional(),
-      finish_by: finishBy.optional()
+      finish_by: finishBy.optional(),
+      work_type_id: workTypeId.optional()
     }
   },
   (a) =>
@@ -234,7 +245,8 @@ server.registerTool(
         assignee: a.assignee,
         repoPath: a.repo_path,
         dailyMinimum: a.daily_minimum,
-        finishBy: a.finish_by
+        finishBy: a.finish_by,
+        workTypeId: a.work_type_id
       })
     )
 )
@@ -260,12 +272,19 @@ server.registerTool(
       assignee: assignee.optional(),
       repo_path: repoPath.optional(),
       daily_minimum: dailyMinimum.optional(),
-      finish_by: finishBy.optional()
+      finish_by: finishBy.optional(),
+      work_type_id: workTypeId.optional()
     }
   },
-  ({ id, repo_path, daily_minimum, finish_by, ...patch }) =>
+  ({ id, repo_path, daily_minimum, finish_by, work_type_id, ...patch }) =>
     run(() =>
-      repo.updateTask(id, { ...patch, repoPath: repo_path, dailyMinimum: daily_minimum, finishBy: finish_by })
+      repo.updateTask(id, {
+        ...patch,
+        repoPath: repo_path,
+        dailyMinimum: daily_minimum,
+        finishBy: finish_by,
+        workTypeId: work_type_id
+      })
     )
 )
 
@@ -901,10 +920,11 @@ server.registerTool(
       'Starting the item that is already running changes nothing. The timer shows in the Forge Desk sidebar.',
     inputSchema: {
       task_id: id,
-      note: z.string().optional().describe('Optional note on the time entry')
+      note: z.string().optional().describe('Optional note on the time entry'),
+      work_type_id: id.optional().describe("Work type for this entry only (default: the item's, see list_work_types)")
     }
   },
-  (a) => run(() => time.startTimer(a.task_id, { note: a.note }))
+  (a) => run(() => time.startTimer(a.task_id, { note: a.note, workTypeId: a.work_type_id }))
 )
 
 server.registerTool(
@@ -936,12 +956,16 @@ server.registerTool(
       'per day/week/month buckets, and per project › milestone › task rows (seconds include sub-items; ' +
       'ownSeconds is time logged on the item itself). Imported Clockify time that was kept as imported shows as ' +
       '"Clockify: <project>" rows. Defaults: this week (Monday to today), grouped by day. Also returns the ' +
-      'running timer and, with include_entries, the individual entries.',
+      'running timer and, with include_entries, the individual entries. `byWorkType` = time per work type ' +
+      "(Video editing, Website development, …: an entry's own work type, else its item's, else the nearest " +
+      "ancestor's; \"No work type\" when none). group_by=work_type returns the per-work-type totals as `groups`, " +
+      'each split per project, instead of day buckets. work_type_id filters to one work type (null = none).',
     inputSchema: {
       from: date.optional().describe('First day (YYYY-MM-DD); default Monday of this week'),
       to: date.optional().describe('Last day (YYYY-MM-DD); default today'),
       project_id: id.optional().describe('Only this project'),
-      group_by: z.enum(TIME_GROUPS).optional(),
+      work_type_id: id.nullable().optional().describe('Only this work type (null = time with no work type)'),
+      group_by: z.enum([...TIME_GROUPS, 'work_type']).optional(),
       include_entries: z.boolean().optional().describe('Also list the entries (newest first, max 200)')
     },
     annotations: { readOnlyHint: true }
@@ -952,20 +976,64 @@ server.registerTool(
       const dow = new Date().getDay()
       const from = a.from ?? addDays(today, -((dow + 6) % 7))
       const to = a.to ?? today
-      const report = time.getReport({ from, to, projectId: a.project_id ?? null, groupBy: a.group_by })
+      const byType = a.group_by === 'work_type'
+      const query = {
+        from,
+        to,
+        projectId: a.project_id ?? null,
+        workTypeId: a.work_type_id,
+        groupBy: byType ? undefined : (a.group_by as TimeGroupBy | undefined)
+      }
+      const report = time.getReport(query)
+      const list = time.listEntries({ from, to, underId: a.project_id, workTypeId: a.work_type_id })
       const entries = a.include_entries
-        ? time
-            .listEntries({ from, to, underId: a.project_id, limit: 200 })
-            .map(({ importClient: _c, importTask: _t, ...e }) => e)
+        ? list.slice(0, 200).map(({ importClient: _c, importTask: _t, ...e }) => e)
+        : undefined
+      const byWorkType = report.byWorkType.map((t) => ({ ...t, duration: formatDuration(t.seconds) }))
+      const groups = byType
+        ? byWorkType.map((t) => {
+            const perProject = new Map<string, { projectId: number | null; title: string; seconds: number }>()
+            for (const e of list) {
+              if ((e.workType?.id ?? null) !== t.workTypeId) continue
+              const title = e.projectId !== null ? e.path[0] ?? e.title : e.title
+              const key = e.projectId !== null ? `p${e.projectId}` : title
+              const p = perProject.get(key) ?? { projectId: e.projectId, title, seconds: 0 }
+              p.seconds += e.seconds
+              perProject.set(key, p)
+            }
+            const projects = [...perProject.values()]
+              .sort((x, y) => y.seconds - x.seconds)
+              .map((p) => ({ ...p, duration: formatDuration(p.seconds) }))
+            return { ...t, projects }
+          })
         : undefined
       return {
         ...report,
+        groupBy: byType ? 'work_type' : report.groupBy,
+        buckets: byType ? undefined : report.buckets,
+        groups,
         total: formatDuration(report.totalSeconds),
         rows: report.rows.map((r) => ({ ...r, duration: formatDuration(r.seconds) })),
+        byWorkType,
         running: time.getRunning(),
         entries
       }
     })
+)
+
+server.registerTool(
+  'list_work_types',
+  {
+    title: 'List work types',
+    description:
+      'The editable list of work types (kinds of work, like Clockify tags: Video editing, Website development, ' +
+      "Game development, …) with their ids. Set one on an item with update_task work_type_id (a project's work " +
+      'type is the default for everything under it; milestones/tasks can override), or per timer with ' +
+      'start_timer work_type_id. The list itself is edited in the app (Time › Work types).',
+    inputSchema: {},
+    annotations: { readOnlyHint: true }
+  },
+  () => run(() => ({ workTypes: time.listWorkTypes() }))
 )
 
 const shutdown = (): void => {

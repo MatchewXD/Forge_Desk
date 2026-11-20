@@ -91,6 +91,11 @@ export interface Task {
   dailyMinimum: number | null
   /** Optional target date (YYYY-MM-DD) for finishing a daily-minimum goal. */
   finishBy: string | null
+  /**
+   * Kind of work (time tracking). null = inherit from the parent (a project's is the default for
+   * everything under it). Not on visions.
+   */
+  workTypeId: number | null
   sortOrder: number
   createdAt: string
   updatedAt: string
@@ -131,6 +136,8 @@ export interface TaskNode extends Task {
   completions?: Completion[]
   /** Seconds of time tracked on this item and everything under it (a running timer counts up to now). */
   trackedSeconds: number
+  /** Seconds of time logged directly on this item (not its sub-items). */
+  ownTrackedSeconds: number
 }
 
 /** A task with its ancestor titles, root first — used for breadcrumbs in flat lists. */
@@ -203,6 +210,8 @@ export interface CreateTaskInput {
   dailyMinimum?: number | null
   /** Milestone/task only: target finish date for the goal */
   finishBy?: string | null
+  /** Work type (not on visions); null/omitted = inherit from the parent */
+  workTypeId?: number | null
 }
 
 export interface UpdateTaskInput {
@@ -219,6 +228,8 @@ export interface UpdateTaskInput {
   dailyMinimum?: number | null
   /** Milestone/task only; null clears it */
   finishBy?: string | null
+  /** Work type (not on visions); null = inherit from the parent */
+  workTypeId?: number | null
 }
 
 /** /work-queue runner state. 'running' = working on a task, 'idle' = waiting for one. */
@@ -708,6 +719,8 @@ export interface TimeEntry {
   importProject: string | null
   importClient: string | null
   importTask: string | null
+  /** Work type set on this entry itself (overrides the item's); null = use the item's */
+  workTypeId: number | null
 }
 
 /** A time entry with its item's title and the titles above it (project first, below the vision). */
@@ -715,6 +728,10 @@ export interface TimeEntryWithPath extends TimeEntry {
   /** Item title, or a label like "Clockify: <project>" / "(deleted item)" */
   title: string
   path: string[]
+  /** The item's project (null for imported time kept as imported, or a deleted item) */
+  projectId: number | null
+  /** Effective work type: the entry's own, else the item's, else the nearest ancestor's; null = none */
+  workType: WorkTypeRef | null
 }
 
 export interface RunningTimer {
@@ -728,6 +745,8 @@ export interface TimeEntryInput {
   startedAt: string
   endedAt: string
   note?: string
+  /** Override the item's work type for this entry */
+  workTypeId?: number | null
 }
 
 export interface UpdateTimeEntryInput {
@@ -736,6 +755,8 @@ export interface UpdateTimeEntryInput {
   /** Can't be set to null (that would start a second running timer) */
   endedAt?: string
   note?: string
+  /** null = use the item's work type again */
+  workTypeId?: number | null
 }
 
 export interface TimeEntryFilter {
@@ -746,6 +767,8 @@ export interface TimeEntryFilter {
   /** Local dates (YYYY-MM-DD), inclusive, by start time */
   from?: string
   to?: string
+  /** Only entries whose effective work type is this one (null = entries with no work type) */
+  workTypeId?: number | null
   limit?: number
 }
 
@@ -758,6 +781,8 @@ export interface TimeReportQuery {
   to: string
   /** Only this project (and its items); imported entries kept as imported are left out */
   projectId?: number | null
+  /** Only entries whose effective work type is this one (null = no work type; omit for all) */
+  workTypeId?: number | null
   groupBy?: TimeGroupBy
 }
 
@@ -793,6 +818,8 @@ export interface TimeReport {
   buckets: TimeBucket[]
   /** project › milestone › task … in tree order, then imported groups */
   rows: TimeReportRow[]
+  /** Per effective work type, most first ("No work type" = workTypeId null) */
+  byWorkType: WorkTypeTotal[]
 }
 
 /** Time tracked this week (Monday to today) — for the Today screen and Claude. */
@@ -803,6 +830,62 @@ export interface WeekTime {
   todaySeconds: number
   /** Per project (or Clockify project when kept as imported), most first */
   byProject: { projectId: number | null; title: string; seconds: number }[]
+  /** Per effective work type, most first */
+  byWorkType: WorkTypeTotal[]
+}
+
+// ---- Work types (Clockify-style tags for the kind of work) ----
+
+/** Seeded by migration 15; the list is editable afterwards. */
+export const DEFAULT_WORK_TYPES: readonly { name: string; color: string }[] = [
+  { name: 'Video editing', color: '#e5484d' },
+  { name: 'Website development', color: '#3e8ef7' },
+  { name: 'Game development', color: '#46a758' },
+  { name: 'Writing', color: '#f5a524' },
+  { name: 'Art/AI generation', color: '#a35bd6' },
+  { name: 'Admin', color: '#8b8d98' },
+  { name: 'Planning', color: '#12a594' }
+]
+
+/** Label for time with no work type anywhere up its tree. */
+export const NO_WORK_TYPE = 'No work type'
+
+export interface WorkType {
+  id: number
+  name: string
+  /** CSS colour (#rrggbb) for charts */
+  color: string
+  sortOrder: number
+}
+
+export interface WorkTypeRef {
+  id: number
+  name: string
+  color: string
+}
+
+export interface WorkTypeInput {
+  name?: string
+  color?: string
+}
+
+export interface WorkTypeTotal {
+  /** null = no work type */
+  workTypeId: number | null
+  name: string
+  color: string
+  seconds: number
+}
+
+/** Weekly timesheet: days (Monday–Sunday) × projects. */
+export interface Timesheet {
+  weekStart: string
+  /** Seven local dates, Monday first */
+  days: string[]
+  /** Most time first; imported/deleted time grouped like the reports ("Clockify: …", "(deleted item)") */
+  rows: { projectId: number | null; title: string; seconds: number[]; totalSeconds: number }[]
+  dayTotals: number[]
+  totalSeconds: number
 }
 
 /** One Clockify project found in an export, for the mapping screen. */

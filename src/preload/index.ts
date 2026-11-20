@@ -183,7 +183,13 @@ const api: ForgeApi = {
     week: (today) => call(CHANNELS.timeWeek, today),
     exportCsv: (query) => call(CHANNELS.timeExportCsv, query),
     pickClockifyFile: () => call(CHANNELS.timePickClockify),
-    importClockify: (mapping) => call(CHANNELS.timeImportClockify, mapping)
+    importClockify: (mapping) => call(CHANNELS.timeImportClockify, mapping),
+    timesheet: (date, workTypeId) => call(CHANNELS.timeTimesheet, date, workTypeId),
+    workTypes: () => call(CHANNELS.timeWorkTypes),
+    createWorkType: (input) => call(CHANNELS.timeCreateWorkType, input),
+    updateWorkType: (id, patch) => call(CHANNELS.timeUpdateWorkType, id, patch),
+    deleteWorkType: (id) => call(CHANNELS.timeDeleteWorkType, id),
+    moveWorkType: (id, index) => call(CHANNELS.timeMoveWorkType, id, index)
   }
 }
 

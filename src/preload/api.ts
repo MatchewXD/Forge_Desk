@@ -45,6 +45,9 @@ import type {
   TimeReportQuery,
   UpdateTimeEntryInput,
   WeekTime,
+  Timesheet,
+  WorkType,
+  WorkTypeInput,
   WatchSummaryStats
 } from '../shared/db/model.ts'
 import type { WeeklyRecap } from '../shared/db/recap.ts'
@@ -319,6 +322,15 @@ export interface TimeApi {
   pickClockifyFile(): Promise<ClockifyPreview | null>
   /** Import the file read by pickClockifyFile with this project mapping */
   importClockify(mapping: ClockifyMapping): Promise<ClockifyImportResult>
+  /** Weekly timesheet (days × projects) for the week containing `date` */
+  timesheet(date: string, workTypeId?: number | null): Promise<Timesheet>
+  /** Work types (editable list), in list order */
+  workTypes(): Promise<WorkType[]>
+  createWorkType(input: WorkTypeInput): Promise<WorkType>
+  updateWorkType(id: number, patch: WorkTypeInput): Promise<WorkType>
+  /** Items and entries that used it go back to inheriting */
+  deleteWorkType(id: number): Promise<void>
+  moveWorkType(id: number, index: number): Promise<WorkType[]>
 }
 
 /** AI asset library. Files are shown via forge-asset://file/<id> and forge-asset://thumb/<id>. */
@@ -478,5 +490,11 @@ export const CHANNELS = {
   timeWeek: 'time:week',
   timeExportCsv: 'time:exportCsv',
   timePickClockify: 'time:pickClockify',
-  timeImportClockify: 'time:importClockify'
+  timeImportClockify: 'time:importClockify',
+  timeTimesheet: 'time:timesheet',
+  timeWorkTypes: 'time:workTypes',
+  timeCreateWorkType: 'time:createWorkType',
+  timeUpdateWorkType: 'time:updateWorkType',
+  timeDeleteWorkType: 'time:deleteWorkType',
+  timeMoveWorkType: 'time:moveWorkType'
 } as const

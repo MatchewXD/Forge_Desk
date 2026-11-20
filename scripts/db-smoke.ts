@@ -483,7 +483,7 @@ try {
   // those branches (its user_version, only that branch's schema); every shape must upgrade to the full
   // schema, keep its data, and run each seed at most once.
   {
-    assert.equal(SCHEMA_VERSION, 14)
+    assert.equal(SCHEMA_VERSION, 15)
     const tableExists = (d: DatabaseSync, name: string): boolean =>
       d.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name) !== undefined
     const columnExists = (d: DatabaseSync, table: string, col: string): boolean =>
@@ -501,12 +501,13 @@ try {
       { name: 'v9 Go Public countdown (#163)', version: 9, apply: [...base, 11] },
       { name: 'v9 Idea Vault (#164)', version: 9, apply: [...base, 12] },
       { name: 'v9 time tracking (#165)', version: 9, apply: [...base, 13] },
-      { name: 'v10 Watch List summaries (#166, on top of Patreon)', version: 10, apply: [...base, 10, 14] }
+      { name: 'v10 Watch List summaries (#166, on top of Patreon)', version: 10, apply: [...base, 10, 14] },
+      { name: 'v14 main before work types (#178)', version: 14, apply: [...base, 9, 10, 11, 12, 13, 14] }
     ]
     const tables = [
       'app_settings', 'asset_roots', 'assets', 'asset_tags', 'watch_channels', 'watch_videos',
       'email_messages', 'email_category_messages', 'email_categories', 'email_sync', 'countdowns',
-      'ideas', 'idea_tags', 'idea_images', 'time_entries', 'watch_summaries', 'watch_api_usage'
+      'ideas', 'idea_tags', 'idea_images', 'time_entries', 'watch_summaries', 'watch_api_usage', 'work_types'
     ]
     for (const v of variants) {
       const p = join(dir, `variant-${v.version}-${v.apply.join('-')}.db`)
@@ -534,6 +535,8 @@ try {
           assert.ok(columnExists(d, 'tasks', 'daily_minimum') && columnExists(d, 'tasks', 'finish_by'), v.name)
           assert.ok(columnExists(d, 'watch_channels', 'patreon_added_at') && columnExists(d, 'watch_videos', 'source'), v.name)
           assert.ok(columnExists(d, 'watch_channels', 'mode'), v.name)
+          assert.ok(columnExists(d, 'tasks', 'work_type_id') && columnExists(d, 'time_entries', 'work_type_id'), v.name)
+          assert.equal((d.prepare('SELECT count(*) AS n FROM work_types').get() as { n: number }).n, 7, `${v.name}: work types seeded once`)
           for (const t of tables) assert.ok(tableExists(d, t), `${v.name}: ${t}`)
           const task = d.prepare('SELECT title, daily_minimum FROM tasks WHERE id = 1').get() as {
             title: string
@@ -916,7 +919,7 @@ try {
       assert.ok(md.includes('## Game\n\n### Prototype (finished)\n\n- Movement\n- Jump › Coyote time\n- Jump\n'))
       assert.ok(md.includes('- Sketch (recurring)'))
       assert.equal(recapToMarkdown(r.getWeeklyRecap('2026-10-20', T)), '# Week of 19–25 Oct 2026\n\nNothing completed this week.\n')
-      assert.deepEqual(w.time, { totalSeconds: 0, entryCount: 0, projects: [] }) // no time tracked yet
+      assert.deepEqual(w.time, { totalSeconds: 0, entryCount: 0, projects: [], byWorkType: [] }) // no time tracked yet
       assert.ok(!md.includes('## Time tracked'))
 
       // Tracked time: total, per project, per milestone (micro-task time counts for its milestone,
@@ -965,6 +968,25 @@ try {
       assert.equal(
         recapToMarkdown(r.getWeeklyRecap('2026-11-02', T, now)),
         '# Week of 2–8 Nov 2026\n\nNothing completed this week.\n\n## Time tracked\n\n**10m** in total.\n\n- **Tools**: 10m\n  - Old: 10m\n'
+      )
+
+      // Work types (Forge #178): the project's is the default, a milestone overrides it, and an
+      // entry can override both. Without any, time is "No work type" and the Markdown has no line.
+      assert.deepEqual(wt.byWorkType.map((t) => [t.name, t.seconds / 60]), [['No work type', 230]])
+      const types = new Map(time.listWorkTypes().map((t) => [t.name, t.id]))
+      r.updateTask(game.id, { workTypeId: types.get('Game development')! })
+      r.updateTask(art.id, { workTypeId: types.get('Art/AI generation')! })
+      const toolsEntry = time.listEntries({ taskId: prev.id, from: '2026-11-20', to: '2026-11-20' })[0]
+      time.updateEntry(toolsEntry.id, { workTypeId: types.get('Writing')! }, now)
+      const wt2 = r.getWeeklyRecap(undefined, T, now).time
+      assert.deepEqual(
+        wt2.byWorkType.map((t) => [t.name, t.seconds / 60]),
+        [['Game development', 105], ['No work type', 60], ['Art/AI generation', 45], ['Writing', 20]]
+      )
+      assert.ok(
+        recapToMarkdown(r.getWeeklyRecap(undefined, T, now)).includes(
+          '**3h 50m** in total.\n\nBy work type: Game development 1h 45m, No work type 1h 00m, Art/AI generation 45m, Writing 20m.\n\n- **Game**'
+        )
       )
     } finally {
       rdb.close()

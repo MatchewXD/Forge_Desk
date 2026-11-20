@@ -399,6 +399,32 @@ const MIGRATIONS: (string | Migration)[] = [
   );
   CREATE INDEX idx_watch_api_usage_at ON watch_api_usage(at);
   `
+  },
+  // 15: work types (Forge #178): an editable list (Clockify-style tags for the kind of work), a
+  // default per item (projects set it for everything under them; milestones/tasks can override) and
+  // an optional override per time entry. Deleting a work type clears it everywhere (SET NULL).
+  {
+    present: (db) =>
+      hasTable(db, 'work_types') && hasColumn(db, 'tasks', 'work_type_id') && hasColumn(db, 'time_entries', 'work_type_id'),
+    sql: `
+  CREATE TABLE work_types (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    name        TEXT NOT NULL UNIQUE COLLATE NOCASE CHECK (length(trim(name)) > 0),
+    color       TEXT NOT NULL DEFAULT '#8b8d98',
+    sort_order  INTEGER NOT NULL DEFAULT 0,
+    created_at  TEXT NOT NULL
+  );
+  INSERT INTO work_types (name, color, sort_order, created_at) VALUES
+    ('Video editing', '#e5484d', 0, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    ('Website development', '#3e8ef7', 1, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    ('Game development', '#46a758', 2, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    ('Writing', '#f5a524', 3, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    ('Art/AI generation', '#a35bd6', 4, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    ('Admin', '#8b8d98', 5, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    ('Planning', '#12a594', 6, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
+  ALTER TABLE tasks ADD COLUMN work_type_id INTEGER REFERENCES work_types(id) ON DELETE SET NULL;
+  ALTER TABLE time_entries ADD COLUMN work_type_id INTEGER REFERENCES work_types(id) ON DELETE SET NULL;
+  `
   }
 ]
 
