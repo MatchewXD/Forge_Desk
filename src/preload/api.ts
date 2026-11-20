@@ -47,6 +47,14 @@ import type {
   TransactionQuery,
   UpdateAccountInput
 } from '../shared/money/model.ts'
+import type {
+  CommandRun,
+  MergePlan,
+  MergeResult,
+  ReviewBranchStatus,
+  ReviewDiff,
+  ReviewItem
+} from '../shared/review/model.ts'
 
 export type IpcResult<T> = { ok: true; data: T } | { ok: false; error: string }
 
@@ -102,6 +110,7 @@ export interface ForgeApi {
   onExternalChange(cb: () => void): () => void
   assets: AssetsApi
   money: MoneyApi
+  review: ReviewApi
 }
 
 /** Money (personal finances). Read-only towards the bank: SimpleFIN only ever fetches. */
@@ -152,6 +161,28 @@ export interface EmailApi {
   saveAccount(input: EmailAccountInput): Promise<{ address: string }>
   /** Forget the address + app password and the cached mail */
   removeAccount(): Promise<void>
+}
+
+/** Review & Merge page. Merging runs only from the user's click; nothing here pushes. */
+export interface ReviewApi {
+  /** Items in Review, newest first, with their parsed hand-back report */
+  list(): Promise<ReviewItem[]>
+  /** Live git state of the item's branch (base, ahead/behind, files, unmerged branches it was built on, blockers) */
+  status(taskId: number): Promise<ReviewBranchStatus>
+  /** Files changed + diff, read-only */
+  diff(taskId: number): Promise<ReviewDiff>
+  /** Exactly what Merge would run, for the confirmation dialog */
+  plan(taskId: number): Promise<MergePlan>
+  /** Merge (refuses if the branch tip isn't `expectedTip` any more) and run the checks */
+  merge(taskId: number, expectedTip: string): Promise<MergeResult>
+  /** Undo a merge made here whose checks failed */
+  undoMerge(taskId: number, mergeCommit: string): Promise<CommandRun>
+  /** Run a follow-up command that the item's report listed */
+  runFollowUp(taskId: number, command: string): Promise<CommandRun>
+  /** Queue a claude-code item to resolve merge conflicts on the same branch */
+  requestConflictFix(taskId: number, conflicts: string[]): Promise<Task>
+  sendBack(taskId: number, note: string): Promise<Task>
+  markDone(taskId: number): Promise<Task>
 }
 
 /** AI asset library. Files are shown via forge-asset://file/<id> and forge-asset://thumb/<id>. */
@@ -255,5 +286,15 @@ export const CHANNELS = {
   moneyImportCsv: 'money:importCsv',
   moneySetAiAccess: 'money:setAiAccess',
   moneyReset: 'money:reset',
-  moneyChanged: 'money:changed'
+  moneyChanged: 'money:changed',
+  reviewList: 'review:list',
+  reviewStatus: 'review:status',
+  reviewDiff: 'review:diff',
+  reviewPlan: 'review:plan',
+  reviewMerge: 'review:merge',
+  reviewUndoMerge: 'review:undoMerge',
+  reviewRunFollowUp: 'review:runFollowUp',
+  reviewRequestConflictFix: 'review:requestConflictFix',
+  reviewSendBack: 'review:sendBack',
+  reviewMarkDone: 'review:markDone'
 } as const

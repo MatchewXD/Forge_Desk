@@ -38,6 +38,7 @@ import {
   type TransactionQuery,
   type UpdateAccountInput
 } from '../shared/money/index.ts'
+import { ReviewService } from '../shared/review/index.ts'
 import { CHANNELS, type IpcResult } from '../preload/api'
 import { registerAssetScheme, setupAssets } from './assets'
 // Multi-size .ico (16-256px) used for the window and taskbar; `?asset` copies it next to the
@@ -53,6 +54,7 @@ let website: WebsiteTaskboardService
 let email: EmailService
 // Money data: separate encrypted file + Windows Credential Manager (see src/shared/money).
 const money = new MoneyService()
+let review: ReviewService
 
 // The forge-asset:// scheme (asset files + thumbnails) must be registered before 'ready'.
 registerAssetScheme()
@@ -213,6 +215,23 @@ function registerIpc(dbPath: string): void {
     watch.addChannelFromInput(input, { hideShorts })
   )
   handle(CHANNELS.checkWatchFeeds, () => checkWatchFeeds())
+  // Review & Merge. Writes from this connection don't bump data_version, so tell the renderer.
+  const changed = <T>(out: T): T => {
+    mainWindow?.webContents.send(CHANNELS.dbChanged)
+    return out
+  }
+  handle(CHANNELS.reviewList, () => review.listItems())
+  handle(CHANNELS.reviewStatus, (id: number) => review.status(id))
+  handle(CHANNELS.reviewDiff, (id: number) => review.diff(id))
+  handle(CHANNELS.reviewPlan, (id: number) => review.planMerge(id))
+  handle(CHANNELS.reviewMerge, async (id: number, tip: string) => changed(await review.merge(id, tip)))
+  handle(CHANNELS.reviewUndoMerge, (id: number, commit: string) => changed(review.undoMerge(id, commit)))
+  handle(CHANNELS.reviewRunFollowUp, async (id: number, command: string) => changed(await review.runFollowUp(id, command)))
+  handle(CHANNELS.reviewRequestConflictFix, (id: number, conflicts: string[]) =>
+    changed(review.requestConflictFix(id, conflicts))
+  )
+  handle(CHANNELS.reviewSendBack, (id: number, note: string) => changed(review.sendBack(id, note)))
+  handle(CHANNELS.reviewMarkDone, (id: number) => changed(review.markDone(id)))
   // The link only travels renderer -> main; it is never sent back or logged.
   handle(CHANNELS.setWatchPatreon, (channelId: string, url: string) => watch.setPatreonFeed(channelId, url))
   handle(CHANNELS.removeWatchPatreon, (channelId: string) => watch.removePatreonFeed(channelId))
@@ -329,6 +348,7 @@ app.whenReady().then(() => {
   watch = new WatchRepository(db, { secrets: new FileWatchSecrets(dirname(dbPath === ':memory:' ? defaultThumbBase() : dbPath)) })
   calendars = new CalendarService()
   email = new EmailService(db, { credentials: new DpapiCredentialStore() })
+  review = new ReviewService(repo)
   registerIpc(dbPath)
   registerMoneyIpc()
   setupAssets({

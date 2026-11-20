@@ -15,6 +15,7 @@ import type {
 } from '@shared/db/model.ts'
 import { addDays, toLocalDateString } from '@shared/db/dates.ts'
 import type { EmailList } from '@shared/email/model.ts'
+import type { ReviewItem } from '@shared/review/model.ts'
 import { loadPref, longDate, savePref } from './lib'
 
 const api = window.forge
@@ -40,6 +41,8 @@ export interface ForgeData {
   version: number
   /** /work-queue runner status (null until first load) */
   queue: QueueStatus | null
+  /** Items in Review, newest first (Review & Merge page + sidebar badge) */
+  review: ReviewItem[]
   listNotes: (taskId: number) => Promise<Note[]>
   addNote: (taskId: number, text: string) => Promise<boolean>
   /** Completed archive tree: done items + recurring completion logs, open ancestors as context. */
@@ -47,6 +50,7 @@ export interface ForgeData {
   today: TodayView | null
   loaded: boolean
   notice: Notice | null
+  notify: (n: Omit<Notice, 'id'>) => void
   dismissNotice: () => void
   refresh: () => Promise<void>
   createTask: (input: CreateTaskInput) => Promise<Task | null>
@@ -93,6 +97,7 @@ export function useForgeData(): ForgeData {
   const [loaded, setLoaded] = useState(false)
   const [version, setVersion] = useState(0)
   const [queue, setQueue] = useState<QueueStatus | null>(null)
+  const [review, setReview] = useState<ReviewItem[]>([])
   const [watch, setWatch] = useState<WatchList | null>(null)
   const [watchChecking, setWatchChecking] = useState(false)
   const [email, setEmail] = useState<EmailList | null>(null)
@@ -135,13 +140,14 @@ export function useForgeData(): ForgeData {
   const refresh = useCallback(async () => {
     const mine = ++seq.current
     try {
-      const [t, c, d, q, w, m] = await Promise.all([
+      const [t, c, d, q, w, m, r] = await Promise.all([
         api.getTree({ view: 'active', assignee: assigneeFilter === 'all' ? undefined : assigneeFilter }),
         api.getTree({ view: 'completed' }),
         api.getToday(toLocalDateString()),
         api.getQueueStatus(),
         api.getWatchList(),
-        api.email.list()
+        api.email.list(),
+        api.review.list()
       ])
       if (mine !== seq.current) return // a newer refresh superseded this one
       setTree(t)
@@ -150,6 +156,7 @@ export function useForgeData(): ForgeData {
       setQueue(q)
       setWatch(w)
       setEmail(m)
+      setReview(r)
       setLoaded(true)
       setVersion((v) => v + 1)
     } catch (e) {
@@ -299,6 +306,7 @@ export function useForgeData(): ForgeData {
   return {
     tree,
     queue,
+    review,
     watch,
     email,
     watchChecking,
@@ -334,6 +342,7 @@ export function useForgeData(): ForgeData {
     today,
     loaded,
     notice,
+    notify,
     dismissNotice: () => setNotice(null),
     refresh,
     createTask: (input) => run(() => api.createTask(input)),

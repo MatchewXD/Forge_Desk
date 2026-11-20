@@ -5,7 +5,7 @@ import appIcon from '../../../../build/icon.png'
 import { QueueBadge } from './QueueBadge'
 import { loadPref, savePref } from '../lib'
 
-export type View = 'today' | 'tasks' | 'board' | 'timeline' | 'completed' | 'assets' | 'website' | 'watch' | 'settings' | 'email' | 'money'
+export type View = 'today' | 'tasks' | 'board' | 'timeline' | 'completed' | 'assets' | 'website' | 'watch' | 'settings' | 'email' | 'money' | 'review'
 
 interface NavItem extends NavPageDef {
   id: View
@@ -38,6 +38,7 @@ const PIN_ICON = 'M9 4h6M10 4v6l-3 4h10l-3-4V4M12 14v6'
 const NAV: NavItem[] = [
   { id: 'today', label: 'Today', pinned: { unlessPage: 'brief' }, icon: icon('M12 3v2M12 19v2M4.2 4.2l1.4 1.4M18.4 18.4l1.4 1.4M3 12h2M19 12h2M4.2 19.8l1.4-1.4M18.4 5.6l1.4-1.4M12 8a4 4 0 100 8 4 4 0 000-8z') },
   { id: 'tasks', label: 'Tasks', pinned: true, icon: icon('M4 5h4M4 12h4M4 19h4M11 5h9M14 12h6M14 19h6M8 5v14') },
+  { id: 'review', label: 'Review', pinned: true, icon: icon('M6 3v12M6 15a3 3 0 100 6 3 3 0 000-6zM18 9a3 3 0 100-6 3 3 0 000 6zM18 9c0 6-12 3-12 9') },
   { id: 'board', label: 'Board', pinned: true, icon: icon('M4 4h4v16H4zM10 4h4v10h-4zM16 4h4v13h-4z') },
   { id: 'completed', label: 'Completed', icon: icon('M20 12a8 8 0 11-16 0 8 8 0 0116 0zM8.5 12.5l2.4 2.3 4.6-5') },
   { id: 'timeline', label: 'Timeline', icon: icon('M4 6h10M8 12h12M4 18h8') },

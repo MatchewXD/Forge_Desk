@@ -1,0 +1,304 @@
+// Test of the Review & Merge module (src/shared/review) against throwaway git repos and a temp DB:
+//   npm run test:review
+// Covers: report + CLAUDE.md parsing, listing items in Review, branch status (ahead/behind, files,
+// unmerged branches it was built on), the merge plan, refusals (dirty tree, queue busy in the repo,
+// branch moved), a clean merge (--no-ff, checks run, item done, follow-up commands), a conflict
+// (aborted, everything as it was, "Ask Claude Code to resolve"), failing checks (+ undo), send back,
+// mark done, and that nothing is ever pushed.
+import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+import { TaskRepository, openDatabase, type Note } from '../src/shared/db/index.ts'
+import {
+  ReviewService,
+  extractCommands,
+  latestReport,
+  startedBranch,
+  verificationCommands
+} from '../src/shared/review/index.ts'
+
+// Commits made by the tests (and by the merges) need an identity that doesn't depend on the PC.
+Object.assign(process.env, {
+  GIT_AUTHOR_NAME: 't',
+  GIT_AUTHOR_EMAIL: 't@example.com',
+  GIT_COMMITTER_NAME: 't',
+  GIT_COMMITTER_EMAIL: 't@example.com'
+})
+
+const root = mkdtempSync(join(tmpdir(), 'forge-review-'))
+const g = (cwd: string, ...a: string[]): string => execFileSync('git', a, { cwd, encoding: 'utf8' }).trim()
+const write = (dir: string, file: string, text: string): void => writeFileSync(join(dir, file), text)
+const commitAll = (dir: string, msg: string): void => {
+  g(dir, 'add', '-A')
+  g(dir, 'commit', '-q', '-m', msg)
+}
+
+let passed = 0
+const test = async (name: string, fn: () => void | Promise<void>): Promise<void> => {
+  await fn()
+  passed++
+  console.log(`  ok  ${name}`)
+}
+
+const note = (id: number, text: string): Note => ({ id, taskId: 1, createdAt: '2026-11-19T10:00:00.000Z', author: 'claude-code', text })
+const report = (title: string, branch: string, commit: string, attention = '- Nothing.'): string =>
+  `## Done: ${title}\n**Repo:** \`x\` · **Branch:** \`${branch}\` · **Commit:** \`${commit}\`\n\n### What was built\n- stuff\n\n### How to test\n1. \`git switch ${branch}\`\n\n### Needs your attention\n${attention}\n`
+
+const db = openDatabase(join(root, 'review.db'))
+const repo = new TaskRepository(db)
+const review = new ReviewService(repo)
+
+try {
+  console.log('review-smoke')
+
+  // ---------- pure parsing ----------
+  await test('report parsing: branch, commit, attention, follow-ups', () => {
+    const r = latestReport([
+      note(1, 'Started by Claude Code on branch `claude/task-1-x` in `E:/r`.'),
+      note(
+        2,
+        report(
+          'X',
+          'claude/task-1-x',
+          'abc1234',
+          '- Run `npm run install:commands` after merging, then restart.\n- Decided to keep `src/a.ts` as is.\n  (continued line)\n- Never `git push` from here'
+        )
+      )
+    ])!
+    assert.equal(r.branch, 'claude/task-1-x')
+    assert.equal(r.commit, 'abc1234')
+    assert.equal(r.repo, 'x')
+    assert.equal(r.attention.length, 3)
+    assert.match(r.attention[1], /continued line/)
+    assert.deepEqual(r.followUps, ['npm run install:commands'])
+    assert.equal(latestReport([note(1, report('X', 'b', 'c'))])!.attention.length, 0, '"Nothing." is not a point')
+    assert.equal(latestReport([note(1, 'just a note')]), null)
+    assert.equal(startedBranch([note(1, 'Started by Claude Code on branch `claude/task-9-y` in `E:/r`.')]), 'claude/task-9-y')
+    assert.deepEqual(extractCommands('`git push origin main` `node x.mjs` `src/file.ts` `npx foo`'), ['node x.mjs', 'npx foo'])
+  })
+
+  await test('CLAUDE.md verification commands', () => {
+    assert.deepEqual(
+      verificationCommands('# R\n\n**Verification commands:** `npm run typecheck`, `npm test`\n\n## Commands\n- `npm run lint` — lint\n'),
+      ['npm run typecheck', 'npm test']
+    )
+    assert.deepEqual(
+      verificationCommands(
+        '# R\n## Commands\n- `npm run dev` — dev\n- `npm run build` — build\n- `npm run test:db` — tests\n- `npm run install:commands` — install\n- `npm run dist` — installer\n## Other\n- `npm run lint`'
+      ),
+      ['npm run build', 'npm run test:db']
+    )
+    assert.deepEqual(verificationCommands('# nothing here'), [])
+    // This repo's own CLAUDE.md names its checks explicitly.
+    const own = verificationCommands(readFileSync(resolve(import.meta.dirname, '..', 'CLAUDE.md'), 'utf8'))
+    for (const c of ['npm run typecheck', 'npm run test:db', 'npm run test:review', 'npm run build']) assert.ok(own.includes(c), c)
+  })
+
+  // ---------- a throwaway repo with a bare "origin" ----------
+  const remote = join(root, 'origin.git')
+  const work = join(root, 'Coding', 'alpha')
+  mkdirSync(work, { recursive: true })
+  g(root, 'init', '-q', '--bare', '-b', 'main', remote)
+  g(work, 'init', '-q', '-b', 'main')
+  write(work, 'CLAUDE.md', '# Alpha\n\n**Verification commands:** `node check.mjs`\n')
+  write(
+    work,
+    'check.mjs',
+    "import { existsSync } from 'node:fs'\nif (existsSync('BREAK')) { console.error('check failed: BREAK exists'); process.exit(1) }\nconsole.log('checks ok')\n"
+  )
+  write(work, 'followup.mjs', "import { writeFileSync } from 'node:fs'\nwriteFileSync('followup-ran.txt', 'yes')\n")
+  write(work, '.gitignore', 'followup-ran.txt\n')
+  write(work, 'shared.txt', 'line 1\n')
+  commitAll(work, 'init')
+  g(work, 'remote', 'add', 'origin', remote)
+  g(work, 'push', '-q', 'origin', 'main')
+  g(work, 'fetch', '-q', 'origin')
+  g(work, 'remote', 'set-head', 'origin', 'main')
+  const remoteMain = (): string => g(remote, 'rev-parse', 'main')
+  const remoteBefore = remoteMain()
+
+  /** A task branch off `from` with one commit writing `file`. */
+  const branch = (name: string, from: string, file: string, text: string): string => {
+    g(work, 'switch', '-q', '-c', name, from)
+    write(work, file, text)
+    commitAll(work, `work on ${name}`)
+    const hash = g(work, 'rev-parse', '--short', 'HEAD')
+    g(work, 'switch', '-q', 'main')
+    return hash
+  }
+  const hA = branch('claude/task-a', 'main', 'a.txt', 'A\n')
+  const hB = branch('claude/task-b', 'claude/task-a', 'b.txt', 'B\n') // built on A
+  const hC = branch('claude/task-c', 'main', 'shared.txt', 'line 1 from C\n') // will conflict
+  const hD = branch('claude/task-d', 'main', 'BREAK', 'x\n') // breaks the checks
+  const hE = branch('claude/task-e', 'main', 'e.txt', 'E\n')
+  // main moves on: conflicts with C
+  write(work, 'shared.txt', 'line 1 from main\n')
+  commitAll(work, 'main changes shared.txt')
+
+  const vision = repo.createTask({ title: 'V' })
+  const project = repo.createTask({ parentId: vision.id, title: 'Alpha', repoPath: work })
+  const ms = repo.createTask({ parentId: project.id, title: 'Milestone' })
+  const inReview = (title: string, b: string, hash: string, attention?: string) => {
+    const t = repo.createTask({ parentId: ms.id, title, assignee: 'claude-code' })
+    repo.addNote(t.id, `Started by Claude Code on branch \`${b}\` in \`${work}\`.`, 'claude-code')
+    repo.addNote(t.id, report(title, b, hash, attention), 'claude-code')
+    return repo.updateTask(t.id, { status: 'review' })
+  }
+  const tA = inReview('Task A', 'claude/task-a', hA)
+  const tB = inReview('Task B', 'claude/task-b', hB)
+  const tC = inReview('Task C', 'claude/task-c', hC)
+  const tD = inReview('Task D', 'claude/task-d', hD)
+  const tE = inReview('Task E', 'claude/task-e', hE, '- Run `node followup.mjs` once merged.')
+  const tSend = inReview('Task send back', 'claude/none', 'fffffff')
+  repo.createTask({ parentId: ms.id, title: 'Not in review' })
+
+  await test('listItems: items in Review, newest first, with project, path, repo and branch', () => {
+    const items = review.listItems()
+    assert.deepEqual(
+      items.map((i) => i.task.id),
+      [tSend.id, tE.id, tD.id, tC.id, tB.id, tA.id]
+    )
+    const e = items.find((i) => i.task.id === tE.id)!
+    assert.equal(e.project?.id, project.id)
+    assert.deepEqual(e.path, ['Milestone'])
+    assert.equal(e.repoPath, work)
+    assert.equal(e.branch, 'claude/task-e')
+    assert.deepEqual(e.report?.followUps, ['node followup.mjs'])
+  })
+
+  await test('status: base from origin/HEAD, ahead/behind, files, unmerged branch it was built on', () => {
+    const b = review.status(tB.id)
+    assert.equal(b.error, null)
+    assert.equal(b.baseBranch, 'main')
+    assert.equal(b.ahead, 2)
+    assert.equal(b.behind, 1)
+    assert.deepEqual(b.files.map((f) => `${f.status} ${f.path}`).sort(), ['A a.txt', 'A b.txt'])
+    assert.deepEqual(b.dependsOn, ['claude/task-a'])
+    assert.deepEqual(b.verification, ['node check.mjs'])
+    assert.deepEqual(review.status(tA.id).dependsOn, [])
+    assert.match(review.status(tSend.id).error ?? '', /doesn’t exist/)
+    const d = review.diff(tA.id)
+    assert.match(d.diff, /\+A/)
+    assert.equal(d.truncated, false)
+  })
+
+  await test('plan: exact steps, dependency warning, no blockers', () => {
+    const p = review.planMerge(tB.id)
+    assert.deepEqual(p.blockers, [])
+    assert.equal(p.tip, hB)
+    assert.equal(p.steps.length, 2, 'already on main: merge + one check')
+    assert.match(p.steps[0], /^git -C .* merge --no-ff --no-edit -m "Merge claude\/task-b \(Forge #\d+: Task B\)" claude\/task-b$/)
+    assert.equal(p.steps[1], `cd "${work}" && node check.mjs`)
+    assert.ok(p.warnings.some((w) => w.includes('claude/task-a') && w.includes(`#${tA.id}`)))
+    assert.ok(!p.steps.some((s) => /\bpush\b/.test(s)))
+  })
+
+  await test('refused: dirty tree, queue working in this repo, branch moved', async () => {
+    const head = g(work, 'rev-parse', 'HEAD')
+    write(work, 'scratch.txt', 'dirty\n')
+    let r = await review.merge(tA.id, hA)
+    assert.equal(r.outcome, 'refused')
+    assert.match(r.message, /uncommitted changes/)
+    rmSync(join(work, 'scratch.txt'))
+
+    repo.queueStart(1)
+    repo.queueBegin(tE.id)
+    r = await review.merge(tA.id, hA)
+    assert.equal(r.outcome, 'refused')
+    assert.match(r.message, /work queue is working on/)
+    repo.queueEnd(tE.id)
+    assert.equal(review.queueBusy(work), null, 'waiting queue does not block')
+    repo.queueStop('test')
+
+    r = await review.merge(tA.id, 'deadbee')
+    assert.equal(r.outcome, 'refused')
+    assert.match(r.message, /moved/)
+    assert.equal(g(work, 'rev-parse', 'HEAD'), head, 'nothing touched')
+  })
+
+  await test('conflict: merge aborted, previous branch back, nothing changed; ask Claude Code to resolve', async () => {
+    g(work, 'switch', '-q', 'claude/task-e') // start somewhere other than main
+    const mainBefore = g(work, 'rev-parse', 'main')
+    const plan = review.planMerge(tC.id)
+    assert.match(plan.steps[0], /switch main$/)
+    const r = await review.merge(tC.id, plan.tip)
+    assert.equal(r.outcome, 'conflict')
+    assert.deepEqual(r.conflicts, ['shared.txt'])
+    assert.equal(g(work, 'rev-parse', '--abbrev-ref', 'HEAD'), 'claude/task-e')
+    assert.equal(g(work, 'rev-parse', 'main'), mainBefore)
+    assert.equal(g(work, 'status', '--porcelain'), '')
+    assert.ok(!existsSync(join(work, '.git', 'MERGE_HEAD')))
+    assert.equal(repo.getTask(tC.id)!.status, 'review')
+    const fix = review.requestConflictFix(tC.id, r.conflicts)
+    assert.equal(fix.assignee, 'claude-code')
+    assert.equal(fix.status, 'todo')
+    assert.equal(fix.parentId, ms.id)
+    assert.match(fix.description, /claude\/task-c/)
+    assert.match(fix.description, /shared\.txt/)
+    assert.match(fix.description, /don't push/i)
+    assert.ok(repo.listNotes(tC.id).some((n) => n.text.includes(`#${fix.id}`)))
+    g(work, 'switch', '-q', 'main')
+  })
+
+  await test('merge: --no-ff on main, checks run, item done with a note, follow-up only after asking', async () => {
+    const r = await review.merge(tE.id, hE)
+    assert.equal(r.outcome, 'merged', r.message)
+    assert.equal(r.runs.at(-1)?.command, 'node check.mjs')
+    assert.match(r.runs.at(-1)!.output, /checks ok/)
+    assert.equal(g(work, 'rev-parse', '--abbrev-ref', 'HEAD'), 'main')
+    assert.equal(g(work, 'rev-list', '--parents', '-n', '1', 'HEAD').split(' ').length, 3, 'a merge commit')
+    assert.equal(r.mergeCommit, g(work, 'rev-parse', '--short', 'HEAD'))
+    assert.equal(repo.getTask(tE.id)!.status, 'done')
+    assert.ok(repo.listNotes(tE.id).at(-1)!.text.includes(r.mergeCommit!))
+    assert.deepEqual(r.followUps, ['node followup.mjs'])
+    assert.ok(!existsSync(join(work, 'followup-ran.txt')), 'follow-ups are not run by the merge')
+    await assert.rejects(review.runFollowUp(tE.id, 'node -e "1"'), /Only commands listed/)
+    const run = await review.runFollowUp(tE.id, 'node followup.mjs')
+    assert.ok(run.ok)
+    assert.ok(existsSync(join(work, 'followup-ran.txt')))
+  })
+
+  await test('checks fail: merge stays, item stays in Review with a note; undo takes it out', async () => {
+    const before = g(work, 'rev-parse', 'HEAD')
+    const r = await review.merge(tD.id, hD)
+    assert.equal(r.outcome, 'verify-failed')
+    assert.match(r.runs.at(-1)!.output, /BREAK exists/)
+    assert.equal(repo.getTask(tD.id)!.status, 'review')
+    assert.match(repo.listNotes(tD.id).at(-1)!.text, /failed/)
+    assert.throws(() => review.undoMerge(tD.id, 'deadbee'), /no longer the merge commit/)
+    review.undoMerge(tD.id, r.mergeCommit!)
+    assert.equal(g(work, 'rev-parse', 'HEAD'), before)
+    assert.equal(g(work, 'status', '--porcelain'), '')
+  })
+
+  await test('dependent branches: merging A first clears B’s warning', async () => {
+    assert.equal((await review.merge(tA.id, hA)).outcome, 'merged')
+    assert.deepEqual(review.status(tB.id).dependsOn, [])
+    assert.equal(review.planMerge(tB.id).warnings.some((w) => w.includes('claude/task-a')), false)
+    assert.equal((await review.merge(tB.id, hB)).outcome, 'merged')
+    const again = review.planMerge(tA.id)
+    assert.match(again.blockers.join(' '), /already merged/)
+  })
+
+  await test('send back and mark done', () => {
+    assert.throws(() => review.sendBack(tSend.id, '  '), /needs changing/)
+    const t = review.sendBack(tSend.id, 'Please also handle the empty case.')
+    assert.equal(t.status, 'todo')
+    assert.equal(repo.listNotes(tSend.id).at(-1)!.author, 'me')
+    const d = review.markDone(tC.id)
+    assert.equal(d.status, 'done')
+    assert.match(repo.listNotes(tC.id).at(-1)!.text, /without merging/)
+    assert.deepEqual(review.listItems().map((i) => i.task.id), [tD.id])
+  })
+
+  await test('nothing was pushed', () => {
+    assert.equal(remoteMain(), remoteBefore)
+  })
+
+  console.log(`review-smoke: ${passed} passed`)
+} finally {
+  db.close()
+  rmSync(root, { recursive: true, force: true })
+}

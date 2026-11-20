@@ -108,6 +108,18 @@ const api: ForgeApi = {
       ipcRenderer.on(CHANNELS.moneyChanged, listener)
       return () => ipcRenderer.removeListener(CHANNELS.moneyChanged, listener)
     }
+  },
+  review: {
+    list: () => call(CHANNELS.reviewList),
+    status: (taskId) => call(CHANNELS.reviewStatus, taskId),
+    diff: (taskId) => call(CHANNELS.reviewDiff, taskId),
+    plan: (taskId) => call(CHANNELS.reviewPlan, taskId),
+    merge: (taskId, expectedTip) => call(CHANNELS.reviewMerge, taskId, expectedTip),
+    undoMerge: (taskId, mergeCommit) => call(CHANNELS.reviewUndoMerge, taskId, mergeCommit),
+    runFollowUp: (taskId, command) => call(CHANNELS.reviewRunFollowUp, taskId, command),
+    requestConflictFix: (taskId, conflicts) => call(CHANNELS.reviewRequestConflictFix, taskId, conflicts),
+    sendBack: (taskId, note) => call(CHANNELS.reviewSendBack, taskId, note),
+    markDone: (taskId) => call(CHANNELS.reviewMarkDone, taskId)
   }
 }
 

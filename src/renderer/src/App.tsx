@@ -14,6 +14,7 @@ import { SettingsView } from './views/SettingsView'
 import { EmailView } from './views/EmailView'
 import { MoneyView } from './views/MoneyView'
 import { useMoneyCheck } from './money'
+import { ReviewView } from './views/ReviewView'
 import { ancestorIds, countCompleted, indexTree, loadPref, savePref } from './lib'
 import type { AddTarget } from './components/TaskTree'
 
@@ -107,7 +108,8 @@ export default function App(): React.JSX.Element {
                 title: 'Uncategorized transactions to sort',
                 alert: true
               }
-            ]
+            ],
+            review: [{ count: forge.review.length, title: 'Items waiting for your review', alert: true }]
           }}
         />
         <main className="content">
@@ -136,6 +138,8 @@ export default function App(): React.JSX.Element {
             <EmailView />
           ) : view === 'money' ? (
             <MoneyView />
+          ) : view === 'review' ? (
+            <ReviewView onOpenTask={openTask} />
           ) : (
             <TasksView
               today={today}
