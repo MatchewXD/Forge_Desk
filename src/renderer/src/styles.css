@@ -2085,6 +2085,8 @@ input[type='date']::-webkit-calendar-picker-indicator {
 .watch-hint {
   margin: 8px 0 0;
   font-size: 12px;
+}
+
 /* ---------- calendar (read-only events; deliberately unlike task rows) ---------- */
 
 .calendar-section .section-title {
