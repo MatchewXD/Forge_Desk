@@ -41,11 +41,25 @@ import {
 } from './model.ts'
 import { addDays, isValidDate, parseLocalDate, toLocalDateString } from './dates.ts'
 import { clockifyKey, type ClockifyEntry } from './clockify.ts'
+import { dayJobItemIds } from './day-job-repository.ts'
+import { DAY_JOB_RUNNING_MESSAGE } from './day-job.ts'
 
 export class TimeError extends Error {
   constructor(message: string) {
     super(message)
     this.name = 'TimeError'
+  }
+}
+
+/** Starting another timer while the day-job timer runs needs `stopDayJob: true` (Forge #198). */
+export class DayJobRunningError extends TimeError {
+  readonly code = 'DAY_JOB_RUNNING'
+  constructor(title: string) {
+    super(
+      `${DAY_JOB_RUNNING_MESSAGE} ("${title}"). It only stops by hand: stop it first, or start again with ` +
+        'stopDayJob (MCP: stop_day_job: true) to stop it now.'
+    )
+    this.name = 'DayJobRunningError'
   }
 }
 
@@ -223,12 +237,43 @@ export class TimeRepository {
     const row = this.db.prepare('SELECT * FROM time_entries WHERE ended_at IS NULL').get() as EntryRow | undefined
     if (!row) return null
     const [entry] = this.withPaths([toEntry(row, now.toISOString())])
-    return { entry, task: row.task_id != null ? this.getTask(row.task_id) : null }
+    const dayJob = dayJobItemIds(this.db)
+    return {
+      entry,
+      task: row.task_id != null ? this.getTask(row.task_id) : null,
+      dayJob: Boolean(dayJob && entry.itemId !== null && dayJob.has(entry.itemId))
+    }
   }
 
   /** Start a timer on an item, stopping any other running timer first. */
-  startTimer(taskId: number, opts: { now?: Date; note?: string; workTypeId?: number | null } = {}): RunningTimer {
-    return this.start({ taskId, note: opts.note, workTypeId: opts.workTypeId }, opts.now)
+  startTimer(
+    taskId: number,
+    opts: { now?: Date; note?: string; workTypeId?: number | null; stopDayJob?: boolean } = {}
+  ): RunningTimer {
+    return this.start({ taskId, note: opts.note, workTypeId: opts.workTypeId, stopDayJob: opts.stopDayJob }, opts.now)
+  }
+
+  /**
+   * Fix when an entry started ("I actually left at 6"): `value` is an ISO date-time, or HH:MM on the
+   * entry's own day (today for the running timer). `entryId` null = the running timer.
+   */
+  setStart(entryId: number | null, value: string, now: Date = new Date()): TimeEntryWithPath {
+    const row = (
+      entryId === null
+        ? this.db.prepare('SELECT * FROM time_entries WHERE ended_at IS NULL').get()
+        : this.db.prepare('SELECT * FROM time_entries WHERE id = ?').get(entryId)
+    ) as EntryRow | undefined
+    if (!row) throw new TimeError(entryId === null ? 'No timer is running' : `Time entry ${entryId} not found`)
+    const hm = /^\s*(\d{1,2}):(\d{2})\s*$/.exec(value)
+    let start: string
+    if (hm) {
+      const h = Number(hm[1])
+      const m = Number(hm[2])
+      if (h > 23 || m > 59) throw new TimeError(`Invalid time "${value}" (expected HH:MM)`)
+      const day = new Date(row.started_at)
+      start = new Date(day.getFullYear(), day.getMonth(), day.getDate(), h, m, 0, 0).toISOString()
+    } else start = normalizeInstant(value, 'start')
+    return this.updateEntry(row.id, { startedAt: start }, now)
   }
 
   /**
@@ -257,6 +302,17 @@ export class TimeRepository {
         (note === '' || note === running.note)
       ) {
         return
+      }
+      if (running && !input.stopDayJob) {
+        // The day-job timer only stops by hand (Forge #198): another day-job item may replace it, nothing else.
+        const dayJob = dayJobItemIds(this.db)
+        const itemOf = (tid: number | null, cid: number | null): number | null =>
+          tid ?? (cid !== null ? (this.categoryMap().get(cid)?.task_id ?? null) : null)
+        const runningItem = itemOf(running.task_id, running.category_id ?? null)
+        const nextItem = itemOf(taskId, categoryId)
+        if (dayJob && runningItem !== null && dayJob.has(runningItem) && !(nextItem !== null && dayJob.has(nextItem))) {
+          throw new DayJobRunningError(this.getTask(runningItem)?.title ?? 'Day job')
+        }
       }
       if (running) this.closeEntry(running, iso)
       this.db

@@ -15,7 +15,7 @@
     "test:watch": "node scripts/watch-smoke.ts && node scripts/watch-summary-smoke.ts",
     "test:countdown": "node scripts/countdown-smoke.ts",
     "test:ideas": "node scripts/ideas-smoke.ts",
-    "test:time": "node scripts/time-smoke.ts",
+    "test:time": "node scripts/time-smoke.ts && node scripts/day-job-smoke.ts",
     "test:videos": "node scripts/videos-smoke.ts",
     "mcp": "node src/mcp/server.ts",
     "test:mcp": "node scripts/mcp-smoke.ts",

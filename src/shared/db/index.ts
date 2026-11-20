@@ -89,7 +89,9 @@ export {
   type FeedVideo,
   type ChannelFeed
 } from './watch-feed.ts'
-export { TimeRepository, TimeError, trackedSecondsByTask, totalsByWorkType, WORK_TYPE_NAME_MAX } from './time.ts'
+export { TimeRepository, TimeError, DayJobRunningError, trackedSecondsByTask, totalsByWorkType, WORK_TYPE_NAME_MAX } from './time.ts'
+export * from './day-job.ts'
+export { DayJobRepository, readDayJobSettings, resolveDayJobItem, dayJobItemIds, type DayJobCalendarLike } from './day-job-repository.ts'
 export {
   parseClockifyFile,
   parseClockifyRows,

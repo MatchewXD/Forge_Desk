@@ -26,6 +26,8 @@ import {
   TaskRepository,
   TIME_GROUPS,
   TimeRepository,
+  DayJobRepository,
+  hoursText,
   type TimeGroupBy,
   VideoRepository,
   describeCorrelation,
@@ -68,6 +70,17 @@ const time = new TimeRepository(db)
 const videos = new VideoRepository(db)
 const upNext = new UpNextRepository(db)
 const nowPage = new NowRepository(db)
+// Day job timer (Forge #198): the auto-start / 11 PM cutoff rules run before every tool call, so a
+// day-job timer that should have started at 6:00 starts (backdated) the first time Claude uses Forge Desk.
+const dayJob = new DayJobRepository(db, time, { calendar: calendars })
+function dayJobTick(): void {
+  try {
+    dayJob.tick()
+  } catch (err) {
+    console.error('[forge-desk-mcp] day-job check failed:', err instanceof Error ? err.message : err)
+  }
+}
+dayJobTick()
 // get_brief shows the same cards as the app, except Money: only when Matt turned on "Let Claude read
 // money summaries" (checked on every call, like get_money_summary).
 let briefMoney: MoneyService | null = null
@@ -86,13 +99,15 @@ const brief = new BriefService(db, {
   },
   countdowns,
   time,
-  ideas
+  ideas,
+  dayJob
 })
 
 const server = new McpServer({ name: 'forge-desk', version: '0.1.0' })
 
 /** Run a repository call and return its result as JSON (or a tool error). */
 async function run(fn: () => unknown): Promise<CallToolResult> {
+  dayJobTick()
   try {
     const result = await fn()
     return { content: [{ type: 'text', text: JSON.stringify(result ?? { ok: true }, null, 2) }] }
@@ -1117,20 +1132,55 @@ server.registerTool(
       client: z.string().optional().describe('With project: the Clockify-style client (umbrella), e.g. "Big Picture"'),
       project: z.string().optional().describe('A Clockify-style project name; the category is created if new'),
       note: z.string().optional().describe('Description of the work ("Reviewing new Forge Desk features")'),
-      work_type_id: id.optional().describe("Work type for this entry only (default: the item's, see list_work_types)")
+      work_type_id: id.optional().describe("Work type for this entry only (default: the item's, see list_work_types)"),
+      started_at: z
+        .string()
+        .optional()
+        .describe('When the work really started: HH:MM today or an ISO date-time (default now). E.g. "06:00"'),
+      stop_day_job: z
+        .boolean()
+        .optional()
+        .describe(
+          'The day-job timer only stops by hand: while it runs, starting another timer is refused. Ask Matt ' +
+            '"Stop the day-job timer now?" and pass true only if he says yes.'
+        )
     }
   },
   (a) =>
-    run(() =>
-      time.start({
+    run(() => {
+      const started = time.start({
         taskId: a.task_id,
         categoryId: a.category_id,
         client: a.client,
         project: a.project,
         note: a.note,
-        workTypeId: a.work_type_id
+        workTypeId: a.work_type_id,
+        stopDayJob: a.stop_day_job
       })
-    )
+      if (a.started_at) return { ...started, entry: time.setStart(started.entry.id, a.started_at) }
+      return started
+    })
+)
+
+server.registerTool(
+  'set_timer_start',
+  {
+    title: 'Fix a timer start time',
+    description:
+      'Change when a time entry started, e.g. when Matt says "I actually left at 6" about the running ' +
+      "(day-job) timer. `started_at` is HH:MM on the entry's own day (today for the running timer) or an ISO " +
+      'date-time; entry_id defaults to the running timer. The start must be before the end (or now) and not in ' +
+      'the future. Returns the updated entry.',
+    inputSchema: {
+      started_at: z.string().describe('New start: "06:00" or an ISO date-time'),
+      entry_id: id.optional().describe('A time entry id (default: the running timer)')
+    }
+  },
+  (a) =>
+    run(() => {
+      const entry = time.setStart(a.entry_id ?? null, a.started_at)
+      return { entry, duration: formatDuration(entry.seconds) }
+    })
 )
 
 server.registerTool(
@@ -1139,7 +1189,9 @@ server.registerTool(
     title: 'Stop timer',
     description:
       'Stop the running time-tracking timer. Returns the finished entry (item, start, end, seconds), or ' +
-      '{ running: false } if no timer was running. Also reports what is running when called with peek=true.',
+      '{ running: false } if no timer was running. Also reports what is running when called with peek=true. ' +
+      'This is also how the day-job timer is stopped when Matt says he is back at his desk (`dayJob: true` on ' +
+      'the running timer).',
     inputSchema: {
       peek: z.boolean().optional().describe("Don't stop anything: just return the running timer (or null)")
     },
@@ -1165,7 +1217,10 @@ server.registerTool(
       'running timer and, with include_entries, the individual entries. `byWorkType` = time per work type ' +
       "(Video editing, Website development, …: an entry's own work type, else its item's, else the nearest " +
       "ancestor's; \"No work type\" when none). group_by=work_type returns the per-work-type totals as `groups`, " +
-      'each split per project, instead of day buckets. work_type_id filters to one work type (null = none).',
+      'each split per project, instead of day buckets. work_type_id filters to one work type (null = none). ' +
+      '`dayJob` = the range split into day-job time (the Life › Day job item), business time (under the ' +
+      'Together Forge vision) and other time, plus the share of waking hours the day job took; `dayJobStatus` ' +
+      "= today's day-job timer state (work day?, running since, entries the 11 PM cutoff stopped).",
     inputSchema: {
       from: date.optional().describe('First day (YYYY-MM-DD); default Monday of this week'),
       to: date.optional().describe('Last day (YYYY-MM-DD); default today'),
@@ -1222,6 +1277,20 @@ server.registerTool(
         rows: report.rows.map((r) => ({ ...r, duration: formatDuration(r.seconds) })),
         byWorkType,
         running: time.getRunning(),
+        dayJob: (() => {
+          const split = dayJob.getSplit(from, to)
+          return {
+            ...split,
+            dayJob: hoursText(split.dayJobSeconds),
+            businessHours: hoursText(split.businessSeconds),
+            other: hoursText(split.otherSeconds),
+            sharePercent: Math.round(split.share * 100)
+          }
+        })(),
+        dayJobStatus: (() => {
+          const st = dayJob.getStatus()
+          return { enabled: st.enabled, item: st.item, today: st.today, running: st.running, runningSince: st.runningSince, todayNote: st.todayNote, flags: st.flags }
+        })(),
         entries
       }
     })

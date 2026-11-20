@@ -768,6 +768,8 @@ export interface RunningTimer {
   entry: TimeEntryWithPath
   /** The item (null if it was deleted while the timer ran) */
   task: Task | null
+  /** Day-job time (Forge #198): only stops by hand, never replaced by another timer without asking */
+  dayJob?: boolean
 }
 
 export interface TimeEntryInput {
@@ -1026,6 +1028,8 @@ export interface TimerStartInput {
   /** The description ("Reviewing new Forge Desk features") */
   note?: string
   workTypeId?: number | null
+  /** Replace a running day-job timer (Forge #198); without it starting another timer is refused */
+  stopDayJob?: boolean
 }
 
 /** One item in the lifetime tree (vision › project › milestone). */
