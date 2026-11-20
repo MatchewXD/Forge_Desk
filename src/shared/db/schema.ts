@@ -519,6 +519,15 @@ const MIGRATIONS: (string | Migration)[] = [
   ALTER TABLE queue_state ADD COLUMN shutdown_at TEXT;
   ALTER TABLE queue_state ADD COLUMN last_task_id INTEGER REFERENCES tasks(id) ON DELETE SET NULL;
   `
+  },
+  // 20: Watch List channels are removed softly (Forge #199): removed_at set = no longer followed, but
+  // the channel row stays so its watched / read history (watch_videos rows, cascade) is kept.
+  // Written while other review branches are open, so it carries a present() check too.
+  {
+    present: (db) => hasColumn(db, 'watch_channels', 'removed_at'),
+    sql: `
+  ALTER TABLE watch_channels ADD COLUMN removed_at TEXT;
+  `
   }
 ]
 
@@ -552,7 +561,7 @@ function nextMigration(db: DatabaseSync, version: number): { index: number; skip
  * Runs pending migrations, each in its own transaction. Foreign keys are switched off while
  * they run (the PRAGMA is a no-op inside a transaction, so it's set outside) so a migration can
  * rebuild a table, and each one must pass foreign_key_check before it commits. Which migrations are
- * pending is decided by nextMigration(): user_version, plus a schema check for migrations 6-19.
+ * pending is decided by nextMigration(): user_version, plus a schema check for migrations 6-20.
  */
 export function migrate(db: DatabaseSync): void {
   const userVersion = (): number =>

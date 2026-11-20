@@ -539,6 +539,8 @@ export interface AddWatchChannelInput {
   title: string
   url: string
   hideShorts?: boolean
+  /** Default 'watch' */
+  mode?: WatchChannelMode
 }
 
 /** Result of checking every channel's feed. */

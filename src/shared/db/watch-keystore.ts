@@ -2,7 +2,7 @@
 // credential ("ForgeDesk/AnthropicApiKey"), never in the DB, files, logs, IPC replies or MCP output.
 // No native npm module: Windows PowerShell 5.1 calls CredWriteW / CredReadW / CredDeleteW
 // (advapi32) through Add-Type. The key travels over stdin/stdout only, never on a command line.
-// Node-only. Only the Electron main process uses it.
+// Node-only. The Electron main process uses it; the MCP server only asks has() (yes/no, never the key).
 import { spawn } from 'node:child_process'
 
 export interface ApiKeyStore {
@@ -111,6 +111,15 @@ export class WindowsCredentialStore implements ApiKeyStore {
     return out.startsWith('K:') ? out.slice(2) : null
   }
 
+  /** Whether a key is stored. The key itself never leaves PowerShell (only "Y" / "N" comes back). */
+  async has(): Promise<boolean> {
+    const out = await runPowerShell(
+      `${CRED_TYPE}
+if ([ForgeDeskCred]::Read('${this.target}') -ne $null) { [Console]::Out.Write('Y') } else { [Console]::Out.Write('N') }`
+    )
+    return out.trim() === 'Y'
+  }
+
   async set(key: string): Promise<void> {
     await runPowerShell(`${CRED_TYPE}\n[ForgeDeskCred]::Write('${this.target}', [Console]::In.ReadToEnd(), '${this.comment}')`, key)
   }
@@ -125,6 +134,9 @@ export class MemoryKeyStore implements ApiKeyStore {
   private key: string | null = null
   async get(): Promise<string | null> {
     return this.key
+  }
+  async has(): Promise<boolean> {
+    return this.key !== null
   }
   async set(key: string): Promise<void> {
     this.key = key

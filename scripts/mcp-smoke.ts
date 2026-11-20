@@ -10,7 +10,7 @@ import { join, resolve } from 'node:path'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { addDays, toLocalDateString } from '../src/shared/db/dates.ts'
-import { TaskRepository, VideoRepository, WatchRepository, openDatabase } from '../src/shared/db/index.ts'
+import { TaskRepository, VideoRepository, WatchRepository, WindowsCredentialStore, openDatabase } from '../src/shared/db/index.ts'
 import { CalendarService } from '../src/shared/calendar/index.ts'
 import { DpapiCredentialStore } from '../src/shared/email/index.ts'
 import { startMockImap } from './imap-mock.ts'
@@ -44,6 +44,31 @@ const feed = createServer((_req, res) => {
 })
 await new Promise<void>((r) => feed.listen(0, '127.0.0.1', r))
 const feedUrl = `http://127.0.0.1:${(feed.address() as AddressInfo).port}/private-secret123/basic.ics`
+
+// A fake YouTube for add_watch_channel (FORGE_DESK_YOUTUBE_ORIGIN): a channel page for @TestChan and
+// its Atom feed (one video that is already out, so it counts as seen). Never contacts YouTube.
+const TEST_CHANNEL = 'UCtestchannel0000000000a'
+const youtubeHits: string[] = []
+const youtube = createServer((req, res) => {
+  youtubeHits.push(req.url ?? '')
+  const u = new URL(req.url ?? '/', 'http://x')
+  if (u.pathname === '/@TestChan') {
+    res.writeHead(200, { 'content-type': 'text/html' }).end(`<link rel="canonical" href="https://www.youtube.com/channel/${TEST_CHANNEL}">`)
+  } else if (u.pathname === '/feeds/videos.xml' && u.searchParams.get('channel_id') === TEST_CHANNEL) {
+    res.writeHead(200, { 'content-type': 'application/atom+xml' }).end(
+      `<feed><yt:channelId>${TEST_CHANNEL}</yt:channelId><title>Test Channel</title>` +
+        `<entry><yt:videoId>tcOld</yt:videoId><title>Already out</title><published>2026-01-01T00:00:00+00:00</published>` +
+        `<link rel="alternate" href="https://www.youtube.com/watch?v=tcOld"/></entry></feed>`
+    )
+  } else {
+    res.writeHead(404).end()
+  }
+})
+await new Promise<void>((r) => youtube.listen(0, '127.0.0.1', r))
+const youtubeOrigin = `http://127.0.0.1:${(youtube.address() as AddressInfo).port}`
+// A throwaway Credential Manager name for the Anthropic key check (never the app's real key).
+const credPrefix = `ForgeDeskTest199-${process.pid}`
+const isWindows = process.platform === 'win32'
 new CalendarService({ dir }).addSource('Personal', feedUrl)
 
 // Email: a mock Gmail IMAP server on loopback, and credentials saved (DPAPI) next to the temp DB.
@@ -80,7 +105,7 @@ const mockImap = await startMockImap({
 const transport = new StdioClientTransport({
   command: process.execPath,
   args: [resolve(import.meta.dirname, '../src/mcp/server.ts')],
-  env: { ...process.env, FORGE_DESK_DB: join(dir, 'test.db'), FORGE_DESK_AGENT: 'claude-code', FORGE_DESK_ASSET_ROOTS: assetRoot, FORGE_DESK_IMAP_HOST: '127.0.0.1', FORGE_DESK_IMAP_PORT: String(mockImap.port), FORGE_DESK_IMAP_INSECURE: '1' } as Record<
+  env: { ...process.env, FORGE_DESK_DB: join(dir, 'test.db'), FORGE_DESK_AGENT: 'claude-code', FORGE_DESK_ASSET_ROOTS: assetRoot, FORGE_DESK_IMAP_HOST: '127.0.0.1', FORGE_DESK_IMAP_PORT: String(mockImap.port), FORGE_DESK_IMAP_INSECURE: '1', FORGE_DESK_YOUTUBE_ORIGIN: youtubeOrigin, FORGE_DESK_CRED_PREFIX: credPrefix } as Record<
     string,
     string
   >,
@@ -104,6 +129,7 @@ try {
     'add_idea',
     'add_note',
     'add_to_up_next',
+    'add_watch_channel',
     'complete_current',
     'complete_task',
     'create_task',
@@ -130,6 +156,7 @@ try {
     'mark_watched',
     'move_task',
     'remove_from_up_next',
+    'remove_watch_channel',
     'search_assets',
     'set_countdown',
     'set_queue_paused',
@@ -140,7 +167,8 @@ try {
     'update_asset',
     'update_idea',
     'update_task',
-    'update_time_category'
+    'update_time_category',
+    'update_watch_channel'
   ])
 
   const today = toLocalDateString()
@@ -639,6 +667,94 @@ try {
   wl = await call('get_watch_list')
   assert.deepEqual([wl.toRead.length, wl.recentlyRead.map((v: any) => v.videoId)], [0, ['vid2']])
 
+  // Watch List channels from chat (Forge #199): add / duplicate / mode change / remove, and the key check.
+  {
+    // No Anthropic key under the throwaway name: summaries can't run (yes/no only, never the key).
+    wl = await call('get_watch_list', { include_descriptions: false })
+    assert.equal(wl.summaries.hasApiKey, isWindows ? false : null)
+    assert.equal(wl.summaries.canRun, false)
+
+    const added = await call('add_watch_channel', { url_or_handle: '@TestChan', mode: 'summarize' })
+    assert.deepEqual(
+      [added.added, added.channel.channelId, added.channel.title, added.channel.mode, added.channel.hideShorts, added.channel.url],
+      [true, TEST_CHANNEL, 'Test Channel', 'summarize', true, 'https://www.youtube.com/@TestChan']
+    )
+    assert.ok(youtubeHits.includes('/@TestChan')) // resolved through the channel page, like the app
+    wl = await call('get_watch_list')
+    assert.deepEqual(
+      wl.channels.map((c: any) => [c.title, c.mode]),
+      [['Based Camp with Simone & Malcolm Collins', 'summarize'], ['Test Channel', 'summarize']]
+    )
+    assert.equal(wl.unwatched.length + wl.toRead.length, 0) // starts empty: the old video is only "seen"
+    // Duplicates are refused (by id or URL) and change nothing.
+    await assert.rejects(
+      call('add_watch_channel', { url_or_handle: TEST_CHANNEL, mode: 'watch' }),
+      /Already following Test Channel \(Summarize mode\), so nothing was changed/
+    )
+    await assert.rejects(call('add_watch_channel', { url_or_handle: `https://www.youtube.com/channel/${TEST_CHANNEL}` }), /Already following/)
+    await assert.rejects(call('add_watch_channel', { url_or_handle: '@missing' }), /404/)
+    await assert.rejects(call('add_watch_channel', { url_or_handle: 'https://example.com/x' }), /Not a YouTube channel/)
+
+    // Mode / Hide Shorts changes
+    let ch = await call('update_watch_channel', { channel_id: TEST_CHANNEL, mode: 'watch', hide_shorts: false })
+    assert.deepEqual([ch.mode, ch.hideShorts], ['watch', false])
+    ch = await call('update_watch_channel', { channel_id: TEST_CHANNEL, mode: 'summarize' })
+    assert.deepEqual([ch.mode, ch.hideShorts], ['summarize', false])
+    await assert.rejects(call('update_watch_channel', { channel_id: TEST_CHANNEL }), /Nothing to change/)
+    await assert.rejects(call('update_watch_channel', { channel_id: 'UCnope', mode: 'watch' }), /Not following/)
+    await assert.rejects(call('update_watch_channel', { channel_id: TEST_CHANNEL, mode: 'loud' }))
+
+    // New videos arrive (the app's feed check) and one is watched; removing keeps that history.
+    {
+      const app = openDatabase(join(dir, 'test.db'))
+      const w = new WatchRepository(app)
+      w.setChannelMode(TEST_CHANNEL, 'watch')
+      const video = (id: string, title: string, ms: number) => ({
+        videoId: id,
+        title,
+        description: '',
+        url: `https://www.youtube.com/watch?v=${id}`,
+        thumbnailUrl: null,
+        publishedAt: new Date(Date.now() + ms).toISOString(),
+        isShort: false
+      })
+      w.ingest(TEST_CHANNEL, [video('tcNew1', 'Watched one', 60_000), video('tcNew2', 'Not watched yet', 120_000)])
+      app.close()
+    }
+    await call('mark_watched', { video_ids: ['tcNew1'] })
+    const removed = await call('remove_watch_channel', { channel_id: TEST_CHANNEL })
+    assert.deepEqual(removed, { removed: true, channelId: TEST_CHANNEL, title: 'Test Channel' })
+    wl = await call('get_watch_list')
+    assert.ok(!wl.channels.some((c: any) => c.channelId === TEST_CHANNEL))
+    assert.ok(!wl.unwatched.some((v: any) => v.videoId === 'tcNew2'))
+    assert.equal(wl.recentlyWatched[0].videoId, 'tcNew1') // watched history kept
+    assert.equal(wl.recentlyWatched[0].channelTitle, 'Test Channel')
+    await assert.rejects(call('remove_watch_channel', { channel_id: TEST_CHANNEL }), /Not following/)
+    await assert.rejects(call('mark_watched', { video_ids: ['tcNew1'], unwatched: true }), /no longer followed/)
+    // Adding it again starts empty from now; the history stays.
+    const again = await call('add_watch_channel', { url_or_handle: TEST_CHANNEL })
+    assert.deepEqual([again.channel.title, again.channel.mode, again.channel.hideShorts], ['Test Channel', 'watch', true])
+    wl = await call('get_watch_list')
+    assert.equal(wl.recentlyWatched[0].videoId, 'tcNew1')
+    await call('remove_watch_channel', { channel_id: TEST_CHANNEL })
+
+    // With a key saved (a fake one, under the throwaway name): hasApiKey true, the key never in the output.
+    if (isWindows) {
+      const store = new WindowsCredentialStore(`${credPrefix}/AnthropicApiKey`)
+      const fakeKey = 'sk-ant-api03-FAKE-test-key-199'
+      try {
+        await store.set(fakeKey)
+        const res = (await client.callTool({ name: 'get_watch_list', arguments: {} })) as { content: { text: string }[] }
+        assert.ok(!res.content[0].text.includes(fakeKey), 'the key never appears')
+        const withKey = JSON.parse(res.content[0].text)
+        assert.deepEqual([withKey.summaries.hasApiKey, withKey.summaries.canRun], [true, true])
+      } finally {
+        await store.delete()
+      }
+      assert.equal(await store.has(), false)
+    }
+  }
+
   // Repository rules surface as tool errors
   await assert.rejects(call('create_task', { title: 'Bad', parent_id: vision.id, level: 'task' }), /must be a project/)
   await assert.rejects(call('move_task', { id: task.id, new_parent_id: project.id }), /only be moved under a milestone/)
@@ -648,6 +764,7 @@ try {
 } finally {
   await client.close()
   feed.close()
+  youtube.close()
   await mockImap.close()
   rmSync(dir, { recursive: true, force: true })
 }

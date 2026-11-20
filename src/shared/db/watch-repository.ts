@@ -225,7 +225,7 @@ export class WatchRepository {
       .prepare(
         `SELECT c.*, (SELECT COUNT(*) FROM watch_videos v WHERE v.channel_id = c.channel_id
            AND v.status = 'unwatched' AND ${VISIBLE}) AS unwatched_count
-         FROM watch_channels c ORDER BY c.title COLLATE NOCASE, c.id`
+         FROM watch_channels c WHERE c.removed_at IS NULL ORDER BY c.title COLLATE NOCASE, c.id`
       )
       .all() as unknown as ChannelRow[]
     return rows.map(toChannel)
@@ -295,24 +295,62 @@ export class WatchRepository {
   addChannel(input: AddWatchChannelInput, videos: FeedVideo[] = [], now: Date = new Date()): WatchChannel {
     const channelId = input.channelId.trim()
     if (!/^UC[A-Za-z0-9_-]{22}$/.test(channelId)) throw new WatchError(`Invalid YouTube channel id: ${channelId}`)
-    if (this.getChannel(channelId)) throw new WatchError(`Already following ${this.getChannel(channelId)!.title}`)
+    this.refuseDuplicate(channelId)
+    const mode = input.mode ?? 'watch'
+    if (!(WATCH_CHANNEL_MODES as readonly string[]).includes(mode)) throw new WatchError(`Unknown mode: ${mode}`)
     const at = now.toISOString()
+    const title = input.title.trim() || channelId
+    const hide = input.hideShorts === false ? 0 : 1
     this.tx(() => {
-      this.db
-        .prepare(
-          `INSERT INTO watch_channels (channel_id, title, url, hide_shorts, added_at) VALUES (?, ?, ?, ?, ?)`
-        )
-        .run(channelId, input.title.trim() || channelId, input.url.trim(), input.hideShorts === false ? 0 : 1, at)
+      // A channel removed earlier keeps its row (for its watched history): follow it again from now.
+      const removed = this.db.prepare('SELECT 1 FROM watch_channels WHERE channel_id = ?').get(channelId)
+      if (removed) {
+        this.db
+          .prepare(
+            `UPDATE watch_channels SET title = ?, url = ?, hide_shorts = ?, mode = ?, added_at = ?, removed_at = NULL,
+               last_checked_at = NULL, last_error = NULL, patreon_added_at = NULL, patreon_last_checked_at = NULL,
+               patreon_last_error = NULL
+             WHERE channel_id = ?`
+          )
+          .run(title, input.url.trim(), hide, mode, at, channelId)
+      } else {
+        this.db
+          .prepare(
+            `INSERT INTO watch_channels (channel_id, title, url, hide_shorts, mode, added_at) VALUES (?, ?, ?, ?, ?, ?)`
+          )
+          .run(channelId, title, input.url.trim(), hide, mode, at)
+      }
       if (videos.length) this.ingest(channelId, videos, now)
     })
     return this.getChannel(channelId)!
   }
 
-  /** Stop following a channel; its videos (incl. watched history and Patreon episodes) go with it. */
-  removeChannel(channelId: string): void {
+  /**
+   * Stop following a channel. Its watched / read videos stay as history (Recently watched / read);
+   * its other videos (unwatched, seen, queued summaries) and its Patreon link go. The channel row is
+   * kept, marked removed, so adding it again later "starts empty" from then.
+   */
+  removeChannel(channelId: string, now: Date = new Date()): void {
     this.requireChannel(channelId)
-    this.db.prepare('DELETE FROM watch_channels WHERE channel_id = ?').run(channelId)
+    this.tx(() => {
+      this.db.prepare(`DELETE FROM watch_videos WHERE channel_id = ? AND status != 'watched'`).run(channelId)
+      this.db
+        .prepare(
+          `UPDATE watch_channels SET removed_at = ?, patreon_added_at = NULL, patreon_last_checked_at = NULL,
+             patreon_last_error = NULL WHERE channel_id = ?`
+        )
+        .run(now.toISOString(), channelId)
+    })
     this.secrets?.deletePatreonUrl(channelId)
+  }
+
+  private refuseDuplicate(channelId: string): void {
+    const existing = this.getChannel(channelId)
+    if (existing) {
+      throw new WatchError(
+        `Already following ${existing.title} (${existing.mode === 'summarize' ? 'Summarize' : 'Watch'} mode), so nothing was changed`
+      )
+    }
   }
 
   setHideShorts(channelId: string, hide: boolean): WatchChannel {
@@ -422,7 +460,11 @@ export class WatchRepository {
 
   /** Undo "mark watched": back on the list. */
   markUnwatched(videoId: string): WatchVideo {
-    if (!this.getVideo(videoId)) throw new WatchError(`Video ${videoId} is not on the watch list`)
+    const video = this.getVideo(videoId)
+    if (!video) throw new WatchError(`Video ${videoId} is not on the watch list`)
+    if (!this.getChannel(video.channelId)) {
+      throw new WatchError(`${video.channelTitle} is no longer followed; add the channel again to put its videos back`)
+    }
     this.tx(() => {
       const stmt = this.db.prepare(`UPDATE watch_videos SET status = 'unwatched', watched_at = NULL WHERE video_id = ?`)
       for (const v of [videoId, ...this.sureTwins(videoId)]) stmt.run(v)
@@ -476,13 +518,12 @@ export class WatchRepository {
   /** Resolve a channel URL / @handle, then follow it with its current videos as already seen. */
   async addChannelFromInput(
     raw: string,
-    opts: { hideShorts?: boolean; fetch?: FetchLike; now?: Date } = {}
+    opts: { hideShorts?: boolean; mode?: WatchChannelMode; fetch?: FetchLike; now?: Date } = {}
   ): Promise<WatchChannel> {
     const { channelId, url, feed } = await resolveChannel(raw, opts.fetch)
-    const existing = this.getChannel(channelId)
-    if (existing) throw new WatchError(`Already following ${existing.title}`)
+    this.refuseDuplicate(channelId)
     return this.addChannel(
-      { channelId, title: feed.title || channelId, url, hideShorts: opts.hideShorts },
+      { channelId, title: feed.title || channelId, url, hideShorts: opts.hideShorts, mode: opts.mode },
       feed.videos,
       opts.now
     )

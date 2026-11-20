@@ -344,7 +344,7 @@ function ChannelSettings(props: { channels: WatchChannel[] }): React.JSX.Element
               type="button"
               className="btn ghost danger"
               onClick={() => {
-                if (window.confirm(`Stop following ${c.title}? Its videos leave the Watch List.`)) {
+                if (window.confirm(`Stop following ${c.title}? Its new videos leave the Watch List; watched ones stay in Recently watched.`)) {
                   void removeWatchChannel(c.channelId)
                 }
               }}
