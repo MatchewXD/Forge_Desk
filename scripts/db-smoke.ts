@@ -17,6 +17,7 @@ import {
   normalizeRepoPath,
   QUEUE_STALE_SECONDS,
   SCHEMA_VERSION,
+  HealthRepository,
   WatchRepository,
   TimeRepository,
   UpNextRepository,
@@ -505,9 +506,9 @@ try {
   // Migrations 15-19 again came from parallel branches (Forge #188): #178 work types "15", #182 time
   // categories "16" and #180 Video Stats "17" (a chain), #176 Up Next "15" (also in #177 and #181) and
   // #183 queue shutdown "15". Renumbered 15 work types, 16 time categories, 17 Video Stats, 18 Up Next,
-  // 19 queue shutdown.
+  // 19 queue shutdown. 20 = Health autopilot (Forge #202, has a present() check).
   {
-    assert.equal(SCHEMA_VERSION, 19)
+    assert.equal(SCHEMA_VERSION, 20)
     const tableExists = (d: DatabaseSync, name: string): boolean =>
       d.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name) !== undefined
     const columnExists = (d: DatabaseSync, table: string, col: string): boolean =>
@@ -539,7 +540,9 @@ try {
       'app_settings', 'asset_roots', 'assets', 'asset_tags', 'watch_channels', 'watch_videos',
       'email_messages', 'email_category_messages', 'email_categories', 'email_sync', 'countdowns',
       'ideas', 'idea_tags', 'idea_images', 'time_entries', 'watch_summaries', 'watch_api_usage', 'work_types',
-      'time_categories', 'video_stats', 'video_stats_history', 'up_next'
+      'time_categories', 'video_stats', 'video_stats_history', 'up_next',
+      'health_exercises', 'health_routines', 'health_workouts', 'health_foods', 'health_recipes', 'health_menus',
+      'health_meal_log', 'health_weighins', 'health_measurements', 'health_usda_cache'
     ]
     for (const v of variants) {
       const p = join(dir, `variant-${v.version}-${v.apply.join('-')}.db`)
@@ -623,6 +626,7 @@ try {
           const r = new TaskRepository(d)
           assert.equal(r.updateTask(1, { title: 'Still kept' }).title, 'Still kept')
           assert.equal(new WatchRepository(d).getWatchList().channels.length, 1)
+          assert.equal(new HealthRepository(d).listRoutines().filter((x) => x.rotationOrder != null).length, 3, `${v.name}: health seeded`)
         } finally {
           d.close()
         }

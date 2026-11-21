@@ -519,6 +519,132 @@ const MIGRATIONS: (string | Migration)[] = [
   ALTER TABLE queue_state ADD COLUMN shutdown_at TEXT;
   ALTER TABLE queue_state ADD COLUMN last_task_id INTEGER REFERENCES tasks(id) ON DELETE SET NULL;
   `
+  },
+  // 20: Health autopilot (Forge #202): exercises, routines, workout log, foods (+ USDA cache), recipes,
+  // weekly menus, meal exceptions, weigh-ins, measurements. Seed data is inserted by HealthRepository.
+  // Written while other review branches are open, so it carries a present() check.
+  {
+    present: (db) => hasTable(db, 'health_exercises'),
+    sql: `
+  CREATE TABLE health_exercises (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    name            TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    primary_muscles TEXT NOT NULL DEFAULT '',
+    secondary_muscles TEXT NOT NULL DEFAULT '',
+    heavy_compound  INTEGER NOT NULL DEFAULT 0,
+    bodyweight      INTEGER NOT NULL DEFAULT 0,
+    notes           TEXT NOT NULL DEFAULT '',
+    created_at      TEXT NOT NULL
+  );
+  CREATE TABLE health_routines (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    name            TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    focus           TEXT NOT NULL DEFAULT '',
+    muscles         TEXT NOT NULL DEFAULT '',
+    region          TEXT NOT NULL DEFAULT 'full' CHECK (region IN ('upper','lower','full','core')),
+    rotation_order  INTEGER,
+    notes           TEXT NOT NULL DEFAULT '',
+    created_at      TEXT NOT NULL
+  );
+  CREATE TABLE health_routine_exercises (
+    routine_id   INTEGER NOT NULL REFERENCES health_routines(id) ON DELETE CASCADE,
+    position     INTEGER NOT NULL,
+    exercise_id  INTEGER NOT NULL REFERENCES health_exercises(id) ON DELETE CASCADE,
+    scheme       TEXT NOT NULL CHECK (scheme IN ('rpt','rest_pause','straight','pyramid','timed')),
+    ranges       TEXT NOT NULL,
+    increment    REAL NOT NULL DEFAULT 5,
+    notes        TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (routine_id, position)
+  );
+  CREATE TABLE health_workouts (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    day         TEXT NOT NULL UNIQUE,
+    routine_id  INTEGER REFERENCES health_routines(id) ON DELETE SET NULL,
+    status      TEXT NOT NULL CHECK (status IN ('done','skipped')),
+    note        TEXT NOT NULL DEFAULT '',
+    created_at  TEXT NOT NULL,
+    updated_at  TEXT NOT NULL
+  );
+  CREATE TABLE health_workout_sets (
+    workout_id   INTEGER NOT NULL REFERENCES health_workouts(id) ON DELETE CASCADE,
+    exercise_id  INTEGER NOT NULL REFERENCES health_exercises(id) ON DELETE CASCADE,
+    sets         TEXT NOT NULL,
+    PRIMARY KEY (workout_id, exercise_id)
+  );
+  CREATE TABLE health_foods (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    name          TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    aisle         TEXT NOT NULL DEFAULT 'other',
+    unit_qty      REAL NOT NULL DEFAULT 1,
+    unit          TEXT NOT NULL DEFAULT 'serving',
+    grams         REAL,
+    purchase_unit TEXT NOT NULL DEFAULT 'pack',
+    servings_per_purchase REAL NOT NULL DEFAULT 1,
+    pantry        INTEGER NOT NULL DEFAULT 0,
+    nutrients     TEXT NOT NULL DEFAULT '{}',
+    allergens     TEXT NOT NULL DEFAULT '',
+    fdc_id        INTEGER,
+    source        TEXT NOT NULL DEFAULT 'estimate' CHECK (source IN ('estimate','usda','manual')),
+    updated_at    TEXT NOT NULL
+  );
+  CREATE TABLE health_usda_cache (
+    key         TEXT PRIMARY KEY,
+    json        TEXT NOT NULL,
+    fetched_at  TEXT NOT NULL
+  );
+  CREATE TABLE health_recipes (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    name            TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    slot            TEXT NOT NULL CHECK (slot IN ('breakfast','lunch','dinner','snack')),
+    prep            TEXT NOT NULL DEFAULT 'fresh' CHECK (prep IN ('batch','fresh')),
+    ingredients     TEXT NOT NULL DEFAULT '[]',
+    status          TEXT NOT NULL DEFAULT 'mine' CHECK (status IN ('mine','suggested','rejected')),
+    tested          INTEGER NOT NULL DEFAULT 0,
+    packable        INTEGER NOT NULL DEFAULT 1,
+    active_minutes  INTEGER NOT NULL DEFAULT 0,
+    total_minutes   INTEGER NOT NULL DEFAULT 0,
+    fridge_days     INTEGER NOT NULL DEFAULT 4,
+    freezer_ok      INTEGER NOT NULL DEFAULT 1,
+    tips            TEXT NOT NULL DEFAULT '',
+    created_at      TEXT NOT NULL
+  );
+  CREATE TABLE health_menus (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    name        TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    slots       TEXT NOT NULL,
+    active      INTEGER NOT NULL DEFAULT 1,
+    sort_order  INTEGER NOT NULL DEFAULT 0
+  );
+  CREATE TABLE health_menu_weeks (
+    week_start  TEXT PRIMARY KEY,
+    menu_id     INTEGER REFERENCES health_menus(id) ON DELETE SET NULL,
+    chosen_at   TEXT NOT NULL,
+    reason      TEXT NOT NULL DEFAULT ''
+  );
+  CREATE TABLE health_meal_log (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    day         TEXT NOT NULL,
+    slot        TEXT CHECK (slot IS NULL OR slot IN ('breakfast','snack1','lunch','snack2','dinner')),
+    description TEXT NOT NULL,
+    nutrients   TEXT NOT NULL DEFAULT '{}',
+    created_at  TEXT NOT NULL
+  );
+  CREATE INDEX idx_health_meal_log_day ON health_meal_log(day);
+  CREATE TABLE health_weighins (
+    day         TEXT PRIMARY KEY,
+    lb          REAL NOT NULL,
+    source      TEXT NOT NULL DEFAULT 'app',
+    created_at  TEXT NOT NULL
+  );
+  CREATE TABLE health_measurements (
+    day         TEXT PRIMARY KEY,
+    waist       REAL,
+    chest       REAL,
+    shoulders   REAL,
+    arms        REAL,
+    created_at  TEXT NOT NULL
+  );
+  `
   }
 ]
 

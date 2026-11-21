@@ -104,6 +104,32 @@ import type {
 } from '../shared/db/countdown.ts'
 import type { UpNextList, UpNextSuggestion } from '../shared/db/up-next.ts'
 import type { NowState } from '../shared/db/now.ts'
+import type {
+  CalorieTargets,
+  Exercise,
+  Food,
+  GroceryList,
+  HealthSettings,
+  HealthToday,
+  MealLogEntry,
+  MealSlot,
+  Measurement,
+  Menu,
+  NutrientKey,
+  Nutrients,
+  NutrientRow,
+  FixSuggestion,
+  LoggedSet,
+  PrepPlan,
+  RecipeStatus,
+  RecipeView,
+  Routine,
+  StrengthRow,
+  WeighIn,
+  WeightProgress,
+  Workout,
+  WorkoutPlan
+} from '../shared/db/health.ts'
 
 /** The summary queue's state (main process only; mirrors SummarizerProgress in watch-summarizer.ts). */
 export interface WatchSummarizerStatus {
@@ -238,6 +264,62 @@ export interface ForgeApi {
   ideas: IdeasApi
   time: TimeApi
   videos: VideosApi
+  health: HealthApi
+}
+
+/** The Health page's data (Forge #202), one call. */
+export interface HealthOverview {
+  today: HealthToday
+  settings: HealthSettings
+  workDaysSource: 'day-job' | 'health'
+  calories: CalorieTargets
+  routines: Routine[]
+  exercises: Exercise[]
+  workouts: Workout[]
+  weight: WeightProgress
+  measurements: Measurement[]
+  strength: StrengthRow[]
+  menus: Menu[]
+  recipes: RecipeView[]
+  foods: Food[]
+  suggestions: { recipeId: number; why: string }[]
+  week: {
+    from: string
+    to: string
+    days: { day: string; nutrients: Nutrients; exceptions: number }[]
+    rows: NutrientRow[]
+    targets: Nutrients
+    low: NutrientKey[]
+    suggestions: FixSuggestion[]
+    nextWeek: { weekStart: string; menuId: number | null; menuName: string | null; reason: string }
+    disclaimer: string
+  }
+  weekStart: string
+  weekMenu: { menuId: number | null; reason: string }
+  grocery: GroceryList
+  prep: PrepPlan
+}
+
+/** Health autopilot (Forge #202). Rules live in HealthRepository. */
+export interface HealthApi {
+  today(): Promise<HealthToday>
+  overview(): Promise<HealthOverview>
+  logWorkout(input: { day?: string; status: 'done' | 'skipped'; routineId?: number | null; exercises?: { exercise: string | number; sets?: LoggedSet[] }[]; note?: string }): Promise<WorkoutPlan>
+  clearWorkout(day: string): Promise<WorkoutPlan>
+  unlogExercise(day: string, exerciseId: number): Promise<WorkoutPlan>
+  logMeal(input: { day?: string; slot?: MealSlot | null; description: string; nutrients?: Nutrients }): Promise<MealLogEntry>
+  removeMeal(id: number): Promise<void>
+  weighIn(lb: number, day?: string): Promise<{ weighIn: WeighIn; progress: WeightProgress; calorieChange: string | null }>
+  removeWeighIn(day: string): Promise<void>
+  measure(input: { day?: string; waist?: number | null; chest?: number | null; shoulders?: number | null; arms?: number | null }): Promise<Measurement>
+  updateSettings(patch: Partial<HealthSettings>): Promise<HealthSettings>
+  setRecipeStatus(id: number, status: RecipeStatus, tested?: boolean): Promise<RecipeView>
+  setWeekMenu(weekStart: string, menuId: number | null): Promise<{ menu: Menu | null; reason: string }>
+  attachTasks(weekStart?: string): Promise<{ groceryTaskId: number | null; mealPrepTaskId: number | null; items: number; message: string }>
+  usdaKeyStatus(): Promise<{ hasKey: boolean }>
+  setUsdaKey(key: string): Promise<{ hasKey: boolean }>
+  removeUsdaKey(): Promise<{ hasKey: boolean }>
+  refreshFood(foodId: number): Promise<Food>
 }
 
 /** Money (personal finances). Read-only towards the bank: SimpleFIN only ever fetches. */
@@ -612,5 +694,23 @@ export const CHANNELS = {
   videosRefresh: 'videos:refresh',
   videosKeyStatus: 'videos:keyStatus',
   videosSetKey: 'videos:setKey',
-  videosRemoveKey: 'videos:removeKey'
+  videosRemoveKey: 'videos:removeKey',
+  healthToday: 'health:today',
+  healthOverview: 'health:overview',
+  healthLogWorkout: 'health:logWorkout',
+  healthClearWorkout: 'health:clearWorkout',
+  healthUnlogExercise: 'health:unlogExercise',
+  healthLogMeal: 'health:logMeal',
+  healthRemoveMeal: 'health:removeMeal',
+  healthWeighIn: 'health:weighIn',
+  healthRemoveWeighIn: 'health:removeWeighIn',
+  healthMeasure: 'health:measure',
+  healthUpdateSettings: 'health:updateSettings',
+  healthSetRecipeStatus: 'health:setRecipeStatus',
+  healthSetWeekMenu: 'health:setWeekMenu',
+  healthAttachTasks: 'health:attachTasks',
+  healthUsdaKeyStatus: 'health:usdaKeyStatus',
+  healthSetUsdaKey: 'health:setUsdaKey',
+  healthRemoveUsdaKey: 'health:removeUsdaKey',
+  healthRefreshFood: 'health:refreshFood'
 } as const
