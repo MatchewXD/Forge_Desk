@@ -13,6 +13,7 @@ import type { WatchRepository } from '../db/watch-repository.ts'
 import { formatDuration, type CalendarEvent, type Idea, type Task, type WeekTime } from '../db/model.ts'
 import type { CountdownStatus } from '../db/countdown.ts'
 import { hoursText, type DayJobWeek } from '../db/day-job.ts'
+import { mealLine, type HealthToday } from '../db/health.ts'
 import { addDays } from '../db/dates.ts'
 import { workTypeSummary } from '../db/recap.ts'
 import type { EmailList } from '../email/model.ts'
@@ -44,6 +45,8 @@ export interface BriefContext {
   ideas?: { inbox: number; newest: Idea[] } | null
   /** Day job vs business this week, and entries the 11 PM cutoff stopped (Forge #198) */
   dayJob?: DayJobWeek | null
+  /** Health autopilot: today's workout, meals, reminders */
+  health?: HealthToday | null
 }
 
 export interface BriefCardProvider {
@@ -344,10 +347,42 @@ export const ideasCard: BriefCardProvider = {
   }
 }
 
+/** Health autopilot (Forge #202): "Today: Gym, Heavy A" or "Rest day", plus "Eat now" at meal times. */
+export const healthCard: BriefCardProvider = {
+  id: 'health',
+  title: 'Health',
+  build(ctx) {
+    const h = ctx.health
+    if (!h) return null
+    const w = h.workout
+    const gym =
+      w.kind === 'gym' && w.routine
+        ? `Gym: ${w.routine.name} (${w.routine.focus})`
+        : w.kind === 'done'
+          ? `Gym done: ${w.routine?.name ?? 'workout'}`
+          : w.kind === 'skipped'
+            ? 'Gym skipped today'
+            : 'Rest day'
+    const eat = h.eatNow ? `Eat now: ${mealLine(h.eatNow).replace(/^[^:]+: /, '')}` : ''
+    const lines: BriefLine[] = []
+    if (h.eatNow) lines.push({ text: `Eat now: ${mealLine(h.eatNow)}`, tone: 'warn' })
+    if (w.kind === 'gym') {
+      lines.push({ text: w.title, detail: w.exercises.map((e) => e.name).join(', ') })
+    } else if (w.next) {
+      lines.push({ text: `Next gym: ${w.next.routineName} (${w.next.focus})`, detail: w.next.day })
+    }
+    if (h.nextMeal && !h.eatNow) lines.push({ text: `Next meal ${h.nextMeal.time}: ${mealLine(h.nextMeal)}` })
+    for (const r of h.reminders) lines.push({ text: r, tone: /under target/.test(r) ? 'warn' : 'normal' })
+    if (h.weight.trend != null) lines.push({ text: `Weight ${h.weight.trend.toFixed(1)} lb → ${h.weight.goal} lb`, detail: h.weight.summary })
+    return body('health', [gym, eat].filter(Boolean).join(' · '), lines, h.weight.recent.length > 1 ? { spark: h.weight.recent } : {})
+  }
+}
+
 /** Every card, in page order. */
 export const BRIEF_CARDS: BriefCardProvider[] = [
   claudeCodeCard,
   todayCard,
+  healthCard,
   calendarCard,
   emailCard,
   watchCard,

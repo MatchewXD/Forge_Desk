@@ -17,6 +17,7 @@
     "test:ideas": "node scripts/ideas-smoke.ts",
     "test:time": "node scripts/time-smoke.ts && node scripts/day-job-smoke.ts",
     "test:videos": "node scripts/videos-smoke.ts",
+    "test:health": "node scripts/health-smoke.ts",
     "mcp": "node src/mcp/server.ts",
     "test:mcp": "node scripts/mcp-smoke.ts",
     "test:website": "node scripts/website-smoke.ts",

@@ -37,6 +37,8 @@ export interface BriefCard {
   more: number
   /** Card holds amounts the app may blur (money); the UI applies the blur setting */
   sensitive?: boolean
+  /** A small sparkline under the card (e.g. recent weigh-ins), oldest first */
+  spark?: number[]
 }
 
 export interface Brief {

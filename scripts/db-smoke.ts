@@ -17,6 +17,7 @@ import {
   normalizeRepoPath,
   QUEUE_STALE_SECONDS,
   SCHEMA_VERSION,
+  HealthRepository,
   WatchRepository,
   TimeRepository,
   UpNextRepository,
@@ -507,8 +508,9 @@ try {
   // #183 queue shutdown "15". Renumbered 15 work types, 16 time categories, 17 Video Stats, 18 Up Next,
   // 19 queue shutdown. 20 (Forge #199) = watch_channels.removed_at (soft remove keeps watched history).
   // 21 (Forge #200) = Watch List hot topics (watch_topics, watch_topic_videos, watch_api_usage.purpose).
+  // 22 (Forge #202, its branch's "20") = Health autopilot (integration branch Forge #206).
   {
-    assert.equal(SCHEMA_VERSION, 21)
+    assert.equal(SCHEMA_VERSION, 22)
     const tableExists = (d: DatabaseSync, name: string): boolean =>
       d.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name) !== undefined
     const columnExists = (d: DatabaseSync, table: string, col: string): boolean =>
@@ -534,13 +536,21 @@ try {
       { name: 'v15 Up Next (#176, #177 Map, #181 Now)', version: 15, apply: [...base, 9, 10, 11, 12, 13, 14, 18] },
       { name: 'v15 queue shutdown (#183)', version: 15, apply: [...base, 9, 10, 11, 12, 13, 14, 19] },
       // Matt's real DB on Nov 20: opened by both the #176 and the #183 branch (both "migration 15")
-      { name: 'v15 Up Next + queue shutdown (the real DB)', version: 15, apply: [...base, 9, 10, 11, 12, 13, 14, 18, 19] }
+      { name: 'v15 Up Next + queue shutdown (the real DB)', version: 15, apply: [...base, 9, 10, 11, 12, 13, 14, 18, 19] },
+      // Forge #206: main after #188 (v19; also #198 day job, which has no migration), #199 (v20),
+      // #200 Hot topics (v21) and #202 Health, whose branch numbered its migration "20" (now 22).
+      { name: 'v19 main after #188 / #198 day job', version: 19, apply: [...base, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19] },
+      { name: 'v20 main after #199', version: 20, apply: [...base, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20] },
+      { name: 'v21 Hot topics (#200)', version: 21, apply: [...base, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21] },
+      { name: 'v20 Health autopilot (#202)', version: 20, apply: [...base, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 22] }
     ]
     const tables = [
       'app_settings', 'asset_roots', 'assets', 'asset_tags', 'watch_channels', 'watch_videos',
       'email_messages', 'email_category_messages', 'email_categories', 'email_sync', 'countdowns',
       'ideas', 'idea_tags', 'idea_images', 'time_entries', 'watch_summaries', 'watch_api_usage', 'work_types',
-      'time_categories', 'video_stats', 'video_stats_history', 'up_next'
+      'time_categories', 'video_stats', 'video_stats_history', 'up_next',
+      'health_exercises', 'health_routines', 'health_workouts', 'health_foods', 'health_recipes', 'health_menus',
+      'health_meal_log', 'health_weighins', 'health_measurements', 'health_usda_cache'
     ]
     for (const v of variants) {
       const p = join(dir, `variant-${v.version}-${v.apply.join('-')}.db`)
@@ -559,6 +569,7 @@ try {
       if (v.apply.includes(14)) raw.exec("UPDATE watch_channels SET mode = 'summarize'")
       if (v.apply.includes(18)) raw.exec("INSERT INTO up_next (task_id, position, added_at) VALUES (2, 0, 'x')")
       if (v.apply.includes(19)) raw.exec('UPDATE queue_state SET last_task_id = 2')
+      if (v.apply.includes(22)) raw.exec("INSERT INTO health_weighins (day, lb, created_at) VALUES ('2026-11-20', 135, 'x')")
       if (v.clockify) {
         // Two Clockify entries of one client › project: migration 16 gives them one category.
         for (const h of ['12', '13']) {
@@ -606,6 +617,12 @@ try {
           )
           assert.ok(columnExists(d, 'time_entries', 'category_id') && columnExists(d, 'time_entries', 'billable'), v.name)
           assert.ok(columnExists(d, 'watch_channels', 'removed_at'), `${v.name}: migration 20`)
+          assert.ok(tableExists(d, 'health_exercises') && tableExists(d, 'health_measurements'), `${v.name}: migration 22`)
+          assert.deepEqual(
+            (d.prepare('SELECT lb FROM health_weighins').all() as { lb: number }[]).map((x) => x.lb),
+            v.apply.includes(22) ? [135] : [],
+            `${v.name}: weigh-ins kept`
+          )
           assert.ok(
             tableExists(d, 'watch_topics') && tableExists(d, 'watch_topic_videos') && columnExists(d, 'watch_api_usage', 'purpose'),
             `${v.name}: migration 21`
@@ -629,6 +646,7 @@ try {
           const r = new TaskRepository(d)
           assert.equal(r.updateTask(1, { title: 'Still kept' }).title, 'Still kept')
           assert.equal(new WatchRepository(d).getWatchList().channels.length, 1)
+          assert.equal(new HealthRepository(d).listRoutines().filter((x) => x.rotationOrder != null).length, 3, `${v.name}: health seeded`)
         } finally {
           d.close()
         }

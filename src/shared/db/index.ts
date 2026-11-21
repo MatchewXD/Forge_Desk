@@ -145,3 +145,19 @@ export {
   type YouTubeStatsResult,
   type YouTubeVideoData
 } from './youtube-api.ts'
+export * from './health.ts'
+export { HealthRepository, HealthError, parseRanges, type AddExerciseInput, type AddRoutineInput, type AddFoodInput, type AddRecipeInput, type LogWorkoutInput, type WeeklyCheck } from './health-repository.ts'
+export {
+  searchUsdaFoods,
+  getUsdaFood,
+  verifyUsdaKey,
+  checkUsdaKey,
+  parseUsdaNutrients,
+  perServing,
+  UsdaApiError,
+  USDA_API_BASE,
+  USDA_CREDENTIAL_TARGET,
+  type UsdaFetch,
+  type UsdaFood,
+  type UsdaSearchHit
+} from './usda.ts'

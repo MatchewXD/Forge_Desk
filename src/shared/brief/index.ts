@@ -13,6 +13,7 @@ export {
   countdownCard,
   timeCard,
   ideasCard,
+  healthCard,
   type BriefCardProvider,
   type BriefContext
 } from './cards.ts'
@@ -23,6 +24,7 @@ export {
   type CountdownSourceLike,
   type EmailSourceLike,
   type GetBriefOptions,
+  type HealthSourceLike,
   type IdeaSourceLike,
   type HotTopicSourceLike,
   type MoneySourceLike,

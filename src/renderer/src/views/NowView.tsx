@@ -8,6 +8,7 @@ import { DeadlineChip } from '../components/Badges'
 import { useNow, useTimerElapsed } from '../components/Timer'
 import { PlanPanel } from './UpNextView'
 import { DayJobBanner } from '../components/DayJob'
+import { HealthStrip } from '../components/HealthStrip'
 
 /**
  * The Now page (Forge #181): only the current task, as one big calm card, so the order is decided once
@@ -17,7 +18,7 @@ import { DayJobBanner } from '../components/DayJob'
  *   now (S), Back (B, undo), Pause / Stop session (P). The timer follows Now (setting, on by default).
  * When the list runs out, or on Stop, a short summary shows. Rules in NowRepository.
  */
-export function NowView(props: { today: string; onOpenTask: (id: number) => void; onOpenUpNext: () => void }): React.JSX.Element {
+export function NowView(props: { today: string; onOpenTask: (id: number) => void; onOpenUpNext: () => void; onOpenHealth?: () => void }): React.JSX.Element {
   const forge = useForge()
   const state = forge.now
   const [planning, setPlanning] = useState(false)
@@ -109,6 +110,7 @@ export function NowView(props: { today: string; onOpenTask: (id: number) => void
         </header>
         <div className="today-scroll now-scroll">
           <DayJobBanner />
+          <HealthStrip onOpen={props.onOpenHealth} />
           {state.summary && !session && (
             <SummaryCard state={state} onDismiss={() => void act((a) => a.dismissSummary())} onBack={state.undo?.kind === 'done' ? back : undefined} />
           )}

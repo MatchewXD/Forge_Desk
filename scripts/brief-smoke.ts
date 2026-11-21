@@ -5,7 +5,7 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { TaskRepository, WatchRepository, addDays, openDatabase, toLocalDateString, type DayJobWeek } from '../src/shared/db/index.ts'
+import { HealthRepository, TaskRepository, WatchRepository, addDays, openDatabase, toLocalDateString, type DayJobWeek } from '../src/shared/db/index.ts'
 import type { WebsiteTaskboard, ActivityItem } from '../src/shared/website/model.ts'
 import {
   BRIEF_CARDS,
@@ -386,6 +386,27 @@ try {
     const t0 = Date.now()
     assert.equal(card(await slowMail.getBrief(), 'email'), undefined)
     assert.ok(Date.now() - t0 < 2000)
+  }
+
+  // ---- Health card (Forge #202): workout or rest day, "Eat now" at meal times, weight sparkline ----
+  {
+    const health = new HealthRepository(db)
+    health.logWeighIn(135, '2026-11-20')
+    health.logWeighIn(135.6, '2026-11-27')
+    const hs = new BriefService(db, { tasks, watch, health })
+    // Tue 2026-11-24 12:10 (a work day, lunch time)
+    const tue = await hs.getBrief({ now: new Date(2026, 10, 24, 12, 10), lastSeenAt: null })
+    const hc = card(tue, 'health')!
+    assert.equal(hc.page, 'health')
+    assert.match(hc.summary, /^Rest day · Eat now: .*container 3/)
+    assert.match(hc.lines[0].text, /^Eat now: Lunch: /)
+    assert.deepEqual(hc.spark, [135, 135.6])
+    // Sun 2026-11-22 6:00: gym day
+    const sun = await hs.getBrief({ now: new Date(2026, 10, 22, 6, 0), lastSeenAt: null })
+    assert.match(card(sun, 'health')!.summary, /^Gym: Heavy A \(Chest \+ arms\)/)
+    // A failing source just leaves the card out
+    const broken = new BriefService(db, { tasks, watch, health: { getToday: () => { throw new Error('x') } } })
+    assert.equal(card(await broken.getBrief(), 'health'), undefined)
   }
 
   // ---- text form ----

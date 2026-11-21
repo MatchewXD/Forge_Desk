@@ -133,10 +133,15 @@ try {
   await client.connect(transport)
   const tools = (await client.listTools()).tools.map((t) => t.name).sort()
   assert.deepEqual(tools, [
+    'add_exercise',
+    'add_food',
     'add_idea',
     'add_note',
+    'add_recipe',
+    'add_routine',
     'add_to_up_next',
     'add_watch_channel',
+    'attach_grocery_list',
     'complete_current',
     'complete_task',
     'create_task',
@@ -144,6 +149,8 @@ try {
     'get_calendar_events',
     'get_countdowns',
     'get_email',
+    'get_health_today',
+    'get_health_week',
     'get_hot_topics',
     'get_lifetime_time',
     'get_queue_status',
@@ -161,6 +168,9 @@ try {
     'list_tasks',
     'list_time_categories',
     'list_work_types',
+    'log_meal_exception',
+    'log_weigh_in',
+    'log_workout',
     'mark_watched',
     'move_task',
     'remove_from_up_next',
@@ -174,6 +184,7 @@ try {
     'start_timer',
     'stop_timer',
     'update_asset',
+    'update_health_settings',
     'update_idea',
     'update_task',
     'update_time_category',
@@ -451,6 +462,7 @@ try {
   assert.equal(brief.lastSeenAt, markedAt)
   assert.equal(brief.cards.find((c: any) => c.id === 'watch'), undefined, 'nothing new since the visit')
   assert.ok(brief.cards.some((c: any) => c.id === 'today'), 'due today is not tied to the visit')
+  assert.ok(brief.cards.some((c: any) => c.id === 'health'), 'the Health card is in the MCP Brief too (Forge #206)')
   brief = await call('get_brief', { since: '2000-01-01T00:00:00Z' })
   assert.equal(brief.since, '2000-01-01T00:00:00Z')
   await assert.rejects(call('get_brief', { since: 'yesterday' }))
@@ -850,6 +862,40 @@ try {
     }
   }
 
+  // Health autopilot (Forge #202)
+  {
+    const h = await call('get_health_today')
+    assert.ok(['gym', 'rest', 'done', 'skipped'].includes(h.workout.kind))
+    assert.equal(h.meals.length, 5)
+    assert.equal(h.calories.target, 2800)
+    assert.match(h.text, /not medical advice/)
+    await call('add_exercise', { name: 'Barbell row', primary: ['back'], secondary: ['biceps'], heavy_compound: true })
+    const routine = await call('add_routine', { name: 'Pull', focus: 'Back + biceps', region: 'upper', rotation_order: null, exercises: [{ exercise: 'Barbell row', scheme: 'straight', sets: '4x8' }] })
+    assert.deepEqual(routine.exercises[0].ranges.length, 4)
+    await assert.rejects(call('add_routine', { name: 'Bad', exercises: [{ exercise: 'Nope', sets: '3x5' }] }), /No exercise/)
+    await call('add_food', { name: 'Spinach pasta', nutrients: { kcal: 200, protein: 7, iron: 2 }, unit: 'cup cooked', aisle: 'grains' })
+    const recipe = await call('add_recipe', { name: 'Spinach pasta bowl', slot: 'dinner', prep: 'batch', ingredients: [{ food: 'Spinach pasta', servings: 2 }, { food: 'Olive oil', servings: 1 }] })
+    assert.equal(recipe.status, 'mine')
+    assert.ok(recipe.perPortion.kcal > 500)
+    await call('add_food', { name: 'Sweet potato', nutrients: { kcal: 115 } })
+    await assert.rejects(call('add_recipe', { name: 'SP', slot: 'lunch', ingredients: [{ food: 'Sweet potato', servings: 1 }] }), /Allergy/)
+    const ex = await call('log_meal_exception', { slot: 'lunch', description: 'fast food' })
+    assert.equal(ex.nutrients.kcal, 1000)
+    const skipped = await call('log_workout', { status: 'skipped' })
+    assert.equal(skipped.kind, 'skipped')
+    const cleared = await call('log_workout', { clear: true })
+    assert.notEqual(cleared.kind, 'skipped')
+    const w = await call('log_weigh_in', { lb: 135.4 })
+    assert.equal(w.weighIn.lb, 135.4)
+    const week = await call('get_health_week')
+    assert.ok(Array.isArray(week.nutrients.rows) && week.nutrients.rows.length > 10)
+    assert.ok(week.grocery.aisles.length > 0)
+    assert.ok(week.prep.containers.length > 0)
+    const settings = await call('update_health_settings', { patch: { age: 33, bogus: 1 } })
+    assert.equal(settings.age, 33)
+    const attached = await call('attach_grocery_list')
+    assert.equal(attached.groceryTaskId, null, 'no Grocery shopping task in this DB')
+  }
   // Repository rules surface as tool errors
   await assert.rejects(call('create_task', { title: 'Bad', parent_id: vision.id, level: 'task' }), /must be a project/)
   await assert.rejects(call('move_task', { id: task.id, new_parent_id: project.id }), /only be moved under a milestone/)
