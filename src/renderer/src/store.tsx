@@ -85,6 +85,10 @@ export interface ForgeData {
   removeWatchChannel: (channelId: string) => Promise<void>
   setWatchHideShorts: (channelId: string, hide: boolean) => Promise<void>
   checkWatchFeeds: (opts?: { quiet?: boolean }) => Promise<void>
+  /** "Pull recent videos" (Forge #210): the channel's videos from the last N hours (the setting) */
+  pullWatchRecent: (channelId: string) => Promise<void>
+  /** "Recent videos on add" in hours (0 = start empty); false if refused (the error is shown) */
+  setWatchBackfillHours: (hours: number) => Promise<boolean>
   /** Configured calendar feeds (secret addresses are never sent to the renderer) */
   calendars: CalendarSource[]
   /** Calendar occurrences for today and tomorrow (read-only) */
@@ -495,9 +499,27 @@ export function useForgeData(): ForgeData {
     markUnwatched,
     addWatchChannel: async (input, hideShorts) => {
       const ch = await run(() => api.addWatchChannel(input, hideShorts))
-      if (ch) notify({ kind: 'info', text: `Following ${ch.title}. New videos from now on will show up here.` })
+      if (ch) {
+        const recent = ch.unwatchedCount
+        notify({
+          kind: 'info',
+          text: `Following ${ch.title}.${recent ? ` Added ${recent} recent video${recent === 1 ? '' : 's'};` : ''} New videos will show up here.`
+        })
+      }
       return ch !== null
     },
+    pullWatchRecent: async (channelId) => {
+      const r = await run(() => api.pullWatchRecent(channelId))
+      if (r) {
+        notify({
+          kind: 'info',
+          text: r.added
+            ? `Added ${r.added} recent video${r.added === 1 ? '' : 's'} from ${r.title}`
+            : `No recent videos from ${r.title} to add`
+        })
+      }
+    },
+    setWatchBackfillHours: async (hours) => (await run(() => api.setWatchBackfillHours(hours))) !== null,
     removeWatchChannel: async (channelId) => void (await run(() => api.removeWatchChannel(channelId))),
     setWatchHideShorts: async (channelId, hide) => void (await run(() => api.setWatchHideShorts(channelId, hide))),
     checkWatchFeeds,

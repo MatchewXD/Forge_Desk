@@ -450,6 +450,13 @@ export function isBlockedAssetPath(p: string): boolean {
 export const WATCH_RECENT_LIMIT = 20
 /** How often the app re-checks the feeds while it's open. */
 export const WATCH_CHECK_INTERVAL_MINUTES = 45
+/**
+ * Adding a channel also lists its videos from the last this-many hours (Forge #210; a setting,
+ * 0 = start empty). "Pull recent videos" uses it as its default too.
+ */
+export const DEFAULT_WATCH_BACKFILL_HOURS = 48
+/** Upper bound for the backfill window (two weeks). */
+export const WATCH_BACKFILL_MAX_HOURS = 336
 
 /** A followed YouTube channel. */
 export interface WatchChannel {
@@ -532,6 +539,18 @@ export interface WatchList {
   recentlyRead: WatchVideo[]
   channels: WatchChannel[]
   summaries: WatchSummaryStats
+  /** Hours of recent videos a newly added channel brings along (setting; DEFAULT_WATCH_BACKFILL_HOURS) */
+  backfillHours: number
+}
+
+/** Result of pulling a channel's recent videos ("Pull recent videos" / backfill_watch_channel). */
+export interface WatchBackfillResult {
+  channelId: string
+  title: string
+  /** Videos published after this went on the list (ISO) */
+  since: string
+  /** Videos that went on the list (Watch List or, for a Summarize channel, the Read list) */
+  added: number
 }
 
 export interface AddWatchChannelInput {

@@ -33,6 +33,8 @@ const api: ForgeApi = {
   removeWatchChannel: (channelId) => call(CHANNELS.removeWatchChannel, channelId),
   setWatchHideShorts: (channelId, hide) => call(CHANNELS.setWatchHideShorts, channelId, hide),
   checkWatchFeeds: () => call(CHANNELS.checkWatchFeeds),
+  pullWatchRecent: (channelId, hours) => call(CHANNELS.pullWatchRecent, channelId, hours),
+  setWatchBackfillHours: (hours) => call(CHANNELS.setWatchBackfillHours, hours),
   email: {
     list: () => call(CHANNELS.emailList),
     get: (id) => call(CHANNELS.emailGet, id),

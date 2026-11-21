@@ -2114,6 +2114,12 @@ input[type='date']::-webkit-calendar-picker-indicator {
   margin: 8px 0 0;
   font-size: 12px;
 }
+.watch-backfill-hours {
+  margin-top: 10px;
+}
+.watch-backfill-hours input {
+  width: 64px;
+}
 
 /* ---------- calendar (read-only events; deliberately unlike task rows) ---------- */
 
