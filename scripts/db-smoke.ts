@@ -46,7 +46,15 @@ import {
 import { buildTimeline, startOfWeek, timelineEventRange, type TimelineEntry } from '../src/shared/db/timeline.ts'
 import type { CalendarEvent } from '../src/shared/db/model.ts'
 import { moreHasAlert, movePinned, parseNavPrefs, resolveNav, setPinned, type NavPageDef } from '../src/shared/db/nav.ts'
-import { buildUpNextSuggestions, expandedToMilestones, filterTree, upNextBranchIds } from '../src/shared/db/up-next.ts'
+import {
+  TASKS_START_COLLAPSED_DEFAULT,
+  buildUpNextSuggestions,
+  expandedToMilestones,
+  filterTree,
+  initialTasksExpanded,
+  shouldAutoExpandFirstRun,
+  upNextBranchIds
+} from '../src/shared/db/up-next.ts'
 import { recapDayLabel, recapToMarkdown, recapWeekLabel } from '../src/shared/db/recap.ts'
 
 const dir = mkdtempSync(join(tmpdir(), 'forge-desk-'))
@@ -1216,6 +1224,17 @@ try {
       assert.deepEqual(filtered[0].children[0].children[0].children.map((n) => n.title), ['Late'])
       assert.equal(upNextBranchIds(tree, [123456]).size, 0)
       assert.deepEqual([...expandedToMilestones(tree)].sort((x, y) => x - y), [v.id, p.id])
+
+      // Tasks page starts collapsed (Forge #208): on by default; on ignores the saved expand state,
+      // off restores it (#176) and keeps the first-run "open visions + projects".
+      assert.equal(TASKS_START_COLLAPSED_DEFAULT, true)
+      assert.equal(initialTasksExpanded(true, [v.id, p.id]).size, 0, 'starts collapsed: nothing open')
+      assert.deepEqual([...initialTasksExpanded(false, [v.id, p.id])], [v.id, p.id], 'off: saved state is used')
+      assert.equal(initialTasksExpanded(false, null).size, 0)
+      assert.deepEqual([...initialTasksExpanded(false, [v.id, 'x', null])], [v.id], 'bad saved entries dropped')
+      assert.equal(shouldAutoExpandFirstRun(true, 0), false, 'starts collapsed: no first-run auto-expand')
+      assert.equal(shouldAutoExpandFirstRun(false, 0), true)
+      assert.equal(shouldAutoExpandFirstRun(false, 2), false)
     } finally {
       udb.close()
     }
