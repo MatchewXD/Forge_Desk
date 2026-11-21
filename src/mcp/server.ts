@@ -1019,7 +1019,9 @@ if (getMoneyAiAccess(db)) {
       description:
         "Read-only summary of the user's personal finances from Forge Desk: account balances, cash total, " +
         'spending this week, this month by category (with budgets), loans (owed, next payment, deferred) and ' +
-        'the number of uncategorized transactions. No individual transactions. Nothing can be changed.',
+        'the number of uncategorized transactions, plus subscriptions & recurring payments (per month / per year, ' +
+        'share of income, each one with amount, frequency, next charge and category, and alerts). ' +
+        'No individual transactions. Nothing can be changed.',
       inputSchema: {},
       annotations: { readOnlyHint: true }
     },

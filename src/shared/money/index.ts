@@ -19,4 +19,18 @@ export {
 } from './simplefin.ts'
 export { parseBankCsv, parseCsv, parseCsvDate, CsvError, type ParsedCsv, type CsvRow } from './csv.ts'
 export { defaultMoneyPath, encryptBlob, decryptBlob, readSnapshot, writeSnapshot, MoneyCryptoError, type MoneySnapshot } from './store.ts'
+export {
+  addDays,
+  addMonths,
+  belongsTo,
+  classifyGaps,
+  daysBetween,
+  detectRecurring,
+  nextCharge,
+  rollForward,
+  similarAmount,
+  suggestCategory,
+  FREQUENCY_RULES,
+  type ChargeInput
+} from './recurring.ts'
 export { getMoneyAiAccess, setMoneyAiAccess, moneySummaryForAi, MONEY_AI_ACCESS_KEY } from './ai-access.ts'

@@ -6,9 +6,17 @@ import {
   ACCOUNT_KINDS,
   CATEGORY_KINDS,
   DEFAULT_CATEGORIES,
+  DEFERRED_NOTE_DEFAULT,
   INCOME_THRESHOLD_CENTS,
   RULE_MATCHES,
+  SUB_FREQUENCIES,
+  SUB_FREQUENCY_LABEL,
+  UPCOMING_ALERT_DAYS,
+  cleanCancelUrl,
+  merchantKey,
+  monthlyCost,
   normalizeSource,
+  yearlyCost,
   weekStart,
   type AccountKind,
   type CategoryKind,
@@ -28,15 +36,33 @@ import {
   type SortGroup,
   type SortUndo,
   type SpendingRow,
+  type SubFrequency,
+  type Subscription,
+  type SubscriptionAlert,
+  type SubscriptionGroup,
+  type SubscriptionInput,
+  type SubscriptionSuggestion,
+  type SubscriptionsOverview,
   type TransactionPage,
   type TransactionQuery,
-  type UpdateAccountInput
+  type UpdateAccountInput,
+  type UpdateSubscriptionInput
 } from './model.ts'
+import {
+  FREQUENCY_RULES,
+  addDays,
+  belongsTo,
+  detectRecurring,
+  nextCharge,
+  rollForward,
+  type ChargeInput
+} from './recurring.ts'
 import type { ParsedCsv } from './csv.ts'
 import type { SfinAccount } from './simplefin.ts'
 import type { MoneySnapshot } from './store.ts'
 
-export const MONEY_SCHEMA_VERSION = 1
+/** 2 = subscriptions tables (Forge #212). An older Forge Desk refuses a newer file instead of dropping tables. */
+export const MONEY_SCHEMA_VERSION = 2
 
 export class MoneyError extends Error {}
 
@@ -94,9 +120,32 @@ CREATE TABLE rules (
   created_at TEXT NOT NULL,
   UNIQUE (match, pattern)
 );
+CREATE TABLE subscriptions (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL,
+  amount_cents INTEGER NOT NULL,
+  frequency TEXT NOT NULL,
+  next_date TEXT,
+  account_id INTEGER REFERENCES accounts(id) ON DELETE SET NULL,
+  account_label TEXT,
+  category TEXT NOT NULL DEFAULT 'Other',
+  origin TEXT NOT NULL DEFAULT 'manual',
+  merchant TEXT,
+  match_key TEXT,
+  status TEXT NOT NULL DEFAULT 'active',
+  want_cancel INTEGER NOT NULL DEFAULT 0,
+  cancel_url TEXT,
+  cancel_note TEXT,
+  notes TEXT,
+  cancelled_at TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE TABLE sub_dismissed (key TEXT PRIMARY KEY, name TEXT NOT NULL, dismissed_at TEXT NOT NULL);
+CREATE TABLE sub_alert_acks (id TEXT PRIMARY KEY, acked_at TEXT NOT NULL);
 `
 /** Load order (parents first) */
-const TABLES = ['meta', 'accounts', 'categories', 'transactions', 'rules'] as const
+const TABLES = ['meta', 'accounts', 'categories', 'transactions', 'rules', 'subscriptions', 'sub_dismissed', 'sub_alert_acks'] as const
 
 type Row = Record<string, unknown>
 
@@ -872,4 +921,427 @@ export class MoneyRepository {
     const ws = weekStart(today)
     return { available: true, weekStart: ws, spentThisWeekCents: this.spentBetween(ws, today), uncategorized: this.uncategorizedCount() }
   }
+
+  // ---------- subscriptions & recurring payments (Forge #212) ----------
+
+  /**
+   * Outflows that can be recurring charges: the last ~13 months on visible, personal, non-loan
+   * accounts, uncategorized or in a spending category (transfers, e.g. the checking-side loan
+   * payment, and income never count). Amounts are positive (money out).
+   */
+  private recurringCharges(today: string): ChargeInput[] {
+    const rows = this.db
+      .prepare(
+        `SELECT t.id, t.posted_date, t.amount_cents, t.description, t.payee, t.account_id, a.name AS account_name, c.name AS category_name
+         FROM transactions t JOIN accounts a ON a.id = t.account_id LEFT JOIN categories c ON c.id = t.category_id
+         WHERE t.amount_cents < 0 AND a.kind <> 'loan' AND a.hidden = 0 AND a.ledger = 'personal'
+           AND (c.kind IS NULL OR c.kind = 'expense') AND t.posted_date >= ? AND t.posted_date <= ?`
+      )
+      .all(addDays(today, -400), today) as Row[]
+    return rows.map((r) => ({
+      id: String(r.id),
+      date: String(r.posted_date),
+      amountCents: -Number(r.amount_cents),
+      description: String(r.description),
+      payee: (r.payee as string | null) ?? null,
+      accountId: Number(r.account_id),
+      accountName: String(r.account_name),
+      categoryName: (r.category_name as string | null) ?? null
+    }))
+  }
+
+  /** Latest transaction date per account: how far the bank data reaches (for "stopped charging"). */
+  private latestDates(): Map<number, string> {
+    const rows = this.db.prepare('SELECT account_id, MAX(posted_date) AS d FROM transactions GROUP BY account_id').all() as {
+      account_id: number
+      d: string
+    }[]
+    return new Map(rows.map((r) => [Number(r.account_id), String(r.d)]))
+  }
+
+  private buildSubscription(r: Row, charges: ChargeInput[], accounts: Map<number, MoneyAccount>, latest: Map<number, string>, today: string): Subscription {
+    const frequency = r.frequency as SubFrequency
+    const stored = Number(r.amount_cents)
+    const merchant = (r.merchant as string | null) ?? null
+    const status = r.status === 'cancelled' ? 'cancelled' : 'active'
+    const linked = charges
+      .filter((c) => belongsTo({ merchant, amountCents: stored }, c))
+      .sort((a, b) => b.date.localeCompare(a.date) || b.id.localeCompare(a.id))
+    let amountCents = stored
+    let nextDate: string | null = null
+    let stopped = false
+    if (linked.length) {
+      amountCents = linked[0].amountCents
+      const expected = nextCharge(linked[0].date, frequency)
+      const graceEnd = addDays(expected, FREQUENCY_RULES[frequency].graceDays)
+      const dataUntil = latest.get(linked[0].accountId) ?? ''
+      stopped = status === 'active' && today > graceEnd && dataUntil > graceEnd
+      nextDate = expected
+    } else if (r.next_date) {
+      nextDate = rollForward(String(r.next_date), frequency, today)
+    }
+    const accountId = r.account_id == null ? null : Number(r.account_id)
+    const accountLabel = (r.account_label as string | null) ?? null
+    return {
+      key: `sub:${r.id}`,
+      id: Number(r.id),
+      origin: r.origin === 'detected' ? 'detected' : 'manual',
+      name: String(r.name),
+      amountCents,
+      frequency,
+      nextDate: status === 'cancelled' ? null : nextDate,
+      accountId,
+      accountName: (accountId != null ? accounts.get(accountId)?.name : null) ?? accountLabel ?? linked[0]?.accountName ?? null,
+      accountLabel,
+      category: String(r.category),
+      status,
+      wantCancel: Boolean(r.want_cancel),
+      cancelUrl: (r.cancel_url as string | null) ?? null,
+      cancelNote: (r.cancel_note as string | null) ?? null,
+      notes: (r.notes as string | null) ?? null,
+      merchant,
+      charges: linked.slice(0, 12).map((c) => ({ date: c.date, amountCents: c.amountCents, description: c.description })),
+      monthlyCents: monthlyCost(amountCents, frequency),
+      yearlyCents: yearlyCost(amountCents, frequency),
+      excluded: false,
+      excludedReason: null,
+      stopped,
+      cancelledAt: (r.cancelled_at as string | null) ?? null,
+      createdAt: String(r.created_at)
+    }
+  }
+
+  /** Loan accounts as recurring payments (the BECU car loan). Deferred loans are listed but never counted. */
+  private loanSubscriptions(today: string): Subscription[] {
+    const out: Subscription[] = []
+    for (const l of this.loanSummaries(today)) {
+      const a = l.account
+      const amount = l.nextPayment?.amountCents ?? a.paymentCents ?? 0
+      if (!a.deferred && !l.nextPayment) continue
+      out.push({
+        key: `loan:${a.id}`,
+        id: null,
+        origin: 'loan',
+        name: a.name,
+        amountCents: amount,
+        frequency: 'monthly',
+        nextDate: a.deferred ? null : (l.nextPayment?.date ?? null),
+        accountId: a.id,
+        accountName: a.org ? `${a.org} · ${a.name}` : a.name,
+        accountLabel: null,
+        category: 'Loans',
+        status: 'active',
+        wantCancel: false,
+        cancelUrl: null,
+        cancelNote: null,
+        notes: null,
+        merchant: null,
+        charges: l.payments.slice(0, 12).map((p) => ({ date: p.date, amountCents: p.amountCents, description: p.description })),
+        monthlyCents: a.deferred ? 0 : amount,
+        yearlyCents: a.deferred ? 0 : amount * 12,
+        excluded: a.deferred,
+        excludedReason: a.deferred ? (a.deferredNote ?? DEFERRED_NOTE_DEFAULT) : null,
+        stopped: false,
+        cancelledAt: null,
+        createdAt: null
+      })
+    }
+    return out
+  }
+
+  /** Average monthly income over the last 3 full months (Income categories), null if none. */
+  private monthlyIncome(today: string): number | null {
+    const firstOfMonth = `${today.slice(0, 7)}-01`
+    const from = addMonths(firstOfMonth, -3)
+    const to = addDays(firstOfMonth, -1)
+    const r = this.db
+      .prepare(
+        `SELECT COALESCE(SUM(t.amount_cents), 0) AS n FROM transactions t JOIN accounts a ON a.id = t.account_id
+         JOIN categories c ON c.id = t.category_id
+         WHERE c.kind = 'income' AND t.amount_cents > 0 AND a.hidden = 0 AND a.ledger = 'personal' AND t.posted_date BETWEEN ? AND ?`
+      )
+      .get(from, to) as { n: number }
+    return r.n > 0 ? Math.round(r.n / 3) : null
+  }
+
+  /** Everything the Subscriptions tab shows. Read-only (works on the MCP server's read-only copy). */
+  subscriptionsOverview(today: string = this.today()): SubscriptionsOverview {
+    const charges = this.recurringCharges(today)
+    const accounts = new Map(this.listAccounts().map((a) => [a.id, a]))
+    const latest = this.latestDates()
+    const rows = this.db.prepare('SELECT * FROM subscriptions ORDER BY name COLLATE NOCASE, id').all() as Row[]
+    const stored = rows.map((r) => this.buildSubscription(r, charges, accounts, latest, today))
+    const loans = this.loanSubscriptions(today)
+    const active = [...stored.filter((s) => s.status === 'active'), ...loans].sort(
+      (a, b) => Number(a.excluded) - Number(b.excluded) || (a.nextDate ?? '9999').localeCompare(b.nextDate ?? '9999') || a.name.localeCompare(b.name)
+    )
+    const cancelled = stored.filter((s) => s.status === 'cancelled')
+
+    const dismissed = (this.db.prepare('SELECT key, name, dismissed_at FROM sub_dismissed ORDER BY dismissed_at DESC').all() as Row[]).map((r) => ({
+      key: String(r.key),
+      name: String(r.name),
+      dismissedAt: String(r.dismissed_at)
+    }))
+    const dismissedKeys = new Set(dismissed.map((d) => d.key))
+    const matchKeys = new Set(rows.map((r) => r.match_key as string | null).filter(Boolean))
+    const loanAmounts = loans.filter((l) => !l.excluded && l.amountCents > 0).map((l) => l.amountCents)
+    const suggestions = detectRecurring(charges, today).filter(
+      (s) =>
+        !dismissedKeys.has(s.key) &&
+        !matchKeys.has(s.key) &&
+        !stored.some((sub) => sub.merchant === s.merchant && belongsTo(sub, { description: s.merchant, amountCents: s.amountCents })) &&
+        // The checking-side payment of a loan that's already listed from the loan account.
+        !(s.frequency === 'monthly' && loanAmounts.some((a) => Math.abs(a - s.amountCents) <= a * 0.05))
+    )
+
+    const counted = active.filter((s) => !s.excluded)
+    const monthly = counted.reduce((sum, s) => sum + s.monthlyCents, 0)
+    const income = this.monthlyIncome(today)
+    const group = (keyOf: (s: Subscription) => string): SubscriptionGroup[] => {
+      const m = new Map<string, SubscriptionGroup>()
+      for (const s of counted) {
+        const k = keyOf(s)
+        const g = m.get(k) ?? { name: k, count: 0, monthlyCents: 0 }
+        g.count++
+        g.monthlyCents += s.monthlyCents
+        m.set(k, g)
+      }
+      return [...m.values()]
+        .map((g) => ({ ...g, monthlyCents: Math.round(g.monthlyCents) }))
+        .sort((a, b) => b.monthlyCents - a.monthlyCents || a.name.localeCompare(b.name))
+    }
+
+    return {
+      today,
+      active,
+      cancelled,
+      suggestions,
+      alerts: this.buildAlerts(active, suggestions, today),
+      totals: {
+        count: counted.length,
+        monthlyCents: Math.round(monthly),
+        yearlyCents: Math.round(monthly * 12),
+        monthlyIncomeCents: income,
+        shareOfIncome: income ? monthly / income : null
+      },
+      byCategory: group((s) => s.category || 'Other'),
+      byAccount: group((s) => s.accountName ?? 'No account'),
+      dismissed
+    }
+  }
+
+  private buildAlerts(active: Subscription[], suggestions: SubscriptionSuggestion[], today: string): SubscriptionAlert[] {
+    const acked = new Set((this.db.prepare('SELECT id FROM sub_alert_acks').all() as { id: string }[]).map((r) => r.id))
+    const soon = addDays(today, UPCOMING_ALERT_DAYS)
+    const upcoming: SubscriptionAlert[] = []
+    const other: SubscriptionAlert[] = []
+    const day = (d: string): string => {
+      const [y, m, dd] = d.split('-').map(Number)
+      return new Date(y, m - 1, dd).toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric' })
+    }
+    for (const s of active) {
+      if (s.excluded) continue
+      if (s.nextDate && !s.stopped && s.nextDate >= today && s.nextDate <= soon) {
+        const inDays = daysBetween(today, s.nextDate)
+        upcoming.push({
+          id: `upcoming:${s.key}:${s.nextDate}`,
+          kind: 'upcoming',
+          targetKey: s.key,
+          name: s.name,
+          text: `Charges ${inDays === 0 ? 'today' : inDays === 1 ? 'tomorrow' : `in ${inDays} days`} (${day(s.nextDate)})${s.accountName ? ` · ${s.accountName}` : ''}`,
+          date: s.nextDate,
+          amountCents: s.amountCents,
+          previousAmountCents: null
+        })
+      }
+      const [last, prev] = s.charges
+      if (s.origin !== 'loan' && last && prev && last.amountCents - prev.amountCents >= Math.max(50, prev.amountCents * 0.01)) {
+        if (addDays(last.date, 35) >= today) {
+          other.push({
+            id: `price:${s.key}:${last.date}`,
+            kind: 'price',
+            targetKey: s.key,
+            name: s.name,
+            text: `Price went up on ${day(last.date)}`,
+            date: last.date,
+            amountCents: last.amountCents,
+            previousAmountCents: prev.amountCents
+          })
+        }
+      }
+      if (s.stopped && last && s.nextDate) {
+        other.push({
+          id: `stopped:${s.key}:${s.nextDate}`,
+          kind: 'stopped',
+          targetKey: s.key,
+          name: s.name,
+          text: `No charge since ${day(last.date)} (expected around ${day(s.nextDate)}). Cancelled?`,
+          date: s.nextDate,
+          amountCents: s.amountCents,
+          previousAmountCents: null
+        })
+      }
+    }
+    for (const g of suggestions) {
+      other.push({
+        id: `new:${g.key}`,
+        kind: 'new',
+        targetKey: g.key,
+        name: g.name,
+        text: `New recurring charge: ${SUB_FREQUENCY_LABEL[g.frequency].toLowerCase()}, ${g.count} charges since ${day(g.firstDate)}`,
+        date: g.lastDate,
+        amountCents: g.amountCents,
+        previousAmountCents: null
+      })
+    }
+    upcoming.sort((a, b) => (a.date ?? '').localeCompare(b.date ?? ''))
+    return [...upcoming, ...other].filter((a) => a.kind === 'new' || !acked.has(a.id))
+  }
+
+  /** Alerts only (the Today screen). */
+  subscriptionAlerts(today: string = this.today()): SubscriptionAlert[] {
+    return this.subscriptionsOverview(today).alerts
+  }
+
+  private getSubscriptionRow(id: number): Row {
+    const r = this.db.prepare('SELECT * FROM subscriptions WHERE id = ?').get(id) as Row | undefined
+    if (!r) throw new MoneyError(`No subscription ${id}`)
+    return r
+  }
+
+  getSubscription(id: number): Subscription {
+    this.getSubscriptionRow(id)
+    const s = this.subscriptionsOverview()
+    const found = [...s.active, ...s.cancelled].find((x) => x.id === id)
+    if (!found) throw new MoneyError(`No subscription ${id}`)
+    return found
+  }
+
+  /** Validated column values for a subscription insert/update (only the fields given). */
+  private subscriptionFields(input: Partial<SubscriptionInput>, isNew: boolean): Record<string, string | number | null> {
+    const f: Record<string, string | number | null> = {}
+    if (input.name !== undefined || isNew) {
+      const name = input.name?.trim()
+      if (!name) throw new MoneyError('Give the subscription a name')
+      f.name = name
+    }
+    if (input.amountCents !== undefined || isNew) {
+      const a = input.amountCents
+      if (a == null || !Number.isInteger(a) || a <= 0) throw new MoneyError('Enter what one charge costs (more than $0)')
+      f.amount_cents = a
+    }
+    if (input.frequency !== undefined || isNew) {
+      if (!input.frequency || !SUB_FREQUENCIES.includes(input.frequency)) throw new MoneyError(`Unknown frequency: ${input.frequency}`)
+      f.frequency = input.frequency
+    }
+    if (input.nextDate !== undefined) {
+      if (input.nextDate && !/^\d{4}-\d{2}-\d{2}$/.test(input.nextDate)) throw new MoneyError('Next charge must be a date')
+      f.next_date = input.nextDate || null
+    }
+    if (input.accountId !== undefined) {
+      if (input.accountId != null) this.getAccount(input.accountId)
+      f.account_id = input.accountId ?? null
+    }
+    if (input.accountLabel !== undefined) f.account_label = input.accountLabel?.trim() || null
+    if (input.category !== undefined || isNew) f.category = input.category?.trim() || 'Other'
+    if (input.notes !== undefined) f.notes = input.notes?.trim() || null
+    if (input.cancelNote !== undefined) f.cancel_note = input.cancelNote?.trim() || null
+    if (input.cancelUrl !== undefined) {
+      const url = cleanCancelUrl(input.cancelUrl)
+      if (input.cancelUrl?.trim() && !url) throw new MoneyError('The cancel link must be a web address (https://…)')
+      f.cancel_url = url
+    }
+    if (input.merchant !== undefined) f.merchant = input.merchant?.trim() ? merchantKey(input.merchant) : null
+    return f
+  }
+
+  /** Add a subscription by hand. Its bank charges are matched by the name (or `merchant`) once they show up. */
+  addSubscription(input: SubscriptionInput): Subscription {
+    const f = this.subscriptionFields(input, true)
+    if (f.merchant === undefined || f.merchant === null) f.merchant = merchantKey(String(f.name))
+    const now = this.iso()
+    const all = { ...f, origin: 'manual', created_at: now, updated_at: now }
+    const id = this.write(
+      () =>
+        this.db
+          .prepare(`INSERT INTO subscriptions (${Object.keys(all).join(', ')}) VALUES (${Object.keys(all).map(() => '?').join(', ')})`)
+          .run(...Object.values(all)).lastInsertRowid
+    )
+    return this.getSubscription(Number(id))
+  }
+
+  updateSubscription(id: number, patch: UpdateSubscriptionInput): Subscription {
+    const row = this.getSubscriptionRow(id)
+    const f = this.subscriptionFields(patch, false)
+    if (patch.wantCancel !== undefined) f.want_cancel = patch.wantCancel ? 1 : 0
+    if (patch.status !== undefined) {
+      if (patch.status !== 'active' && patch.status !== 'cancelled') throw new MoneyError(`Unknown status: ${patch.status}`)
+      f.status = patch.status
+      if (patch.status !== row.status) f.cancelled_at = patch.status === 'cancelled' ? this.iso() : null
+      if (patch.status === 'cancelled') f.want_cancel = 0
+    }
+    if (!Object.keys(f).length) return this.getSubscription(id)
+    f.updated_at = this.iso()
+    this.write(() =>
+      this.db.prepare(`UPDATE subscriptions SET ${Object.keys(f).map((k) => `${k} = ?`).join(', ')} WHERE id = ?`).run(...Object.values(f), id)
+    )
+    return this.getSubscription(id)
+  }
+
+  deleteSubscription(id: number): void {
+    this.getSubscriptionRow(id)
+    this.write(() => this.db.prepare('DELETE FROM subscriptions WHERE id = ?').run(id))
+  }
+
+  /** "Yes, that's a subscription": store a suggestion (optionally with Matt's edits). */
+  confirmSuggestion(key: string, overrides: Partial<SubscriptionInput> = {}): Subscription {
+    const s = this.subscriptionsOverview().suggestions.find((x) => x.key === key)
+    if (!s) throw new MoneyError('That suggestion is no longer there')
+    const f = this.subscriptionFields(
+      {
+        name: s.name,
+        amountCents: s.amountCents,
+        frequency: s.frequency,
+        nextDate: s.nextDate,
+        accountId: s.accountId,
+        category: s.category,
+        ...overrides
+      },
+      true
+    )
+    const now = this.iso()
+    const all = { ...f, merchant: s.merchant, match_key: s.key, origin: 'detected', created_at: now, updated_at: now }
+    const id = this.write(
+      () =>
+        this.db
+          .prepare(`INSERT INTO subscriptions (${Object.keys(all).join(', ')}) VALUES (${Object.keys(all).map(() => '?').join(', ')})`)
+          .run(...Object.values(all)).lastInsertRowid
+    )
+    return this.getSubscription(Number(id))
+  }
+
+  /** "Not a subscription": hide this suggestion for good (remembered by its key). */
+  dismissSuggestion(key: string): void {
+    if (!key) throw new MoneyError('No suggestion given')
+    const s = this.subscriptionsOverview().suggestions.find((x) => x.key === key)
+    this.write(() =>
+      this.db
+        .prepare('INSERT INTO sub_dismissed (key, name, dismissed_at) VALUES (?, ?, ?) ON CONFLICT(key) DO NOTHING')
+        .run(key, s?.name ?? key.split('|')[0], this.iso())
+    )
+  }
+
+  /** Undo a dismissal (it is suggested again if it still looks recurring). */
+  restoreSuggestion(key: string): void {
+    this.write(() => this.db.prepare('DELETE FROM sub_dismissed WHERE key = ?').run(key))
+  }
+
+  /** "Got it" on an alert (upcoming / price / stopped). New-charge alerts go away by confirming or dismissing. */
+  ackSubscriptionAlert(id: string): void {
+    if (!id || id.startsWith('new:')) throw new MoneyError('Confirm or dismiss a new recurring charge instead')
+    this.write(() =>
+      this.db.prepare('INSERT INTO sub_alert_acks (id, acked_at) VALUES (?, ?) ON CONFLICT(id) DO NOTHING').run(id, this.iso())
+    )
+  }
 }
+

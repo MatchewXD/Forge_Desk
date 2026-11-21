@@ -1,6 +1,6 @@
 // Shared Money UI helpers: the Today "Money check" data, and privacy-blurred amounts.
 import { useCallback, useEffect, useState } from 'react'
-import { formatCents, type MoneyCheck } from '@shared/money/model.ts'
+import { formatCents, type MoneyCheck, type SubscriptionAlert } from '@shared/money/model.ts'
 import { loadPref, savePref } from './lib'
 
 const api = window.forge
@@ -84,6 +84,29 @@ export function useMoneyCheck(): MoneyCheck | null {
     }
   }, [])
   return check
+}
+
+/** Subscription alerts for the Today screen (Forge #212): upcoming charges, price rises, stopped, new. */
+export function useSubscriptionAlerts(): SubscriptionAlert[] {
+  const [alerts, setAlerts] = useState<SubscriptionAlert[]>([])
+  useEffect(() => {
+    let alive = true
+    const load = (): void => {
+      api.money
+        .subscriptionAlerts()
+        .then((a) => alive && setAlerts(a))
+        .catch(() => {})
+    }
+    load()
+    const off = api.money.onChange(load)
+    const t = setInterval(load, 15 * 60_000) // "in the next 3 days" moves with the clock
+    return () => {
+      alive = false
+      off()
+      clearInterval(t)
+    }
+  }, [])
+  return alerts
 }
 
 export function timeAgo(iso: string | null): string {

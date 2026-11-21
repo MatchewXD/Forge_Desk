@@ -2878,6 +2878,138 @@ input[type='date']::-webkit-calendar-picker-indicator {
   font-size: 12px;
 }
 
+/* ---------- Money › Subscriptions (Forge #212) ---------- */
+.subs-group {
+  width: auto;
+}
+.subs-group-block + .subs-group-block {
+  margin-top: 8px;
+}
+.subs-group-head {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 12px;
+  font-weight: 650;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-2);
+  padding: 6px 0 2px;
+}
+.subs-row .money-account {
+  flex-wrap: wrap;
+}
+.subs-row.excluded .subs-amt,
+.subs-row.cancelled .subs-amt {
+  color: var(--text-2);
+}
+.subs-row.cancelled .subs-name {
+  text-decoration: line-through;
+}
+.subs-name {
+  min-width: 170px;
+  text-align: left;
+  font-weight: 600;
+  color: var(--text);
+}
+.subs-amt {
+  min-width: 110px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.subs-amt .muted {
+  font-weight: 400;
+  margin-left: 2px;
+  font-size: 12px;
+}
+.subs-meta {
+  font-size: 12.5px;
+}
+.subs-push {
+  margin-left: auto;
+}
+.subs-tags {
+  display: flex;
+  gap: 6px;
+}
+.subs-tag {
+  font-size: 11px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  color: var(--text-2);
+}
+.subs-tag.warn {
+  border-color: var(--warning);
+  color: var(--warning);
+}
+.subs-detail {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin: 2px 0 10px 18px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface-2);
+}
+.subs-cancel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--border);
+}
+.subs-cat-input {
+  width: 140px;
+}
+.subs-toggle {
+  text-align: left;
+  font-weight: 600;
+}
+.subs-indent {
+  margin-left: 12px;
+}
+.subs-alert {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  padding: 5px 0;
+  border-top: 1px solid var(--border);
+  cursor: default;
+}
+.money-card .subs-alert:first-of-type,
+.subs-today .subs-alert:first-of-type {
+  border-top: 0;
+}
+.subs-alert-icon {
+  width: 18px;
+  text-align: center;
+  color: var(--text-2);
+}
+.subs-alert.price .subs-alert-icon,
+.subs-alert.stopped .subs-alert-icon {
+  color: var(--warning);
+}
+.subs-alert.new .subs-alert-icon {
+  color: var(--accent);
+}
+.subs-alert-name {
+  font-weight: 600;
+  color: var(--text);
+}
+.subs-alert-amt {
+  font-variant-numeric: tabular-nums;
+}
+.subs-alert-text {
+  font-size: 12.5px;
+}
+.subs-today .toolbar .btn {
+  padding: 2px 10px;
+  font-size: 12px;
+}
+
 /* ---------- Review & Merge ---------- */
 .mono {
   font-family: 'Cascadia Mono', Consolas, monospace;
