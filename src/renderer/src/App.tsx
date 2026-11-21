@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { toLocalDateString } from '@shared/db/dates.ts'
+import { TASKS_START_COLLAPSED_DEFAULT, initialTasksExpanded, shouldAutoExpandFirstRun } from '@shared/db/up-next.ts'
 import { ForgeContext, useForgeData } from './store'
 import { Sidebar, VIEWS, type View } from './components/Sidebar'
 import { TasksView } from './views/TasksView'
@@ -38,7 +39,12 @@ export default function App(): React.JSX.Element {
   const moneyCheck = useMoneyCheck()
   // The Brief is the landing page: the app always opens on it.
   const [view, setView] = useState<View>('brief')
-  const [expanded, setExpandedState] = useState<Set<number>>(() => new Set(loadPref<number[]>('expanded', [])))
+  // Forge #208: with "Tasks page starts collapsed" on (default), every start shows only the visions;
+  // expanding is remembered for the rest of the session. Off, the saved expand state (#176) is used.
+  const [startCollapsed] = useState<boolean>(() => loadPref('tasksStartCollapsed', TASKS_START_COLLAPSED_DEFAULT))
+  const [expanded, setExpandedState] = useState<Set<number>>(() =>
+    initialTasksExpanded(startCollapsed, loadPref<unknown>('expanded', []))
+  )
   const [selectedId, setSelectedId] = useState<number | null>(null)
   const [addTarget, setAddTarget] = useState<AddTarget>(null)
   const firstLoad = useRef(true)
@@ -64,11 +70,11 @@ export default function App(): React.JSX.Element {
     ;(window as unknown as { __forgeTest?: unknown }).__forgeTest = { pages: [...VIEWS], go: navigateTo }
   })
 
-  // First run with no saved expansion: open visions and projects.
+  // First run with no saved expansion (and "starts collapsed" off): open visions and projects.
   useEffect(() => {
     if (!forge.loaded || !firstLoad.current) return
     firstLoad.current = false
-    if (expanded.size === 0 && forge.tree.length > 0) {
+    if (shouldAutoExpandFirstRun(startCollapsed, expanded.size) && forge.tree.length > 0) {
       const s = new Set<number>()
       for (const e of index.values()) if (e.depth <= 1 && e.node.children.length) s.add(e.node.id)
       setExpanded(s)

@@ -1,5 +1,7 @@
 import { useState } from 'react'
 import type { CalendarSource } from '@shared/db/model.ts'
+import { TASKS_START_COLLAPSED_DEFAULT } from '@shared/db/up-next.ts'
+import { loadPref, savePref } from '../lib'
 import { useForge } from '../store'
 import { DayJobSettingsSection } from '../components/DayJob'
 import { MergePolicySettings } from '../components/AutoMerge'
@@ -15,12 +17,35 @@ export function SettingsView(): React.JSX.Element {
           </div>
         </header>
         <div className="today-scroll">
+          <TasksPageSettings />
           <DayJobSettingsSection />
           <CalendarSettings />
           <MergePolicySettings />
         </div>
       </div>
     </div>
+  )
+}
+
+// Forge #208: "Tasks page starts collapsed" (default on). Read once when the app starts.
+function TasksPageSettings(): React.JSX.Element {
+  const [on, setOn] = useState<boolean>(() => loadPref('tasksStartCollapsed', TASKS_START_COLLAPSED_DEFAULT))
+  const change = (v: boolean): void => {
+    setOn(v)
+    savePref('tasksStartCollapsed', v)
+  }
+  return (
+    <section className="today-section settings-section">
+      <h2 className="section-title">Tasks page</h2>
+      <label className="field-inline">
+        <input type="checkbox" checked={on} onChange={(e) => change(e.target.checked)} /> Tasks page starts collapsed
+      </label>
+      <p className="muted settings-intro">
+        On: every time Forge Desk starts, the Tasks tree shows only the visions, with every branch closed; what you
+        open is remembered until you close the app. Off: the tree opens the way you left it last time. Takes effect
+        the next time the app starts.
+      </p>
+    </section>
   )
 }
 

@@ -119,8 +119,29 @@ export function filterTree(roots: TaskNode[], keep: ReadonlySet<number>): TaskNo
     .map((n) => ({ ...n, children: filterTree(n.children, keep) }))
 }
 
+/** Setting "Tasks page starts collapsed" (Forge #208): on unless the user turned it off. */
+export const TASKS_START_COLLAPSED_DEFAULT = true
+
 /**
- * "Collapse all to milestones": the expanded set that opens visions and projects (so milestones are
+ * The Tasks tree's expanded set when the app starts (Forge #208). With "starts collapsed" on, every
+ * branch is closed (only visions show) and the saved expand state is ignored; off, the expand state
+ * remembered from the last session (`forge:expanded`, Forge #176) is used as before.
+ */
+export function initialTasksExpanded(startCollapsed: boolean, saved: unknown): Set<number> {
+  if (startCollapsed || !Array.isArray(saved)) return new Set()
+  return new Set(saved.filter((x): x is number => typeof x === 'number'))
+}
+
+/**
+ * Whether the first load should open visions + projects because nothing is expanded yet: only for a
+ * first run with "starts collapsed" off (with it on, an all-collapsed tree is exactly what's wanted).
+ */
+export function shouldAutoExpandFirstRun(startCollapsed: boolean, expandedCount: number): boolean {
+  return !startCollapsed && expandedCount === 0
+}
+
+/**
+ * "Collapse all to milestones":the expanded set that opens visions and projects (so milestones are
  * visible) and closes everything below.
  */
 export function expandedToMilestones(roots: TaskNode[]): Set<number> {
