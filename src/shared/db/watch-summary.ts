@@ -4,19 +4,31 @@
 import { summaryCost } from './model.ts'
 import type { TranscriptCue } from './watch-youtube.ts'
 
-/** One request to the model: plain text in, JSON matching SUMMARY_SCHEMA out. */
+/**
+ * One request to the model: plain text in, JSON matching `schema` (default SUMMARY_SCHEMA) out.
+ * With `webSearch`, Claude may search the web (Anthropic's server-side web search tool) and the
+ * answer is plain text (`text`, `json` null) with the cited pages in `sources`.
+ */
 export interface SummaryRequest {
   model: string
   system: string
   prompt: string
   maxTokens: number
+  schema?: Record<string, unknown>
+  webSearch?: { maxUses: number }
+  /** Default 'low' */
+  effort?: 'low' | 'medium' | 'high'
 }
 
 export interface SummaryResponse {
-  /** The model's JSON output, already parsed */
+  /** The model's JSON output, already parsed (null for a webSearch request) */
   json: unknown
   inputTokens: number
   outputTokens: number
+  /** webSearch requests: the answer text, the pages it cites, and how many searches ran */
+  text?: string
+  sources?: { title: string; url: string }[]
+  webSearches?: number
 }
 
 /** What went wrong calling the API: auth = bad key (stop everything); rate = try again later. */
@@ -69,6 +81,10 @@ export interface SummaryCall {
   inputTokens: number
   outputTokens: number
   costUsd: number
+  /** What the call was for (default 'summary'); hot-topic calls carry their topic */
+  purpose?: 'summary' | 'topics' | 'research'
+  topicId?: number | null
+  webSearches?: number
 }
 
 /** Max characters of transcript per request (~50K tokens): long videos are chunked. */

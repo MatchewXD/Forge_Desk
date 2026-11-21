@@ -1209,3 +1209,94 @@ export interface WatchSummaryStats {
   /** Videos waiting to be summarized (incl. ones retrying later) */
   pending: number
 }
+
+// ---------- Watch List: "Hot topics" (Forge #200) ----------
+
+/** world = real-world news (politics, economy, tech industry, disasters, laws); fun = memes, drama, game moments. */
+export const WATCH_TOPIC_KINDS = ['world', 'fun'] as const
+export type WatchTopicKind = (typeof WATCH_TOPIC_KINDS)[number]
+/** active = shown when hot; dismissed = "Got it"; muted = never shown again (new videos still join it). */
+export const WATCH_TOPIC_STATUSES = ['active', 'dismissed', 'muted'] as const
+export type WatchTopicStatus = (typeof WATCH_TOPIC_STATUSES)[number]
+export type WatchTopicResearchStatus = 'none' | 'pending' | 'done' | 'failed'
+
+/** Videos published in the last this-many hours are grouped into topics, and count toward "hot". */
+export const WATCH_TOPIC_WINDOW_HOURS = 72
+/** A hot topic stays on the Brief while its newest video is at most this many days old. */
+export const HOT_TOPIC_SHOW_DAYS = 7
+export const DEFAULT_HOT_WORLD_MIN_CHANNELS = 2
+export const DEFAULT_HOT_FUN_MIN_CHANNELS = 3
+export const DEFAULT_HOT_MAX_RESEARCH_PER_DAY = 3
+/** The grouping call always uses the cheapest model. */
+export const HOT_TOPIC_DETECT_MODEL = 'claude-haiku-5-5'
+/** Anthropic web search: $10 per 1,000 searches. */
+export const WEB_SEARCH_COST_USD = 0.01
+/** At most this many web searches per research call. */
+export const HOT_TOPIC_MAX_SEARCHES = 5
+
+export interface HotTopicVideo {
+  videoId: string
+  channelId: string
+  channelTitle: string
+  title: string
+  url: string
+  publishedAt: string
+  status: WatchVideoStatus
+  /** A Summarize channel's video (on the Read list): "Got it" marks it read, not watched */
+  summarized: boolean
+}
+
+export interface HotTopicSource {
+  title: string
+  url: string
+}
+
+export interface HotTopic {
+  id: number
+  title: string
+  /** One or two sentences */
+  gist: string
+  /** null = not classified (grouped without the model: no API key or cap reached) */
+  kind: WatchTopicKind | null
+  status: WatchTopicStatus
+  /** When it became hot (null = not hot) */
+  hotAt: string | null
+  /** Different channels that covered it within WATCH_TOPIC_WINDOW_HOURS */
+  channelCount: number
+  /** Its videos, newest first */
+  videos: HotTopicVideo[]
+  research: {
+    status: WatchTopicResearchStatus
+    /** 150–250 words of Markdown (done only) */
+    briefing: string | null
+    sources: HotTopicSource[]
+    costUsd: number
+    researchedAt: string | null
+    /** Why it isn't researched (yet): failure, no API key, cap reached, daily limit */
+    note: string | null
+  }
+  createdAt: string
+  updatedAt: string
+}
+
+export interface HotTopicSettings {
+  /** Turn detection (and research) off entirely */
+  enabled: boolean
+  /** World/News topics are hot at this many channels (default 2) */
+  worldMinChannels: number
+  /** Fun/Community (and unclassified) topics are hot at this many channels (default 3) */
+  funMinChannels: number
+  /** At most this many topics are researched per local day (default 3) */
+  maxResearchPerDay: number
+}
+
+export interface HotTopicStats {
+  settings: HotTopicSettings
+  /** Topics researched this month and what that cost (incl. the grouping calls) */
+  monthResearched: number
+  monthSpentUsd: number
+  /** Average research cost per topic (this month, else all time), null if none yet */
+  avgCostPerTopicUsd: number | null
+  researchedToday: number
+  lastRunAt: string | null
+}

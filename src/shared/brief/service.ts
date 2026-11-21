@@ -2,7 +2,7 @@
 // last-visit time in app_settings so the app and the MCP server share it.
 import type { DatabaseSync } from 'node:sqlite'
 import { addDays, toLocalDateString } from '../db/dates.ts'
-import type { CalendarEvent, Idea, WeekTime } from '../db/model.ts'
+import type { CalendarEvent, HotTopic, Idea, WeekTime } from '../db/model.ts'
 import type { CountdownStatus } from '../db/countdown.ts'
 import type { EmailList } from '../email/model.ts'
 import type { MoneyCheck } from '../money/model.ts'
@@ -40,6 +40,11 @@ export interface IdeaSourceLike {
   search(q: { limit?: number }): { ideas: Idea[] }
 }
 
+/** Hot topics on the Watch List (Forge #200): shown at the top of the Brief. */
+export interface HotTopicSourceLike {
+  listHot(now: Date): HotTopic[]
+}
+
 export interface BriefServiceOptions {
   tasks: TaskRepository
   watch: WatchRepository
@@ -51,6 +56,7 @@ export interface BriefServiceOptions {
   countdowns?: CountdownSourceLike | null
   time?: TimeSourceLike | null
   ideas?: IdeaSourceLike | null
+  hotTopics?: HotTopicSourceLike | null
   /** Cards to build (default BRIEF_CARDS) */
   providers?: BriefCardProvider[]
   /** Don't hold the Brief up longer than this for the website (default 4 s); its card is skipped instead */
@@ -123,7 +129,13 @@ export class BriefService {
         })
       }
     }
-    return { lastSeenAt, since, generatedAt: now.toISOString(), today, cards }
+    let hotTopics: HotTopic[] = []
+    try {
+      hotTopics = this.opts.hotTopics?.listHot(now) ?? []
+    } catch {
+      /* the topics just don't show */
+    }
+    return { lastSeenAt, since, generatedAt: now.toISOString(), today, hotTopics, cards }
   }
 
   /**

@@ -51,6 +51,27 @@ export {
   type SummaryCall
 } from './watch-summary.ts'
 export { WatchSummarizer, type SummarizerProgress, type SummarizerStop, type SummarizerDeps } from './watch-summarizer.ts'
+export {
+  HotTopicRepository,
+  type TopicCandidate,
+  type TopicContext,
+  type TopicGroup,
+  type ResearchJob
+} from './watch-topics.ts'
+export {
+  HotTopicsRunner,
+  heuristicGroups,
+  parseTopicGroups,
+  buildTopicPrompt,
+  buildResearchPrompt,
+  estimateTopicCost,
+  estimateResearchCost,
+  TOPIC_SCHEMA,
+  TOPIC_BATCH_SIZE,
+  type HotTopicsDeps,
+  type HotTopicsRunResult,
+  type HotTopicsStop
+} from './watch-topic-ai.ts'
 export { WindowsCredentialStore, MemoryKeyStore, DEFAULT_CREDENTIAL_TARGET, type ApiKeyStore } from './watch-keystore.ts'
 // The Anthropic SDK client (watch-anthropic.ts) is deliberately not exported here, so the MCP
 // server never loads the SDK; the app's main process imports it directly.

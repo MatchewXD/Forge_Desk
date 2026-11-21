@@ -44,11 +44,14 @@ import {
   type VideoStatsQuery,
   type VideoUpdateInput,
   WatchSummarizer,
+  HotTopicRepository,
+  HotTopicsRunner,
   WindowsCredentialStore,
   findYtDlp,
   WATCH_CHECK_INTERVAL_MINUTES,
   type ApiKeyStore,
   type WatchChannelMode,
+  type HotTopicSettings,
   type WatchCheckResult,
   type CreateTaskInput,
   type Assignee,
@@ -112,6 +115,8 @@ let brief: BriefService
 let updates: UpdateService
 let lastUpdate: UpdateStatus | null = null
 let summarizer: WatchSummarizer
+let hotTopics: HotTopicRepository
+let hotRunner: HotTopicsRunner
 // The Anthropic API key lives in Windows Credential Manager; it's read once and kept only in this
 // process's memory (undefined = not read yet). It never goes to the renderer, the DB or a log.
 let keyStore: ApiKeyStore
@@ -175,9 +180,22 @@ function pushSummarizer(): void {
   mainWindow?.webContents.send(CHANNELS.dbChanged)
 }
 
-/** Work through due summaries in the background (never awaited by a check or the UI). */
+/**
+ * Work through due summaries in the background (never awaited by a check or the UI), then look for
+ * hot topics with the new summaries (Forge #200; no API call when nothing is new).
+ */
 function runSummaries(): void {
-  summarizer.run().catch((err) => console.error('[watch] summaries failed:', err instanceof Error ? err.message : err))
+  summarizer
+    .run()
+    .catch((err) => console.error('[watch] summaries failed:', err instanceof Error ? err.message : err))
+    .finally(runHotTopics)
+}
+
+function runHotTopics(): void {
+  hotRunner
+    .run()
+    .catch((err) => console.error('[watch] hot topics failed:', err instanceof Error ? err.message : err))
+    .finally(() => mainWindow?.webContents.send(CHANNELS.dbChanged))
 }
 
 function scheduleWatchChecks(): void {
@@ -576,6 +594,26 @@ function registerIpc(dbPath: string): void {
     runSummaries()
     return summarizerStatus()
   })
+  // Hot topics (Forge #200): rules in HotTopicRepository; detection + research in HotTopicsRunner.
+  handle(CHANNELS.dismissHotTopic, (id: number, markVideos: boolean) => changed(hotTopics.dismiss(id, { markVideos })))
+  handle(CHANNELS.muteHotTopic, (id: number) => changed(hotTopics.mute(id)))
+  handle(CHANNELS.restoreHotTopic, (id: number) => {
+    const t = hotTopics.restore(id)
+    runHotTopics()
+    return changed(t)
+  })
+  handle(CHANNELS.retryHotTopicResearch, (id: number) => {
+    const t = hotTopics.retryResearch(id)
+    runHotTopics()
+    return changed(t)
+  })
+  handle(CHANNELS.getHotTopicStats, () => hotTopics.getStats())
+  handle(CHANNELS.setHotTopicSettings, (patch: Partial<HotTopicSettings>) => {
+    hotTopics.setSettings(patch)
+    hotTopics.recomputeHot()
+    runHotTopics()
+    return changed(hotTopics.getStats())
+  })
   // Email: read-only Gmail. Credentials stay in the main process (DPAPI); only the address goes out.
   handle(CHANNELS.emailList, () => email.getList())
   handle(CHANNELS.emailGet, (id: string) => email.getMessage(id))
@@ -711,7 +749,8 @@ app.whenReady().then(() => {
     money,
     countdowns,
     time,
-    ideas
+    ideas,
+    hotTopics: { listHot: (now: Date) => hotTopics.listHot(now) }
   })
   keyStore = new WindowsCredentialStore()
   clockifyKeys = new WindowsCredentialStore(CLOCKIFY_CREDENTIAL_TARGET, 'Clockify API key for the Forge Desk time import')
@@ -723,6 +762,15 @@ app.whenReady().then(() => {
       return key ? new AnthropicSummaryClient(key) : null
     },
     onProgress: pushSummarizer
+  })
+  hotTopics = new HotTopicRepository(db, watch)
+  hotRunner = new HotTopicsRunner({
+    topics: hotTopics,
+    watch,
+    getClient: async () => {
+      const key = await loadApiKey()
+      return key ? new AnthropicSummaryClient(key) : null
+    }
   })
   void findYtDlp().then((r) => (hasYtDlp = r !== null))
   registerIpc(dbPath)

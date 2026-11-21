@@ -4,6 +4,7 @@ import { useForge } from '../store'
 import { loadPref, savePref } from '../lib'
 import { useHideAmounts } from '../money'
 import { UpNextCard, UpNextToggle } from '../components/UpNext'
+import { HotTopicsCard } from '../components/HotTopics'
 
 const api = window.forge
 
@@ -101,9 +102,10 @@ export function BriefView(props: {
           </div>
         </header>
         <div className="brief-scroll">
+          {brief && <HotTopicsCard topics={brief.hotTopics ?? []} />}
           <UpNextCard today={props.today} onOpenTask={props.onOpenTask} onOpenPage={props.onOpenUpNext} />
           {error && <p className="section-empty brief-error">{error}</p>}
-          {brief && brief.cards.length === 0 && (
+          {brief && brief.cards.length === 0 && !brief.hotTopics?.length && (
             <div className="empty">
               <h2>All caught up</h2>
               <p className="muted">Nothing new since your last visit.</p>
