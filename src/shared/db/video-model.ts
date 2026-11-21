@@ -1,4 +1,4 @@
-// Video Stats (Forge #180): types and pure helpers for "time spent vs views" per YouTube video.
+// Video Stats (Forge #180; followed channels Forge #209): types and pure helpers for "time spent vs views" per YouTube video.
 // Renderer-safe: no Node or DB imports.
 
 /** Stats are re-fetched when the last fetch is at least this old (while the app is open). */
@@ -39,6 +39,12 @@ export interface VideoStat {
   thumbnailIdea: string
   notes: string
   createdAt: string
+  /** true = a Short, false = a normal video, null = unknown (Forge #209) */
+  isShort: boolean | null
+  /** 'manual' = added by link, 'channel' = imported from a followed channel */
+  source: 'manual' | 'channel'
+  /** The followed channel this video belongs to (its YouTube channel is followed), else null */
+  followedChannelId: number | null
   // ---- computed ----
   /** Time spent: entries of the linked category plus entries on the linked item and everything under it (no double counting) */
   trackedSeconds: number
@@ -48,7 +54,7 @@ export interface VideoStat {
   likesPer1k: number | null
   /** Whole days since publishing; null before the first fetch */
   daysSincePublish: number | null
-  /** Filter group: the linked category's client, else the channel title, else "Unsorted" */
+  /** Filter group: the followed channel's group, else the linked category's client, else the channel title, else "Unsorted" */
   group: string
   /** For a video with no time linked: the best-matching time category by title */
   suggestion: { categoryId: number; label: string; score: number } | null
@@ -75,10 +81,52 @@ export interface VideoStatsSummary {
   logCorrelation: number | null
 }
 
+/** A YouTube channel followed on Video Stats (Forge #209): all its uploads are tracked. */
+export interface VideoChannel {
+  id: number
+  /** YouTube channel id (UC…) */
+  channelId: string
+  title: string
+  /** Group name set by Matt ('' = the channel title) */
+  groupName: string
+  /** The group its videos are listed under */
+  group: string
+  url: string
+  /** Shorts are hidden from the list, table, chart and summary (still tracked) */
+  hideShorts: boolean
+  addedAt: string
+  /** Last successful uploads check */
+  lastSyncedAt: string | null
+  lastError: string | null
+  videoCount: number
+  shortsCount: number
+}
+
+export interface VideoChannelUpdateInput {
+  hideShorts?: boolean
+  /** '' = use the channel title */
+  groupName?: string
+}
+
+export interface VideoChannelSyncResult {
+  /** Channels checked */
+  checked: number
+  /** New videos added to the list */
+  added: number
+  /** Videos that were already in the list (e.g. added by hand), kept as they are */
+  existing: number
+  /** Per-channel failures ("Title: message") */
+  errors: string[]
+}
+
 export interface VideoStatsList {
   videos: VideoStat[]
   /** Every group (for the filter), sorted */
   groups: string[]
+  /** Followed channels (Forge #209) */
+  channels: VideoChannel[]
+  /** Shorts left out because their channel hides Shorts */
+  hiddenShorts: number
   summary: VideoStatsSummary
   /** Last time a refresh ran (any outcome) */
   lastRefreshAt: string | null
@@ -117,6 +165,8 @@ export interface VideoRefreshResult {
   /** false = nothing was due (and not forced) */
   ran: boolean
 }
+
+export const VIDEO_CHANNEL_GROUP_MAX = 80
 
 const ID_RE = /^[A-Za-z0-9_-]{11}$/
 

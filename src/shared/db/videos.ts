@@ -6,6 +6,7 @@ import type { DatabaseSync } from 'node:sqlite'
 import { toLocalDateString } from './dates.ts'
 import { titleSimilarity, normalizeTitle } from './watch-match.ts'
 import {
+  VIDEO_CHANNEL_GROUP_MAX,
   VIDEO_NO_GROUP,
   VIDEO_NOTE_MAX,
   VIDEO_REFRESH_HOURS,
@@ -16,6 +17,9 @@ import {
   viewsPerHour,
   youTubeWatchUrl,
   type VideoAddResult,
+  type VideoChannel,
+  type VideoChannelSyncResult,
+  type VideoChannelUpdateInput,
   type VideoHistoryPoint,
   type VideoRefreshResult,
   type VideoStat,
@@ -23,7 +27,29 @@ import {
   type VideoStatsQuery,
   type VideoUpdateInput
 } from './video-model.ts'
-import type { YouTubeStatsResult } from './youtube-api.ts'
+import { channelShortsPlaylistId, type YouTubeChannelData, type YouTubeStatsResult } from './youtube-api.ts'
+
+/**
+ * The network side of following channels (Forge #209), passed in by the caller (the main process
+ * holds the API key): a playlist's video ids, newest first, or null when YouTube has no such playlist.
+ * `stopAfterPage` lets the walk end once a whole page is already known.
+ */
+export interface VideoChannelSource {
+  playlistIds(playlistId: string, stopAfterPage?: (pageIds: string[]) => boolean): Promise<string[] | null>
+}
+
+interface ChannelRow {
+  id: number
+  channel_id: string
+  title: string
+  group_name: string
+  url: string
+  uploads_playlist_id: string
+  hide_shorts: number
+  added_at: string
+  last_synced_at: string | null
+  last_error: string | null
+}
 
 export class VideoError extends Error {
   constructor(message: string) {
@@ -53,6 +79,8 @@ interface VideoRow {
   notes: string
   created_at: string
   updated_at: string
+  is_short: number | null
+  source: 'manual' | 'channel'
 }
 
 interface CategoryLite {
@@ -65,6 +93,9 @@ const LAST_REFRESH_KEY = 'videos.lastRefreshAt'
 const LAST_REFRESH_ERROR_KEY = 'videos.lastRefreshError'
 const DAY_MS = 86_400_000
 const SECS_SQL = "MAX(0, ROUND((julianday(COALESCE(te.ended_at, ?)) - julianday(te.started_at)) * 86400))"
+
+/** A followed channel's group: the name Matt gave it, else its title. */
+const channelGroup = (c: { group_name: string; title: string }): string => c.group_name || c.title
 
 const categoryLabel = (c: { client: string; name: string }): string => (c.client ? `${c.client} › ${c.name}` : c.name)
 
@@ -91,13 +122,17 @@ export class VideoRepository {
   /** Every video with its time and computed stats, most views per hour first; plus groups and a summary. */
   list(query: VideoStatsQuery = {}, now: Date = new Date()): VideoStatsList {
     const rows = this.db.prepare('SELECT * FROM video_stats ORDER BY id').all() as unknown as VideoRow[]
-    const all = this.build(rows, now)
+    const hiding = new Set(this.channelRows().filter((c) => c.hide_shorts).map((c) => c.channel_id))
+    const shown = rows.filter((r) => !(r.is_short === 1 && r.channel_id !== null && hiding.has(r.channel_id)))
+    const all = this.build(shown, now)
     const groups = [...new Set(all.map((v) => v.group))].sort((a, b) => a.localeCompare(b))
     const videos = query.group ? all.filter((v) => v.group === query.group) : all
     videos.sort((a, b) => (b.viewsPerHour ?? -1) - (a.viewsPerHour ?? -1) || (b.views ?? -1) - (a.views ?? -1) || a.id - b.id)
     return {
       videos,
       groups,
+      channels: this.listChannels(),
+      hiddenShorts: rows.length - shown.length,
       summary: summarizeVideos(videos),
       lastRefreshAt: this.setting(LAST_REFRESH_KEY),
       lastRefreshError: this.setting(LAST_REFRESH_ERROR_KEY)
@@ -143,8 +178,8 @@ export class VideoRepository {
         }
         const iso = now.toISOString()
         const res = this.db
-          .prepare('INSERT INTO video_stats (video_id, category_id, task_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?)')
-          .run(videoId, link.categoryId ?? null, link.taskId ?? null, iso, iso)
+          .prepare('INSERT INTO video_stats (video_id, category_id, task_id, is_short, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)')
+          .run(videoId, link.categoryId ?? null, link.taskId ?? null, /\/shorts\//i.test(line) ? 1 : null, iso, iso)
         ids.push(Number(res.lastInsertRowid))
       }
     })
@@ -185,6 +220,178 @@ export class VideoRepository {
   remove(id: number): void {
     this.require(id)
     this.db.prepare('DELETE FROM video_stats WHERE id = ?').run(id)
+  }
+
+  // ---------- followed channels (Forge #209) ----------
+
+  listChannels(): VideoChannel[] {
+    const counts = new Map(
+      (
+        this.db
+          .prepare(
+            `SELECT channel_id, count(*) AS n, SUM(CASE WHEN is_short = 1 THEN 1 ELSE 0 END) AS shorts
+             FROM video_stats WHERE channel_id IS NOT NULL GROUP BY channel_id`
+          )
+          .all() as { channel_id: string; n: number; shorts: number }[]
+      ).map((r) => [r.channel_id, r])
+    )
+    return this.channelRows().map((c) => this.toChannel(c, counts.get(c.channel_id)))
+  }
+
+  getChannel(id: number): VideoChannel | null {
+    return this.listChannels().find((c) => c.id === id) ?? null
+  }
+
+  /**
+   * Follow a channel (details already fetched from YouTube). Its uploads come in with syncChannels().
+   * The group starts as the time-category client most of the channel's existing videos are linked to,
+   * else the channel title. Following a channel twice is refused.
+   */
+  addChannel(info: YouTubeChannelData & { url?: string }, now: Date = new Date()): VideoChannel {
+    if (!/^UC[A-Za-z0-9_-]{22}$/.test(info.channelId)) throw new VideoError(`Not a YouTube channel id: ${info.channelId}`)
+    const dup = this.db.prepare('SELECT title FROM video_channels WHERE channel_id = ?').get(info.channelId) as { title: string } | undefined
+    if (dup) throw new VideoError(`${dup.title || info.channelId} is already followed`)
+    const client = this.db
+      .prepare(
+        `SELECT c.client AS client, count(*) AS n FROM video_stats v JOIN time_categories c ON c.id = v.category_id
+         WHERE v.channel_id = ? AND c.client <> '' GROUP BY c.client ORDER BY n DESC, c.client LIMIT 1`
+      )
+      .get(info.channelId) as { client: string } | undefined
+    const url = info.url || (info.handle ? `https://www.youtube.com/${info.handle}` : `https://www.youtube.com/channel/${info.channelId}`)
+    const res = this.db
+      .prepare(
+        'INSERT INTO video_channels (channel_id, title, group_name, url, uploads_playlist_id, added_at) VALUES (?, ?, ?, ?, ?, ?)'
+      )
+      .run(info.channelId, info.title, client?.client ?? '', url, info.uploadsPlaylistId, now.toISOString())
+    return this.getChannel(Number(res.lastInsertRowid))!
+  }
+
+  updateChannel(id: number, patch: VideoChannelUpdateInput): VideoChannel {
+    const cur = this.requireChannel(id)
+    let group = cur.group_name
+    if (patch.groupName !== undefined) {
+      group = String(patch.groupName).trim()
+      if (group.length > VIDEO_CHANNEL_GROUP_MAX) throw new VideoError(`Group name is at most ${VIDEO_CHANNEL_GROUP_MAX} characters`)
+    }
+    const hide = patch.hideShorts === undefined ? cur.hide_shorts : patch.hideShorts ? 1 : 0
+    this.db.prepare('UPDATE video_channels SET group_name = ?, hide_shorts = ? WHERE id = ?').run(group, hide, id)
+    return this.getChannel(id)!
+  }
+
+  /**
+   * Stop following a channel. Its videos stay unless `removeVideos`; even then only the ones the
+   * channel imported that have no time link and no notes are removed (videos added by hand, or ones
+   * Matt linked or wrote notes on, are kept). Time entries are never touched.
+   */
+  removeChannel(id: number, opts: { removeVideos?: boolean } = {}): { removedVideos: number; keptVideos: number } {
+    const ch = this.requireChannel(id)
+    return this.tx(() => {
+      let removed = 0
+      if (opts.removeVideos) {
+        removed = Number(
+          this.db
+            .prepare(
+              `DELETE FROM video_stats WHERE channel_id = ? AND source = 'channel' AND category_id IS NULL AND task_id IS NULL
+                 AND concept = '' AND thumbnail_idea = '' AND notes = ''`
+            )
+            .run(ch.channel_id).changes
+        )
+      }
+      const kept = (this.db.prepare('SELECT count(*) AS n FROM video_stats WHERE channel_id = ?').get(ch.channel_id) as { n: number }).n
+      this.db.prepare('DELETE FROM video_channels WHERE id = ?').run(id)
+      return { removedVideos: removed, keptVideos: kept }
+    })
+  }
+
+  /** Followed channels whose uploads were last checked at least VIDEO_REFRESH_HOURS ago (all with force). */
+  channelsDue(now: Date = new Date(), force = false): number[] {
+    const cutoff = new Date(now.getTime() - VIDEO_REFRESH_HOURS * 3_600_000).toISOString()
+    return this.channelRows()
+      .filter((c) => force || c.last_synced_at === null || c.last_synced_at <= cutoff)
+      .map((c) => c.id)
+  }
+
+  /**
+   * Store a channel's uploads: every id not in the list yet is added (source 'channel'); a video
+   * already there (e.g. added by hand) keeps its row, notes and time links and only gets its channel
+   * and Short flag filled in. `shortIds` = the channel's Shorts (null = unknown: Short flags untouched).
+   */
+  importChannelVideos(
+    channelId: number,
+    uploadIds: string[],
+    shortIds: string[] | null,
+    now: Date = new Date()
+  ): { added: number; existing: number } {
+    const ch = this.requireChannel(channelId)
+    const shorts = shortIds ? new Set(shortIds) : null
+    const iso = now.toISOString()
+    let added = 0
+    let existing = 0
+    this.tx(() => {
+      const find = this.db.prepare('SELECT id, is_short FROM video_stats WHERE video_id = ?')
+      const insert = this.db.prepare(
+        `INSERT INTO video_stats (video_id, channel_id, is_short, source, created_at, updated_at) VALUES (?, ?, ?, 'channel', ?, ?)`
+      )
+      const fill = this.db.prepare('UPDATE video_stats SET channel_id = COALESCE(channel_id, ?), is_short = ?, updated_at = ? WHERE id = ?')
+      for (const videoId of new Set(uploadIds)) {
+        if (!/^[A-Za-z0-9_-]{11}$/.test(videoId)) continue
+        const short = shorts ? (shorts.has(videoId) ? 1 : 0) : null
+        const row = find.get(videoId) as { id: number; is_short: number | null } | undefined
+        if (row) {
+          existing++
+          // A Short stays a Short; unknown becomes known.
+          const next = row.is_short === 1 || short === 1 ? 1 : (row.is_short ?? short)
+          fill.run(ch.channel_id, next, iso, row.id)
+        } else {
+          insert.run(videoId, ch.channel_id, short, iso, iso)
+          added++
+        }
+      }
+      this.db.prepare('UPDATE video_channels SET last_synced_at = ?, last_error = NULL WHERE id = ?').run(iso, ch.id)
+    })
+    return { added, existing }
+  }
+
+  /**
+   * Check followed channels for uploads (the due ones, all with force, or one with `channelId`) and
+   * add the new ones; their stats come with the next refresh(). The first check walks every upload;
+   * later ones stop at the first page that is already fully known. A failing channel records its
+   * error and the others go on; nothing is thrown.
+   */
+  async syncChannels(
+    source: VideoChannelSource,
+    opts: { force?: boolean; channelId?: number; now?: Date } = {}
+  ): Promise<VideoChannelSyncResult> {
+    const now = opts.now ?? new Date()
+    const ids = opts.channelId !== undefined ? [this.requireChannel(opts.channelId).id] : this.channelsDue(now, opts.force)
+    const result: VideoChannelSyncResult = { checked: 0, added: 0, existing: 0, errors: [] }
+    for (const id of ids) {
+      const ch = this.db.prepare('SELECT * FROM video_channels WHERE id = ?').get(id) as ChannelRow | undefined
+      if (!ch) continue // removed meanwhile
+      result.checked++
+      try {
+        const first = ch.last_synced_at === null
+        const known = new Set((this.db.prepare('SELECT video_id FROM video_stats').all() as { video_id: string }[]).map((r) => r.video_id))
+        const knownShorts = new Set(
+          (this.db.prepare('SELECT video_id FROM video_stats WHERE is_short = 1').all() as { video_id: string }[]).map((r) => r.video_id)
+        )
+        const uploads = await source.playlistIds(ch.uploads_playlist_id, first ? undefined : (page) => page.every((v) => known.has(v)))
+        const shorts = await source.playlistIds(
+          channelShortsPlaylistId(ch.channel_id),
+          first ? undefined : (page) => page.every((v) => knownShorts.has(v))
+        )
+        if (!this.db.prepare('SELECT 1 FROM video_channels WHERE id = ?').get(id)) continue // removed while fetching
+        // No Shorts playlist = no Shorts on the channel (unless the uploads couldn't be read either).
+        const res = this.importChannelVideos(ch.id, uploads ?? [], uploads === null && shorts === null ? null : (shorts ?? []), now)
+        result.added += res.added
+        result.existing += res.existing
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        this.db.prepare('UPDATE video_channels SET last_error = ? WHERE id = ?').run(msg, id)
+        result.errors.push(`${ch.title || ch.channel_id}: ${msg}`)
+      }
+    }
+    return result
   }
 
   // ---------- refreshing ----------
@@ -278,6 +485,7 @@ export class VideoRepository {
         (r) => r.category_id
       )
     )
+    const followed = new Map(this.channelRows().map((c) => [c.channel_id, c]))
     const secsStmt = this.db.prepare(
       `SELECT COALESCE(SUM(${SECS_SQL}), 0) AS secs FROM time_entries te
        WHERE (? IS NOT NULL AND te.category_id = ?)
@@ -310,6 +518,7 @@ export class VideoRepository {
         }
       }
       const published = r.published_at ? Date.parse(r.published_at) : NaN
+      const ch = r.channel_id !== null ? followed.get(r.channel_id) : undefined
       return {
         id: r.id,
         videoId: r.video_id,
@@ -335,14 +544,44 @@ export class VideoRepository {
         thumbnailIdea: r.thumbnail_idea,
         notes: r.notes,
         createdAt: r.created_at,
+        isShort: r.is_short === null ? null : r.is_short === 1,
+        source: r.source,
+        followedChannelId: ch ? ch.id : null,
         trackedSeconds: tracked,
         viewsPerHour: viewsPerHour(r.views, tracked),
         likesPer1k: likesPer1k(r.likes, r.views),
         daysSincePublish: Number.isNaN(published) ? null : Math.max(0, Math.floor((now.getTime() - published) / DAY_MS)),
-        group: cat?.client || r.channel_title || VIDEO_NO_GROUP,
+        group: (ch && channelGroup(ch)) || cat?.client || r.channel_title || VIDEO_NO_GROUP,
         suggestion
       }
     })
+  }
+
+  private channelRows(): ChannelRow[] {
+    return this.db.prepare('SELECT * FROM video_channels ORDER BY id').all() as unknown as ChannelRow[]
+  }
+
+  private requireChannel(id: number): ChannelRow {
+    const c = this.db.prepare('SELECT * FROM video_channels WHERE id = ?').get(id) as ChannelRow | undefined
+    if (!c) throw new VideoError(`Followed channel ${id} not found`)
+    return c
+  }
+
+  private toChannel(c: ChannelRow, count?: { n: number; shorts: number }): VideoChannel {
+    return {
+      id: c.id,
+      channelId: c.channel_id,
+      title: c.title,
+      groupName: c.group_name,
+      group: channelGroup(c) || VIDEO_NO_GROUP,
+      url: c.url,
+      hideShorts: c.hide_shorts === 1,
+      addedAt: c.added_at,
+      lastSyncedAt: c.last_synced_at,
+      lastError: c.last_error,
+      videoCount: count?.n ?? 0,
+      shortsCount: count?.shorts ?? 0
+    }
   }
 
   private require(id: number): VideoRow {

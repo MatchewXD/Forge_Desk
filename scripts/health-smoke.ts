@@ -50,7 +50,7 @@ const at = (day: string, hh = 7, mm = 0): Date => {
 }
 
 try {
-  assert.equal(SCHEMA_VERSION, 22)
+  assert.equal(SCHEMA_VERSION, 23)
   assert.equal(dayOfWeek('2026-11-22'), 0, '2026-11-22 is a Sunday')
 
   // ---------- seed ----------

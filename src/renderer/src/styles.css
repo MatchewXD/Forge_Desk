@@ -5125,6 +5125,42 @@ a.brief-line-link:hover {
 .video-detail-foot {
   margin-top: 12px;
 }
+/* Followed channels (Forge #209) */
+.video-short {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 0 6px;
+  border-radius: 8px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-2);
+  border: 1px solid var(--border);
+  vertical-align: 1px;
+}
+.video-channel-list {
+  list-style: none;
+  margin: 10px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.video-channel-list li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+.video-channel-main {
+  flex: 1 1 220px;
+  min-width: 0;
+}
+.video-channel-group {
+  width: 200px;
+}
 
 /* ---------- Up Next (Forge #176) ---------- */
 .upnext-btn {

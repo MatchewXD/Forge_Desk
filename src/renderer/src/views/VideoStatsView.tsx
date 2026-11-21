@@ -1,4 +1,4 @@
-// Video Stats page (Forge #180): time spent vs views per YouTube video. Rules live in
+// Video Stats page (Forge #180; followed channels Forge #209): time spent vs views per YouTube video. Rules live in
 // VideoRepository (src/shared/db/videos.ts); stats are fetched by the main process. UI only.
 import { useEffect, useMemo, useState } from 'react'
 import { formatHours } from '@shared/db/model.ts'
@@ -6,6 +6,7 @@ import {
   describeCorrelation,
   formatCompact,
   summarizeVideos,
+  type VideoChannel,
   type VideoHistoryPoint,
   type VideoStat,
   type VideoStatsList
@@ -58,6 +59,7 @@ export function VideoStatsView(props: { onOpenTask: (id: number) => void }): Rea
   const [logScale, setLogScaleState] = useState<boolean>(() => loadPref('videoLog', true))
   const [selected, setSelected] = useState<number | null>(null)
   const [adding, setAdding] = useState(false)
+  const [showChannels, setShowChannels] = useState(false)
   const [showKey, setShowKey] = useState(false)
   const [refreshing, setRefreshing] = useState(false)
   const [tick, setTick] = useState(0)
@@ -150,6 +152,9 @@ export function VideoStatsView(props: { onOpenTask: (id: number) => void }): Rea
             <button type="button" className="btn" onClick={() => void refresh()} disabled={!hasKey || refreshing || !data?.videos.length}>
               {refreshing ? 'Refreshing…' : 'Refresh stats'}
             </button>
+            <button type="button" className="btn" onClick={() => setShowChannels((a) => !a)} title="Follow a whole YouTube channel: every upload, new ones daily">
+              {data?.channels.length ? `Channels (${data.channels.length})` : 'Add channel'}
+            </button>
             <button type="button" className="btn primary" onClick={() => setAdding((a) => !a)}>
               Add videos
             </button>
@@ -173,6 +178,9 @@ export function VideoStatsView(props: { onOpenTask: (id: number) => void }): Rea
               }}
             />
           )}
+          {showChannels && data && (
+            <ChannelsPanel channels={data.channels} hasKey={!!hasKey} onNotice={setNotice} onChanged={reload} />
+          )}
           {adding && (
             <AddPanel
               onDone={(msg) => {
@@ -184,7 +192,17 @@ export function VideoStatsView(props: { onOpenTask: (id: number) => void }): Rea
           )}
 
           {data && data.videos.length === 0 && !adding && (
-            <p className="muted section-empty">No videos yet. Click Add videos and paste YouTube links, one per line.</p>
+            <p className="muted section-empty">No videos yet. Click Add channel to follow a whole channel, or Add videos and paste YouTube links, one per line.</p>
+          )}
+          {data && data.hiddenShorts > 0 && (
+            <p className="muted video-notice">
+              {data.hiddenShorts} Short{data.hiddenShorts === 1 ? '' : 's'} hidden (Hide Shorts is on for{' '}
+              {data.channels
+                .filter((c) => c.hideShorts)
+                .map((c) => c.title)
+                .join(', ')}
+              ).
+            </p>
           )}
 
           {summary && visible.length > 0 && (
@@ -236,7 +254,10 @@ export function VideoStatsView(props: { onOpenTask: (id: number) => void }): Rea
                         <div className="video-title-cell">
                           {v.thumbnailUrl && <img src={v.thumbnailUrl} alt="" className="video-thumb" />}
                           <div>
-                            <div className="strong">{v.title || v.videoId}</div>
+                            <div className="strong">
+                              {v.title || v.videoId}
+                              {v.isShort && <span className="video-short">Short</span>}
+                            </div>
                             <div className="muted time-table-path">
                               {v.categoryLabel ?? v.taskTitle ?? (v.suggestion ? `Suggested: ${v.suggestion.label}` : 'No time linked')}
                               {v.lastError && <span className="video-warn"> · {v.lastError}</span>}
@@ -410,6 +431,139 @@ function KeyPanel(props: { hasKey: boolean; onChange: () => void }): React.JSX.E
   )
 }
 
+function ChannelsPanel(props: {
+  channels: VideoChannel[]
+  hasKey: boolean
+  onNotice: (message: string) => void
+  onChanged: () => void
+}): React.JSX.Element {
+  const [input, setInput] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const add = async (): Promise<void> => {
+    setBusy(true)
+    setError(null)
+    try {
+      const r = await api.videos.addChannel(input)
+      setInput('')
+      const name = r.channel?.title ?? 'the channel'
+      props.onNotice(
+        r.error
+          ? `Following ${name}, but reading its uploads failed: ${r.error}. It is tried again within the hour.`
+          : `Following ${name}: ${r.added} video${r.added === 1 ? '' : 's'} imported${r.existing ? `, ${r.existing} already in the list (kept as they were)` : ''}. Stats are being fetched.`
+      )
+      props.onChanged()
+    } catch (e) {
+      setError((e as Error).message)
+    } finally {
+      setBusy(false)
+    }
+  }
+  const update = async (id: number, patch: Parameters<typeof api.videos.updateChannel>[1]): Promise<void> => {
+    setError(null)
+    try {
+      await api.videos.updateChannel(id, patch)
+      props.onChanged()
+    } catch (e) {
+      setError((e as Error).message)
+    }
+  }
+  const remove = async (c: VideoChannel): Promise<void> => {
+    if (!confirm(`Stop following ${c.title}? Its ${c.videoCount} video${c.videoCount === 1 ? '' : 's'} stay in the list.`)) return
+    const removeVideos =
+      c.videoCount > 0 &&
+      confirm(
+        `Also remove the videos imported from ${c.title}? Videos you added by hand, linked to time or wrote notes on are kept either way. OK = remove them, Cancel = keep all.`
+      )
+    setError(null)
+    try {
+      const r = await api.videos.removeChannel(c.id, removeVideos)
+      props.onNotice(
+        `Stopped following ${c.title}.${removeVideos ? ` Removed ${r.removedVideos} video${r.removedVideos === 1 ? '' : 's'}; ${r.keptVideos} kept.` : ''}`
+      )
+      props.onChanged()
+    } catch (e) {
+      setError((e as Error).message)
+    }
+  }
+  return (
+    <section className="today-section video-panel">
+      <h2 className="section-title">Followed channels</h2>
+      <p className="muted">
+        Follow a channel to track every public upload: they are imported now and new ones are picked up once a day. Videos already in the list keep their notes
+        and time links. Each channel is a group on this page.
+      </p>
+      <div className="toolbar">
+        <input
+          value={input}
+          onChange={(e) => setInput(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' && input.trim() && !busy && props.hasKey) void add()
+          }}
+          placeholder="Channel URL, @handle or UC… id"
+          aria-label="YouTube channel"
+          className="video-key"
+        />
+        <button type="button" className="btn primary" disabled={busy || !input.trim() || !props.hasKey} onClick={() => void add()}>
+          {busy ? 'Importing…' : 'Add channel'}
+        </button>
+      </div>
+      {!props.hasKey && <p className="muted">Save a YouTube Data API key first (API key button).</p>}
+      {props.channels.length > 0 && (
+        <ul className="video-channel-list">
+          {props.channels.map((c) => (
+            <li key={c.id}>
+              <div className="video-channel-main">
+                <a href={c.url} target="_blank" rel="noreferrer" className="strong">
+                  {c.title || c.channelId}
+                </a>
+                <div className="muted">
+                  {c.videoCount} video{c.videoCount === 1 ? '' : 's'}
+                  {c.shortsCount > 0 && ` (${c.shortsCount} Short${c.shortsCount === 1 ? '' : 's'})`}
+                  {c.lastSyncedAt
+                    ? ` · checked ${new Date(c.lastSyncedAt).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })}`
+                    : ' · not checked yet'}
+                  {c.lastError && <span className="video-warn"> · {c.lastError}</span>}
+                </div>
+              </div>
+              <GroupInput channel={c} onSave={(groupName) => void update(c.id, { groupName })} />
+              <label className="video-check">
+                <input type="checkbox" checked={c.hideShorts} onChange={(e) => void update(c.id, { hideShorts: e.target.checked })} />
+                Hide Shorts
+              </label>
+              <button type="button" className="btn small danger" onClick={() => void remove(c)}>
+                Remove
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+      {error && <p className="time-error">{error}</p>}
+    </section>
+  )
+}
+
+function GroupInput(props: { channel: VideoChannel; onSave: (groupName: string) => void }): React.JSX.Element {
+  const [value, setValue] = useState(props.channel.groupName)
+  useEffect(() => setValue(props.channel.groupName), [props.channel.groupName])
+  return (
+    <input
+      value={value}
+      onChange={(e) => setValue(e.target.value)}
+      onBlur={() => {
+        if (value.trim() !== props.channel.groupName) props.onSave(value)
+      }}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter') e.currentTarget.blur()
+      }}
+      placeholder={props.channel.title}
+      title="Group name on this page (empty = the channel title)"
+      aria-label={`Group for ${props.channel.title}`}
+      className="video-channel-group"
+    />
+  )
+}
+
 function AddPanel(props: { onDone: (message: string) => void }): React.JSX.Element {
   const { categories } = useTimeCategories()
   const [text, setText] = useState('')
@@ -496,6 +650,8 @@ function VideoDetail(props: { video: VideoStat; onOpenTask: (id: number) => void
       </div>
       <p className="muted">
         {v.channelTitle || 'Stats not fetched yet'}
+        {v.isShort && ' · Short'}
+        {v.source === 'channel' && ' · imported from the followed channel'}
         {v.publishedAt && ` · published ${new Date(v.publishedAt).toLocaleDateString()}`}
         {v.durationSeconds !== null && ` · ${Math.floor(v.durationSeconds / 60)}:${String(v.durationSeconds % 60).padStart(2, '0')} long`}
         {v.comments !== null && ` · ${formatCompact(v.comments)} comments`}

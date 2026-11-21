@@ -517,8 +517,9 @@ try {
   // 19 queue shutdown. 20 (Forge #199) = watch_channels.removed_at (soft remove keeps watched history).
   // 21 (Forge #200) = Watch List hot topics (watch_topics, watch_topic_videos, watch_api_usage.purpose).
   // 22 (Forge #202, its branch's "20") = Health autopilot (integration branch Forge #206).
+  // 23 (Forge #209) = Video Stats followed channels (video_channels, video_stats.is_short / source).
   {
-    assert.equal(SCHEMA_VERSION, 22)
+    assert.equal(SCHEMA_VERSION, 23)
     const tableExists = (d: DatabaseSync, name: string): boolean =>
       d.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name) !== undefined
     const columnExists = (d: DatabaseSync, table: string, col: string): boolean =>
@@ -550,13 +551,14 @@ try {
       { name: 'v19 main after #188 / #198 day job', version: 19, apply: [...base, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19] },
       { name: 'v20 main after #199', version: 20, apply: [...base, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20] },
       { name: 'v21 Hot topics (#200)', version: 21, apply: [...base, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21] },
-      { name: 'v20 Health autopilot (#202)', version: 20, apply: [...base, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 22] }
+      { name: 'v20 Health autopilot (#202)', version: 20, apply: [...base, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 22] },
+      { name: 'v22 main after #206 (videos kept)', version: 22, apply: [...base, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22] }
     ]
     const tables = [
       'app_settings', 'asset_roots', 'assets', 'asset_tags', 'watch_channels', 'watch_videos',
       'email_messages', 'email_category_messages', 'email_categories', 'email_sync', 'countdowns',
       'ideas', 'idea_tags', 'idea_images', 'time_entries', 'watch_summaries', 'watch_api_usage', 'work_types',
-      'time_categories', 'video_stats', 'video_stats_history', 'up_next',
+      'time_categories', 'video_stats', 'video_stats_history', 'up_next', 'video_channels',
       'health_exercises', 'health_routines', 'health_workouts', 'health_foods', 'health_recipes', 'health_menus',
       'health_meal_log', 'health_weighins', 'health_measurements', 'health_usda_cache'
     ]
@@ -578,6 +580,7 @@ try {
       if (v.apply.includes(18)) raw.exec("INSERT INTO up_next (task_id, position, added_at) VALUES (2, 0, 'x')")
       if (v.apply.includes(19)) raw.exec('UPDATE queue_state SET last_task_id = 2')
       if (v.apply.includes(22)) raw.exec("INSERT INTO health_weighins (day, lb, created_at) VALUES ('2026-11-20', 135, 'x')")
+      if (v.apply.includes(17)) raw.exec("INSERT INTO video_stats (video_id, notes, created_at, updated_at) VALUES ('aaaaaaaaaa1', 'Kept note', 'x', 'x')")
       if (v.clockify) {
         // Two Clockify entries of one client › project: migration 16 gives them one category.
         for (const h of ['12', '13']) {
@@ -626,6 +629,14 @@ try {
           assert.ok(columnExists(d, 'time_entries', 'category_id') && columnExists(d, 'time_entries', 'billable'), v.name)
           assert.ok(columnExists(d, 'watch_channels', 'removed_at'), `${v.name}: migration 20`)
           assert.ok(tableExists(d, 'health_exercises') && tableExists(d, 'health_measurements'), `${v.name}: migration 22`)
+          assert.ok(columnExists(d, 'video_stats', 'is_short') && columnExists(d, 'video_stats', 'source'), `${v.name}: migration 23`)
+          assert.deepEqual(
+            (d.prepare('SELECT notes, source, is_short FROM video_stats').all() as { notes: string; source: string; is_short: number | null }[]).map(
+              (x) => [x.notes, x.source, x.is_short]
+            ),
+            v.apply.includes(17) ? [['Kept note', 'manual', null]] : [],
+            `${v.name}: videos kept, added by hand`
+          )
           assert.deepEqual(
             (d.prepare('SELECT lb FROM health_weighins').all() as { lb: number }[]).map((x) => x.lb),
             v.apply.includes(22) ? [135] : [],

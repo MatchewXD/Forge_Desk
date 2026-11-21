@@ -41,6 +41,11 @@ import {
   type WorkTypeInput,
   VideoRepository,
   fetchYouTubeStats,
+  fetchYouTubeChannel,
+  fetchPlaylistVideoIds,
+  resolveChannelId,
+  type VideoChannelSource,
+  type VideoChannelUpdateInput,
   verifyYouTubeKey,
   checkYouTubeKey,
   YOUTUBE_CREDENTIAL_TARGET,
@@ -274,24 +279,57 @@ function scheduleEmailSync(): void {
 
 // ---- Video Stats (Forge #180): YouTube stats refresh, daily per video while the app is open ----
 let videoRefreshing: Promise<VideoRefreshResult> | null = null
+let videoRefreshAgain = false
 
-/** One refresh at a time. Without a saved key it does nothing. */
+const videoChannelSource = (key: string): VideoChannelSource => ({
+  playlistIds: (playlistId, stopAfterPage) => fetchPlaylistVideoIds(key, playlistId, undefined, { stopAfterPage })
+})
+
+/**
+ * One refresh at a time: first followed channels' new uploads (Forge #209; the due ones, all with
+ * force), then the stats of every video that is due. Without a saved key it does nothing. Asked for
+ * while one runs, it runs once more afterwards (so videos just added get their stats right away).
+ */
 function refreshVideoStats(force = false): Promise<VideoRefreshResult> {
-  videoRefreshing ??= (async (): Promise<VideoRefreshResult> => {
+  if (videoRefreshing) {
+    videoRefreshAgain = true
+    return videoRefreshing
+  }
+  videoRefreshing = (async (): Promise<VideoRefreshResult> => {
     const key = await youtubeKeys.get()
     if (!key) return { updated: 0, missing: [], error: 'Save a YouTube Data API key first', ran: false }
+    const sync = await videos.syncChannels(videoChannelSource(key), { force })
+    for (const e of sync.errors) console.error('[videos] channel check failed:', e)
     return videos.refresh((ids) => fetchYouTubeStats(key, ids), { force })
   })().finally(() => {
     videoRefreshing = null
     mainWindow?.webContents.send(CHANNELS.dbChanged)
+    if (videoRefreshAgain) {
+      videoRefreshAgain = false
+      void refreshVideoStats().catch(() => undefined)
+    }
   })
   return videoRefreshing
 }
 
+/** Follow a channel on Video Stats (Forge #209): resolve it, import every upload, then fetch their stats. */
+async function addVideoChannel(input: string): Promise<{ channel: ReturnType<VideoRepository['getChannel']>; added: number; existing: number; error: string | null }> {
+  const key = await youtubeKeys.get()
+  if (!key) throw new Error('Save a YouTube Data API key first')
+  const { channelId, url } = await resolveChannelId(input)
+  const info = await fetchYouTubeChannel(key, channelId)
+  const channel = videos.addChannel({ ...info, url: info.handle ? `https://www.youtube.com/${info.handle}` : url })
+  const sync = await videos.syncChannels(videoChannelSource(key), { channelId: channel.id })
+  void refreshVideoStats().catch(() => undefined)
+  mainWindow?.webContents.send(CHANNELS.dbChanged)
+  return { channel: videos.getChannel(channel.id), added: sync.added, existing: sync.existing, error: sync.errors[0] ?? null }
+}
+
 function scheduleVideoRefresh(): void {
-  // Each video is re-fetched once its stats are a day old; checking hourly keeps that close.
+  // Each video is re-fetched once its stats are a day old, and followed channels are checked for new
+  // uploads once a day; checking hourly keeps that close.
   const tick = (): void => {
-    if (!videos.dueForRefresh().length) return
+    if (!videos.dueForRefresh().length && !videos.channelsDue().length) return
     refreshVideoStats().catch((err) => console.error('[videos] refresh failed:', err instanceof Error ? err.message : err))
   }
   setTimeout(tick, 20_000)
@@ -683,6 +721,9 @@ function registerIpc(dbPath: string): void {
     void refreshVideoStats().catch(() => undefined)
     return { hasKey: true }
   })
+  handle(CHANNELS.videosAddChannel, (input: string) => addVideoChannel(input))
+  handle(CHANNELS.videosUpdateChannel, (id: number, patch: VideoChannelUpdateInput) => videos.updateChannel(id, patch))
+  handle(CHANNELS.videosRemoveChannel, (id: number, removeVideos?: boolean) => videos.removeChannel(id, { removeVideos: !!removeVideos }))
   handle(CHANNELS.videosRemoveKey, async () => {
     await youtubeKeys.delete()
     return { hasKey: false }

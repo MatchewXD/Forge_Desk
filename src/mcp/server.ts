@@ -1616,9 +1616,10 @@ server.registerTool(
       "Matt's YouTube videos with the time spent on each (from the linked time category / item, incl. the " +
       'imported Clockify history) and their public stats (views, likes, comments, duration, publish date; ' +
       'refreshed daily by the app from the YouTube Data API): hours, views per hour, likes per 1k views, days ' +
-      'since publish, notes (concept, thumbnail idea), and a summary with the log-scale correlation of hours ' +
-      'vs views. Read-only; reads what the app last stored. Use it to analyse whether time, concept or both ' +
-      'drive views.',
+      'since publish, notes (concept, thumbnail idea), its channel (and whether that channel is followed: ' +
+      'all its uploads are tracked, Shorts marked with isShort), and a summary with the log-scale correlation ' +
+      'of hours vs views. `channels` = the followed channels with their group and video counts. Read-only; ' +
+      'reads what the app last stored. Use it to analyse whether time, concept or both drive views.',
     inputSchema: {
       group: z.string().optional().describe('Only this channel / client (e.g. "MatchewXD Game Guides", "Together Forge")'),
       video_id: z.number().int().positive().optional().describe('One video (Forge Desk id) with its daily history'),
@@ -1630,6 +1631,7 @@ server.registerTool(
     run(() => {
       const shape = (v: ReturnType<typeof videos.list>['videos'][number]): Record<string, unknown> => ({
         ...v,
+        channel: v.channelId || v.channelTitle ? { id: v.channelId, title: v.channelTitle, followed: v.followedChannelId !== null } : null,
         hours: Math.round((v.trackedSeconds / 3600) * 100) / 100,
         hoursText: formatHours(v.trackedSeconds),
         viewsPerHour: v.viewsPerHour === null ? null : Math.round(v.viewsPerHour * 10) / 10,
@@ -1644,6 +1646,19 @@ server.registerTool(
       const list = videos.list({ group })
       return {
         groups: list.groups,
+        channels: list.channels.map((c) => ({
+          id: c.id,
+          channelId: c.channelId,
+          title: c.title,
+          group: c.group,
+          url: c.url,
+          hideShorts: c.hideShorts,
+          videoCount: c.videoCount,
+          shortsCount: c.shortsCount,
+          lastSyncedAt: c.lastSyncedAt,
+          lastError: c.lastError
+        })),
+        hiddenShorts: list.hiddenShorts,
         lastRefreshAt: list.lastRefreshAt,
         lastRefreshError: list.lastRefreshError,
         summary: {
