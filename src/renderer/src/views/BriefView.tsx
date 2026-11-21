@@ -6,6 +6,7 @@ import { useHideAmounts } from '../money'
 import { UpNextCard, UpNextToggle } from '../components/UpNext'
 import { DayJobBanner } from '../components/DayJob'
 import { HotTopicsCard } from '../components/HotTopics'
+import { UndoAutoMergeButton } from '../components/AutoMerge'
 
 const api = window.forge
 
@@ -235,7 +236,11 @@ function Line(props: { line: BriefLine; onOpenTask: (id: number) => void }): Rea
         <button type="button" className="brief-line-link" onClick={() => props.onOpenTask(id)} title="Open in Tasks">
           {content}
         </button>
-        <BriefUpNextToggle taskId={id} title={line.text} />
+        {line.autoMergeId != null ? (
+          <UndoAutoMergeButton entry={{ id: line.autoMergeId, taskTitle: line.text, mergeCommit: null }} />
+        ) : (
+          <BriefUpNextToggle taskId={id} title={line.text} />
+        )}
       </li>
     )
   }

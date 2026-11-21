@@ -17,6 +17,7 @@ import {
 import { latestReport, startedBranch, verificationCommands } from './report.ts'
 import { bumpRepoVersion, planVersionBump } from '../update/package-version.ts'
 import type { VersionBump } from '../update/model.ts'
+import type { AutoMergeRunning } from './policy.ts'
 import {
   baseBranch,
   branchExists,
@@ -37,13 +38,27 @@ import {
   unmergedDependencies
 } from './git.ts'
 
+/** How a merge is made: by Matt's click on the Review page, or by the auto-merge pipeline (Forge #207). */
+export interface MergeOptions {
+  /** The auto-merge pipeline: it *is* the work queue, so the queue-busy check is skipped, the note says
+   * "auto-merge", and the task is left in Review (the pipeline completes it after its own steps). */
+  auto?: boolean
+}
+
+export interface ReviewServiceOptions {
+  /** The auto-merge pipeline running right now (another process), if any: merging in its repo waits. */
+  autoMergeRunning?: () => AutoMergeRunning | null
+}
+
 export class ReviewService {
   private readonly repo: TaskRepository
+  private readonly autoMergeRunning: () => AutoMergeRunning | null
   /** Repos with a merge (or follow-up command) running right now */
   private readonly busy = new Set<string>()
 
-  constructor(repo: TaskRepository) {
+  constructor(repo: TaskRepository, opts: ReviewServiceOptions = {}) {
     this.repo = repo
+    this.autoMergeRunning = opts.autoMergeRunning ?? (() => null)
   }
 
   // ---------- reading ----------
@@ -166,7 +181,7 @@ export class ReviewService {
   }
 
   /** Exactly what Merge would run now, plus what blocks it and what to know first. */
-  planMerge(taskId: number): MergePlan {
+  planMerge(taskId: number, opts: MergeOptions = {}): MergePlan {
     const item = this.item(taskId)
     const s = this.status(taskId)
     const repoPath = s.repoPath ?? ''
@@ -183,7 +198,11 @@ export class ReviewService {
           `The repo has uncommitted changes (${s.dirty.slice(0, 8).join(', ')}${s.dirty.length > 8 ? ', …' : ''}). Commit or stash them first.`
         )
       }
-      if (s.queueBusy) blockers.push(`Not now: ${s.queueBusy}.`)
+      if (s.queueBusy && !opts.auto) blockers.push(`Not now: ${s.queueBusy}.`)
+      const pipeline = opts.auto ? null : this.autoMergeRunning()
+      if (pipeline && normalizeRepoPath(pipeline.repoPath) === normalizeRepoPath(repoPath)) {
+        blockers.push(`Not now: auto-merge is working on #${pipeline.taskId} in this repo; wait until it finishes.`)
+      }
       if (mergeInProgress(repoPath)) blockers.push('A merge is already in progress in this repo.')
       if (this.busy.has(normalizeRepoPath(repoPath))) blockers.push('Another merge is running in this repo.')
     }
@@ -236,9 +255,9 @@ export class ReviewService {
    *   undoMerge() takes it back out.
    * - Success: the item is marked done with a note naming the merge commit.
    */
-  async merge(taskId: number, expectedTip: string): Promise<MergeResult> {
+  async merge(taskId: number, expectedTip: string, opts: MergeOptions = {}): Promise<MergeResult> {
     const item = this.item(taskId)
-    const plan = this.planMerge(taskId)
+    const plan = this.planMerge(taskId, opts)
     const followUps = item.report?.followUps ?? []
     const result = (r: Partial<MergeResult> & Pick<MergeResult, 'outcome' | 'message'>): MergeResult => ({
       taskId,
@@ -324,11 +343,11 @@ export class ReviewService {
       }
       this.repo.addNote(
         taskId,
-        `Merged \`${plan.branch}\` into \`${plan.baseBranch}\` as \`${mergeCommit}\` from the Review page (not pushed).${bumped}` +
+        `Merged \`${plan.branch}\` into \`${plan.baseBranch}\` as \`${mergeCommit}\` ${opts.auto ? 'by auto-merge' : 'from the Review page'} (not pushed).${bumped}` +
           (plan.verification.length ? ` Checks passed: ${plan.verification.map((c) => `\`${c}\``).join(', ')}.` : ''),
-        'me'
+        opts.auto ? 'claude-code' : 'me'
       )
-      this.repo.completeTask(taskId)
+      if (!opts.auto) this.repo.completeTask(taskId)
       return result({
         outcome: 'merged',
         message: `Merged ${plan.branch} into ${plan.baseBranch} as ${mergeCommit}.${bumped} Not pushed.`,

@@ -2,6 +2,7 @@ import { useState } from 'react'
 import type { CalendarSource } from '@shared/db/model.ts'
 import { useForge } from '../store'
 import { DayJobSettingsSection } from '../components/DayJob'
+import { MergePolicySettings } from '../components/AutoMerge'
 
 export function SettingsView(): React.JSX.Element {
   return (
@@ -16,6 +17,7 @@ export function SettingsView(): React.JSX.Element {
         <div className="today-scroll">
           <DayJobSettingsSection />
           <CalendarSettings />
+          <MergePolicySettings />
         </div>
       </div>
     </div>

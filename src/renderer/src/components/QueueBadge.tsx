@@ -1,5 +1,6 @@
 import { formatQueueTime, type QueueStatus } from '@shared/db/model.ts'
 import { useForge } from '../store'
+import { PauseAutoMergeSwitch } from './AutoMerge'
 
 type Tone = 'off' | 'ok' | 'busy' | 'warn' | 'bad'
 
@@ -80,6 +81,7 @@ export function QueueBadge(): React.JSX.Element {
           Shut down PC when done
         </label>
       )}
+      <PauseAutoMergeSwitch />
     </div>
   )
 }

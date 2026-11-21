@@ -9,6 +9,8 @@ import type {
 } from '@shared/review/model.ts'
 import { useForge } from '../store'
 import { ReportMarkdown as Markdown } from '../components/ReportMarkdown'
+import { AutoMergeLog, PolicyChip, useAutoMerge } from '../components/AutoMerge'
+import { samePath } from '@shared/review/policy.ts'
 
 const api = window.forge
 
@@ -83,6 +85,9 @@ export function ReviewView({ onOpenTask }: { onOpenTask: (id: number) => void })
 
   const groups = useMemo(() => groupItems(items, statuses), [items, statuses])
   const byBranch = useMemo(() => new Map(items.filter((i) => i.branch).map((i) => [i.branch!, i])), [items])
+  const autoMerge = useAutoMerge().data
+  const policyOf = (repoPath: string | null) =>
+    repoPath ? autoMerge?.policies.find((p) => samePath(p.repoPath, repoPath))?.policy ?? null : null
 
   return (
     <div className="view review-view">
@@ -103,6 +108,7 @@ export function ReviewView({ onOpenTask }: { onOpenTask: (id: number) => void })
               <h2 className="review-group-title">
                 {g.title}
                 {g.repoPath && <span className="review-repo mono">{g.repoPath}</span>}
+                {policyOf(g.repoPath) && <PolicyChip policy={policyOf(g.repoPath)!} />}
               </h2>
               {g.items.map((item) => (
                 <ReviewCard
@@ -119,6 +125,7 @@ export function ReviewView({ onOpenTask }: { onOpenTask: (id: number) => void })
           {items.length === 0 && (
             <p className="muted review-empty">When Claude Code hands work back, it shows up here to review and merge.</p>
           )}
+          <AutoMergeLog onOpenTask={onOpenTask} />
         </div>
       </div>
       {merging && <MergeDialog item={merging} onClose={() => setMerging(null)} />}

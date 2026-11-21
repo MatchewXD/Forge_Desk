@@ -108,7 +108,9 @@ commands you found and where each came from, marked "not run (setup task)".
 
 - `git add` only the files you changed (for a `[setup]` task: only `CLAUDE.md`; never `.env`, local
   settings, databases or build output), then commit on the task branch with a message like `Forge #<id>: <title>` plus a short body.
-- Don't push and don't merge. The user reviews first.
+- Don't push and don't merge. In repos whose merge policy is `auto`, the work queue's auto-merge
+  pipeline (an independent reviewer + every check) may merge it after you hand back; otherwise the
+  user reviews and merges. You never merge, in any repo.
 - Record the short commit hash (`git rev-parse --short HEAD`).
 
 ## 9. Hand back

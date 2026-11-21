@@ -33,6 +33,8 @@
     "test:queue": "node scripts/queue-smoke.ts",
     "test:review": "node scripts/review-smoke.ts",
     "test:update": "node scripts/update-smoke.ts",
+    "test:automerge": "node scripts/automerge-smoke.ts",
+    "test:launch": "node scripts/launch-smoke.ts",
     "install:shortcuts": "powershell -NoProfile -ExecutionPolicy Bypass -File tools/shortcuts/install-shortcuts.ps1"
   },
   "devDependencies": {

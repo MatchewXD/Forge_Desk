@@ -1,0 +1,427 @@
+// Test of auto-merge mode (Forge #207) against throwaway git repos, temp databases and a stub
+// reviewer (never Claude, never the real repos or DB):
+//   npm run test:automerge
+// Covers: merge-policy defaults and saving; a stop condition per category (money / credentials /
+// deleting data / PC control / [manual] / "Matt reviews"); the reviewer verdict parser; the pipeline:
+// PASS → merged (--no-ff, minor version bump, checks, installer build, task done, notes), two tasks
+// merged one after the other (the second built on the first), reviewer CONCERN → manual, a failing
+// check → manual (merge taken back out), a stop condition → manual, manual policy (reviewer note
+// only), paused, off; the DB backup before a migration merge (+ keep the last 10); Undo (git revert
+// -m 1 with a later merge on top, version moved forward, rebuild, task back in Review); the DB
+// restore at start; the Brief's "Merged today" card; the Review page waiting while a pipeline runs;
+// the hidden test-launch window options; and that nothing is ever pushed.
+import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+import { TaskRepository, openDatabase, toLocalDateString } from '../src/shared/db/index.ts'
+import {
+  AutoMergePipeline,
+  AutoMergeStore,
+  ReviewService,
+  applyPendingRestore,
+  backupDatabase,
+  defaultMergePolicy,
+  detectStopConditions,
+  hasMigration,
+  parseReviewerVerdict,
+  requestRestore,
+  type Reviewer
+} from '../src/shared/review/index.ts'
+import { mergedTodayCard, type BriefContext } from '../src/shared/brief/cards.ts'
+import { TEST_LAUNCH_FLAG, isTestLaunch, showWhenReady, windowModeOptions } from '../src/shared/update/launch.ts'
+
+Object.assign(process.env, {
+  GIT_AUTHOR_NAME: 't',
+  GIT_AUTHOR_EMAIL: 't@example.com',
+  GIT_COMMITTER_NAME: 't',
+  GIT_COMMITTER_EMAIL: 't@example.com'
+})
+
+const root = mkdtempSync(join(tmpdir(), 'forge-automerge-'))
+const g = (cwd: string, ...a: string[]): string => execFileSync('git', a, { cwd, encoding: 'utf8' }).trim()
+const write = (dir: string, file: string, text: string): void => {
+  mkdirSync(join(dir, file, '..'), { recursive: true })
+  writeFileSync(join(dir, file), text)
+}
+const commitAll = (dir: string, msg: string): void => {
+  g(dir, 'add', '-A')
+  g(dir, 'commit', '-q', '-m', msg)
+}
+const version = (dir: string): string => JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')).version
+
+let passed = 0
+const test = async (name: string, fn: () => void | Promise<void>): Promise<void> => {
+  await fn()
+  passed++
+  console.log(`  ok  ${name}`)
+}
+
+const dbPath = join(root, 'data', 'forge-desk.db')
+const backupDir = join(root, 'data', 'backups')
+const db = openDatabase(dbPath)
+const repo = new TaskRepository(db)
+const store = new AutoMergeStore(db, repo)
+
+try {
+  console.log('automerge-smoke')
+
+  // ---------- policy ----------
+  await test('merge policy defaults: auto for Forge Desk / Art Projects / Hive Mind Domination, manual otherwise', () => {
+    assert.equal(defaultMergePolicy('E:\\Coding\\Forge_Desk'), 'auto')
+    assert.equal(defaultMergePolicy('e:/coding/forge_desk/'), 'auto')
+    assert.equal(defaultMergePolicy('/e/Coding/Art_Projects'), 'auto')
+    assert.equal(defaultMergePolicy('E:\\Coding\\Hive_Mind_Domination'), 'auto')
+    assert.equal(defaultMergePolicy('E:\\Coding\\TFWebsite_2'), 'manual')
+    assert.equal(defaultMergePolicy('E:\\Coding\\Brand_New'), 'manual')
+    assert.equal(defaultMergePolicy(null), 'manual')
+    const v = repo.createTask({ title: 'Policies' })
+    const fd = repo.createTask({ parentId: v.id, title: 'Forge Desk', repoPath: 'E:\\Coding\\Forge_Desk' })
+    const tf = repo.createTask({ parentId: v.id, title: 'TF Website', repoPath: 'E:\\Coding\\TFWebsite_2' })
+    const fresh = repo.createTask({ parentId: v.id, title: 'New one', repoPath: 'E:\\Coding\\New_One' })
+    const none = repo.createTask({ parentId: v.id, title: 'No repo' })
+    const list = new Map(store.listPolicies().map((p) => [p.projectId, p]))
+    assert.equal(list.get(fd.id)!.policy, 'auto')
+    assert.equal(list.get(tf.id)!.policy, 'manual')
+    assert.equal(list.get(fresh.id)!.policy, 'manual')
+    assert.ok(!list.has(none.id), 'projects without a repo path have no policy')
+    assert.deepEqual([store.setPolicy(fresh.id, 'auto').policy, store.getPolicy(fresh.id).isDefault], ['auto', false])
+    assert.equal(store.policyForRepo('e:/coding/new_one'), 'auto')
+    assert.equal(store.setPolicy(fresh.id, null).policy, 'manual')
+    assert.throws(() => store.setPolicy(none.id, 'auto'), /no Repo path/)
+    const s = store.settings()
+    assert.deepEqual([s.enabled, s.paused, s.running], [true, false, null])
+    for (const p of [fd, tf, fresh, none]) repo.updateTask(p.id, { repoPath: null })
+  })
+
+  // ---------- stop conditions ----------
+  const diffOf = (file: string, ...added: string[]): string =>
+    `diff --git a/${file} b/${file}\n--- a/${file}\n+++ b/${file}\n@@ -1 +1,${added.length} @@\n${added.map((l) => `+${l}`).join('\n')}\n`
+  const stops = (files: string[], diff: string, extra: Partial<{ title: string; description: string; notes: string[] }> = {}) =>
+    detectStopConditions({ files, diff, title: extra.title ?? 'A task', description: extra.description ?? '', notes: extra.notes ?? [] }).map(
+      (c) => c.category
+    )
+
+  await test('stop conditions: one per category, and a clean change has none', () => {
+    assert.deepEqual(stops(['src/shared/money/repository.ts'], diffOf('src/shared/money/repository.ts', 'const x = 1')), ['money'])
+    assert.deepEqual(stops(['src/app.ts'], diffOf('src/app.ts', 'const s = new MoneyService()')), ['money'])
+    assert.deepEqual(stops(['src/shared/email/credentials.ts'], diffOf('src/shared/email/credentials.ts', 'x')), ['credentials'])
+    assert.deepEqual(stops(['src/keys.ts'], diffOf('src/keys.ts', "const key = 'sk-ant-api03-abcdefghijklmnop'")), ['credentials'])
+    assert.deepEqual(stops(['src/db.ts'], diffOf('src/db.ts', 'DROP TABLE tasks;')), ['delete-data'])
+    assert.deepEqual(stops(['src/db.ts'], diffOf('src/db.ts', "db.exec('DELETE FROM ideas WHERE 1')")), ['delete-data'])
+    assert.deepEqual(stops(['src/power.ts'], diffOf('src/power.ts', "run('shutdown /s /t 0')")), ['pc-control'])
+    assert.deepEqual(stops(['src/kill.ts'], diffOf('src/kill.ts', 'process.kill(pid)')), ['pc-control'])
+    assert.deepEqual(stops(['src/boot.ts'], diffOf('src/boot.ts', 'app.setLoginItemSettings({ openAtLogin: true })')), ['pc-control'])
+    assert.deepEqual(stops(['src/a.ts'], diffOf('src/a.ts', 'x'), { title: '[manual] Change the rules' }), ['manual-tag'])
+    assert.deepEqual(stops(['src/a.ts'], diffOf('src/a.ts', 'x'), { description: 'Build it. Matt reviews this one.' }), ['matt-reviews'])
+    assert.deepEqual(stops(['src/a.ts'], diffOf('src/a.ts', 'x'), { notes: ['This task itself is manual: leave it in Review for Matt.'] }), ['matt-reviews'])
+    assert.deepEqual(stops(['src/feature.ts'], diffOf('src/feature.ts', 'export const add = (a, b) => a + b')), [])
+    // Docs and tests may mention these words without counting.
+    assert.deepEqual(stops(['README.md', 'scripts/x-smoke.ts'], diffOf('README.md', 'Use shutdown /s to …') + diffOf('scripts/x-smoke.ts', 'DROP TABLE t')), [])
+    assert.equal(hasMigration(['src/shared/db/schema.ts']), true)
+    assert.equal(hasMigration(['db/migrations/004_add.sql']), true)
+    assert.equal(hasMigration(['src/feature.ts', 'README.md']), false)
+  })
+
+  await test('reviewer verdict: PASS / CONCERN, summary, anything unclear = CONCERN', () => {
+    const p = parseReviewerVerdict('All good.\nSUMMARY: Day-job timer: starts at 6 AM\nVERDICT: PASS')
+    assert.deepEqual([p.verdict, p.summary, p.body], ['PASS', 'Day-job timer: starts at 6 AM', 'All good.'])
+    assert.equal(parseReviewerVerdict('**VERDICT:** CONCERN\nbad stuff').verdict, 'CONCERN')
+    assert.equal(parseReviewerVerdict('VERDICT: PASS\n…\nVERDICT: CONCERN').verdict, 'CONCERN', 'the last verdict wins')
+    assert.equal(parseReviewerVerdict('Looks fine to me').verdict, 'CONCERN', 'no verdict = concern')
+    assert.equal(parseReviewerVerdict('').verdict, 'CONCERN')
+  })
+
+  // ---------- a throwaway repo with a bare origin ----------
+  const remote = join(root, 'origin.git')
+  const work = join(root, 'Coding', 'alpha')
+  mkdirSync(work, { recursive: true })
+  g(root, 'init', '-q', '--bare', '-b', 'main', remote)
+  g(work, 'init', '-q', '-b', 'main')
+  g(work, 'config', 'core.autocrlf', 'false')
+  write(work, 'CLAUDE.md', '# Alpha\n\n**Verification commands:** `node check.mjs`\n')
+  write(work, 'check.mjs', "import { existsSync } from 'node:fs'\nif (existsSync('BREAK')) { console.error('check failed: BREAK exists'); process.exit(1) }\nconsole.log('checks ok')\n")
+  // A fake installer build: writes dist/built-<version>.txt (dist/ is ignored, so the tree stays clean).
+  write(work, 'dist.mjs', "import { mkdirSync, writeFileSync, readFileSync } from 'node:fs'\nconst v = JSON.parse(readFileSync('package.json', 'utf8')).version\nmkdirSync('dist', { recursive: true })\nwriteFileSync('dist/built-' + v + '.txt', v)\n")
+  write(work, '.gitignore', 'dist/\n')
+  write(work, 'package.json', JSON.stringify({ name: 'alpha', version: '0.1.0', private: true }, null, 2) + '\n')
+  write(work, 'package-lock.json', JSON.stringify({ name: 'alpha', version: '0.1.0', lockfileVersion: 3, packages: { '': { name: 'alpha', version: '0.1.0' } } }, null, 2) + '\n')
+  write(work, 'app.txt', 'base\n')
+  commitAll(work, 'init')
+  g(work, 'remote', 'add', 'origin', remote)
+  g(work, 'push', '-q', 'origin', 'main') // the test's own setup push; the pipeline must never push
+  const originHead = g(remote, 'rev-parse', 'main')
+
+  const v = repo.createTask({ title: 'V' })
+  const project = repo.createTask({ parentId: v.id, title: 'Alpha', repoPath: work })
+  const ms = repo.createTask({ parentId: project.id, title: 'M' })
+  assert.equal(store.getPolicy(project.id).policy, 'manual', 'a new project defaults to manual')
+  store.setPolicy(project.id, 'auto')
+
+  /** A finished task: its branch made from the current main with `files`, handed back with a report. */
+  const finished = (title: string, files: Record<string, string>, description = 'Do the thing.'): { id: number; branch: string } => {
+    const t = repo.createTask({ parentId: ms.id, title, assignee: 'claude-code', description })
+    const branch = `claude/task-${t.id}-x`
+    g(work, 'switch', '-q', 'main')
+    g(work, 'switch', '-q', '-c', branch)
+    for (const [f, text] of Object.entries(files)) write(work, f, text)
+    commitAll(work, `Forge #${t.id}: ${title}`)
+    const commit = g(work, 'rev-parse', '--short', 'HEAD')
+    g(work, 'switch', '-q', 'main')
+    repo.addNote(t.id, `## Done: ${title}\n**Repo:** \`${work}\` · **Branch:** \`${branch}\` · **Commit:** \`${commit}\`\n\n### Needs your attention\n- Nothing.\n`, 'claude-code')
+    repo.updateTask(t.id, { status: 'review' })
+    return { id: t.id, branch }
+  }
+
+  let verdict = 'PASS'
+  const prompts: string[] = []
+  const reviewer: Reviewer = async ({ prompt }) => {
+    prompts.push(prompt)
+    return { ok: true, output: `Checked the diff.\nSUMMARY: Plain summary ${prompts.length}\nVERDICT: ${verdict}` }
+  }
+  const review = new ReviewService(repo)
+  const pipeline = new AutoMergePipeline({ store, review, tasks: repo, reviewer, dbPath, backupDir, forgeDeskRepo: work, distCommand: 'node dist.mjs' })
+  const notesOf = (id: number): string[] => repo.listNotes(id).map((n) => n.text)
+
+  let first: { id: number; branch: string; entryId: number } | null = null
+  await test('reviewer PASS + checks pass → merged --no-ff, version bumped, installer built, task done', async () => {
+    const t = finished('Add feature A', { 'a.txt': 'feature A\n' }, 'Add a.txt with feature A.')
+    const r = await pipeline.run(t.id)
+    assert.equal(r.outcome, 'merged')
+    if (r.outcome !== 'merged') return
+    assert.equal(g(work, 'rev-parse', '--abbrev-ref', 'HEAD'), 'main')
+    assert.equal(g(work, 'rev-list', '--parents', '-n', '1', 'HEAD').split(' ').length, 3, 'a merge commit (--no-ff)')
+    assert.ok(existsSync(join(work, 'a.txt')))
+    assert.equal(version(work), '0.2.0')
+    assert.equal(r.entry.version, '0.2.0')
+    assert.equal(repo.getTask(t.id)!.status, 'done')
+    assert.ok(existsSync(join(work, 'dist', 'built-0.2.0.txt')), 'npm run dist (stub) ran after the merge')
+    assert.match(r.entry.build ?? '', /^built/)
+    assert.equal(r.entry.reviewerVerdict, 'PASS')
+    assert.equal(r.entry.summary, 'Plain summary 1')
+    const notes = notesOf(t.id)
+    assert.ok(notes.some((n) => n.startsWith('## Reviewer: PASS')))
+    assert.ok(notes.some((n) => n.startsWith('## Auto-merged') && n.includes('revert -m 1') && n.includes(r.entry.mergeCommit!)))
+    assert.ok(prompts[0].includes('Add a.txt with feature A.') && prompts[0].includes('+feature A'), 'reviewer got the spec and the diff')
+    assert.deepEqual(g(work, 'status', '--porcelain'), '')
+    first = { ...t, entryId: r.entry.id }
+  })
+
+  await test('two queued tasks merge one after the other; the second is built on the first', async () => {
+    const mainAfterFirst = g(work, 'rev-parse', 'main')
+    const t = finished('Add feature B', { 'b.txt': 'feature B\n', 'app.txt': 'base\nB edits app\n' })
+    assert.equal(g(work, 'merge-base', t.branch, 'main'), mainAfterFirst, 'B branched from the freshly merged main')
+    const r = await pipeline.run(t.id)
+    assert.equal(r.outcome, 'merged')
+    assert.equal(version(work), '0.3.0')
+    assert.ok(existsSync(join(work, 'a.txt')) && existsSync(join(work, 'b.txt')))
+    const merges = g(work, 'log', '--merges', '--format=%s', 'main').split('\n')
+    assert.equal(merges.length, 2)
+    assert.match(merges[0], /Add feature B/)
+    assert.match(merges[1], /Add feature A/)
+  })
+
+  await test('reviewer CONCERN → manual: nothing merged, task stays in Review with the reason', async () => {
+    verdict = 'CONCERN'
+    const before = g(work, 'rev-parse', 'main')
+    const t = finished('Risky change', { 'c.txt': 'c\n' })
+    const r = await pipeline.run(t.id)
+    verdict = 'PASS'
+    assert.equal(r.outcome, 'manual')
+    assert.equal(g(work, 'rev-parse', 'main'), before)
+    assert.equal(repo.getTask(t.id)!.status, 'review')
+    if (r.outcome === 'manual') assert.match(r.entry.reasons.join(' '), /reviewer raised a concern/)
+    assert.ok(notesOf(t.id).some((n) => n.startsWith('**Auto-merge stopped; left in Review for Matt.**')))
+  })
+
+  await test('a failing check → manual: the merge is taken back out', async () => {
+    const before = g(work, 'rev-parse', 'main')
+    const t = finished('Breaks the checks', { BREAK: 'x\n' })
+    const r = await pipeline.run(t.id)
+    assert.equal(r.outcome, 'manual')
+    if (r.outcome === 'manual') assert.match(r.entry.reasons[0], /node check\.mjs.*failed/)
+    assert.equal(g(work, 'rev-parse', 'main'), before, 'main is back where it was')
+    assert.equal(version(work), '0.3.0')
+    assert.equal(repo.getTask(t.id)!.status, 'review')
+    assert.deepEqual(g(work, 'status', '--porcelain'), '')
+  })
+
+  await test('a stop condition in the diff (PC control) → manual', async () => {
+    const before = g(work, 'rev-parse', 'main')
+    const t = finished('Power button', { 'src/power.mjs': "run('shutdown /s /t 0')\n" })
+    const r = await pipeline.run(t.id)
+    assert.equal(r.outcome, 'manual')
+    if (r.outcome === 'manual') assert.match(r.entry.reasons.join(' '), /controls the PC/)
+    assert.equal(g(work, 'rev-parse', 'main'), before)
+  })
+
+  await test('a [manual] task / "Matt reviews" spec → manual', async () => {
+    const t1 = finished('[manual] Change merge rules', { 'd.txt': 'd\n' })
+    assert.equal((await pipeline.run(t1.id)).outcome, 'manual')
+    const t2 = finished('Spec says so', { 'e.txt': 'e\n' }, 'Do it. Matt reviews this one himself.')
+    const r = await pipeline.run(t2.id)
+    assert.equal(r.outcome, 'manual')
+    if (r.outcome === 'manual') assert.match(r.entry.reasons.join(' '), /Matt reviews/)
+  })
+
+  await test('manual policy: the reviewer still writes a "safe to merge?" note; Matt merges', async () => {
+    store.setPolicy(project.id, 'manual')
+    const before = g(work, 'rev-parse', 'main')
+    const t = finished('Website-like change', { 'f.txt': 'f\n' })
+    const r = await pipeline.run(t.id)
+    store.setPolicy(project.id, 'auto')
+    assert.equal(r.outcome, 'manual')
+    assert.equal(g(work, 'rev-parse', 'main'), before)
+    const notes = notesOf(t.id)
+    assert.ok(notes.some((n) => n.startsWith('## Reviewer: PASS') && n.includes('Safe to merge? **Yes**')))
+    assert.ok(notes.some((n) => n.startsWith('**Left in Review for Matt** (merge policy: manual)')))
+    repo.updateTask(t.id, { status: 'blocked' }) // out of the way
+  })
+
+  await test('paused → manual; off → the pipeline does nothing', async () => {
+    store.setPaused(true)
+    const t = finished('While paused', { 'g.txt': 'g\n' })
+    const r = await pipeline.run(t.id)
+    store.setPaused(false)
+    assert.equal(r.outcome, 'manual')
+    if (r.outcome === 'manual') assert.equal(r.entry.reasons[0], 'auto-merge is paused')
+    store.setEnabled(false)
+    const t2 = finished('While off', { 'h.txt': 'h\n' })
+    const notesBefore = notesOf(t2.id).length
+    const r2 = await pipeline.run(t2.id)
+    store.setEnabled(true)
+    assert.deepEqual([r2.outcome, (r2 as { reason: string }).reason], ['skipped', 'auto-merge is off'])
+    assert.equal(notesOf(t2.id).length, notesBefore, 'no reviewer, no notes')
+    for (const id of [t.id, t2.id]) repo.updateTask(id, { status: 'blocked' })
+  })
+
+  let migrationEntry = 0
+  await test('a migration merge in Forge Desk backs up the DB first (VACUUM INTO, read-only source)', async () => {
+    repo.createTask({ title: 'Marker before the backup' })
+    const t = finished('Add a table', { 'src/shared/db/schema.ts': 'export const MIGRATIONS = ["CREATE TABLE x (id INTEGER)"]\n' })
+    const r = await pipeline.run(t.id)
+    assert.equal(r.outcome, 'merged')
+    if (r.outcome !== 'merged') return
+    assert.equal(r.entry.hadMigration, true)
+    assert.ok(r.entry.backupPath && existsSync(r.entry.backupPath), 'backup file exists')
+    assert.ok(r.entry.backupPath!.startsWith(backupDir))
+    const copy = new DatabaseSync(r.entry.backupPath!, { readOnly: true })
+    const titles = (copy.prepare('SELECT title FROM tasks').all() as { title: string }[]).map((x) => x.title)
+    copy.close()
+    assert.ok(titles.includes('Marker before the backup'))
+    assert.ok(notesOf(t.id).some((n) => n.includes(r.entry.backupPath!)), 'backup path recorded on the task')
+    migrationEntry = r.entry.id
+  })
+
+  await test('backups: timestamped, only the newest 10 are kept', () => {
+    const dir = join(root, 'many-backups')
+    const base = Date.parse('2026-11-20T10:00:00')
+    for (let i = 0; i < 12; i++) backupDatabase(dbPath, dir, new Date(base + i * 60_000))
+    const files = readdirSync(dir).sort()
+    assert.equal(files.length, 10)
+    assert.match(files[0], /^forge-desk-20261120-1002\d\d\.db$/, 'the two oldest were removed')
+  })
+
+  await test('Undo: git revert -m 1 with a later merge on top, version moved forward, rebuild, back in Review', async () => {
+    const entry = store.entry(first!.entryId)
+    const beforeVersion = version(work) // 0.4.0 after the migration merge
+    const r = await pipeline.undo(first!.entryId)
+    assert.equal(g(work, 'rev-parse', '--abbrev-ref', 'HEAD'), 'main')
+    assert.ok(!existsSync(join(work, 'a.txt')), 'feature A is reverted')
+    assert.ok(existsSync(join(work, 'b.txt')), 'the later merge stays')
+    assert.equal(g(work, 'rev-list', '--parents', '-n', '1', 'HEAD').split(' ').length, 2, 'a plain revert commit')
+    assert.match(g(work, 'log', '-1', '--format=%s'), /^Revert auto-merge of claude\/task-\d+-x/)
+    assert.equal(beforeVersion, '0.4.0')
+    assert.equal(version(work), '0.5.0', 'version is newer than anything installed')
+    assert.equal(JSON.parse(readFileSync(join(work, 'package-lock.json'), 'utf8')).packages[''].version, '0.5.0')
+    assert.equal(r.version, '0.5.0')
+    assert.ok(r.build?.ok && existsSync(join(work, 'dist', 'built-0.5.0.txt')), 'rebuilt')
+    assert.equal(r.backupPath, null, 'that merge had no migration')
+    assert.equal(repo.getTask(first!.id)!.status, 'review')
+    assert.ok(store.entry(first!.entryId).undoneAt)
+    assert.equal(entry.mergeCommit !== null, true)
+    await assert.rejects(pipeline.undo(first!.entryId), /Already undone/)
+    assert.deepEqual(g(work, 'status', '--porcelain'), '')
+    // Undo of the migration merge offers its backup.
+    const r2 = await pipeline.undo(migrationEntry, { rebuild: false })
+    assert.ok(r2.backupPath && existsSync(r2.backupPath))
+    assert.equal(r2.build, null)
+  })
+
+  await test('restore a backup at start: safety copy kept, backup swapped in; only from the backups folder', () => {
+    const dir = join(root, 'restore')
+    mkdirSync(dir, { recursive: true })
+    const live = join(dir, 'forge-desk.db')
+    let d = openDatabase(live)
+    new TaskRepository(d).createTask({ title: 'Before' })
+    d.close()
+    const backup = backupDatabase(live)
+    d = openDatabase(live)
+    new TaskRepository(d).createTask({ title: 'After (lost on restore)' })
+    d.close()
+    assert.throws(() => requestRestore(live, join(root, 'elsewhere.db')), /backups folder/)
+    requestRestore(live, backup)
+    const done = applyPendingRestore(live)!
+    assert.equal(done.restored, backup)
+    assert.ok(done.safetyCopy && existsSync(done.safetyCopy))
+    d = openDatabase(live)
+    const titles = new TaskRepository(d).listTasks().map((t) => t.title)
+    d.close()
+    assert.deepEqual(titles, ['Before'])
+    assert.equal(applyPendingRestore(live), null, 'only once')
+  })
+
+  await test('nothing was ever pushed', () => {
+    assert.equal(g(remote, 'rev-parse', 'main'), originHead)
+    assert.equal(g(remote, 'branch', '--list').split('\n').filter(Boolean).length, 1)
+  })
+
+  await test('the Review page waits while a pipeline runs in that repo', () => {
+    const running = { taskId: 1, repoPath: work, pid: process.pid, startedAt: new Date().toISOString(), logPath: null }
+    const t = finished('Waits for the pipeline', { 'w.txt': 'w\n' })
+    const blocked = new ReviewService(repo, { autoMergeRunning: () => running })
+    assert.ok(blocked.planMerge(t.id).blockers.some((b) => /auto-merge is working on #1/.test(b)))
+    assert.ok(!blocked.planMerge(t.id, { auto: true }).blockers.some((b) => /auto-merge/.test(b)))
+    // The stored marker: alive only while its process is.
+    store.setRunning(running)
+    assert.equal(store.running()?.taskId, 1)
+    store.setRunning({ ...running, pid: 999_999_999 })
+    assert.equal(store.running(), null, 'a dead process does not count')
+    store.clearRunning(999_999_999)
+    repo.updateTask(t.id, { status: 'blocked' })
+  })
+
+  await test('Brief: "Merged today" lists merges (with Undo) and "Needs you: n (reason)"', () => {
+    const today = toLocalDateString()
+    const ctx = { since: new Date(0).toISOString(), now: new Date(), today, tasks: repo, autoMerges: store.onDay(today) } as unknown as BriefContext
+    const card = mergedTodayCard.build(ctx)!
+    assert.ok(card)
+    assert.equal(card.page, 'review')
+    assert.match(card.summary, /merged/)
+    assert.match(card.summary, /Needs you: \d+/)
+    assert.ok(card.lines.some((l) => l.autoMergeId != null && l.tone === 'good'), 'a live merge with Undo')
+    assert.ok(card.lines.some((l) => l.text.startsWith('Needs you: #') && l.tone === 'warn'))
+    assert.equal(mergedTodayCard.build({ ...ctx, autoMerges: [] }), null)
+  })
+
+  await test('test launches stay invisible: never shown, no focus, no taskbar', () => {
+    assert.equal(isTestLaunch(['electron', '.', TEST_LAUNCH_FLAG]), true)
+    assert.equal(isTestLaunch(['electron', '.'], { FORGE_DESK_TEST_LAUNCH: '1' }), true)
+    assert.equal(isTestLaunch(['electron', '.'], {}), false)
+    const hidden = windowModeOptions(true)
+    assert.equal(hidden.show, false)
+    assert.equal(hidden.skipTaskbar, true)
+    assert.equal(hidden.focusable, false)
+    assert.ok((hidden.x ?? 0) < -10000 && (hidden.y ?? 0) < -10000, 'off-screen as a second guard')
+    assert.equal(showWhenReady(true), false)
+    assert.equal(showWhenReady(false), true)
+    assert.equal(windowModeOptions(false).skipTaskbar, undefined)
+  })
+
+  console.log(`automerge-smoke: ${passed} checks passed`)
+} finally {
+  db.close()
+  rmSync(root, { recursive: true, force: true, maxRetries: 3 })
+}

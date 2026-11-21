@@ -153,6 +153,7 @@ try {
     'get_health_week',
     'get_hot_topics',
     'get_lifetime_time',
+    'get_merge_policy',
     'get_queue_status',
     'get_task',
     'get_time_report',
@@ -176,7 +177,9 @@ try {
     'remove_from_up_next',
     'remove_watch_channel',
     'search_assets',
+    'set_auto_merge_paused',
     'set_countdown',
+    'set_merge_policy',
     'set_queue_paused',
     'set_queue_shutdown_when_done',
     'set_timer_start',
@@ -318,6 +321,27 @@ try {
   assert.ok(scoped.length > 0 && scoped.every((t: any) => t.assignee === 'me'))
   assert.deepEqual(await call('list_tasks', { under_id: proj2.id }), [])
   assert.equal((await call('update_task', { id: proj2.id, repo_path: null })).repoPath, null)
+
+  // Auto-merge mode (Forge #207): merge policies (defaults: auto only for the known safe repos) + pause
+  {
+    const fd = await call('create_task', { title: 'Forge Desk', parent_id: vision.id, repo_path: 'E:\\Coding\\Forge_Desk' })
+    let mp = await call('get_merge_policy', {})
+    const byId = new Map(mp.policies.map((p: any) => [p.projectId, p]))
+    assert.equal((byId.get(fd.id) as any).policy, 'auto')
+    assert.equal((byId.get(project.id) as any).policy, 'manual') // E:\Coding\Some_Repo: new = manual
+    assert.equal((byId.get(project.id) as any).isDefault, true)
+    assert.deepEqual([mp.settings.enabled, mp.settings.paused, mp.settings.running], [true, false, null])
+    mp = await call('get_merge_policy', { repo_path: 'e:/coding/forge_desk/' })
+    assert.deepEqual(mp.policies.map((p: any) => p.projectId), [fd.id])
+    const set = await call('set_merge_policy', { project_id: fd.id, policy: 'manual' })
+    assert.deepEqual([set.policy, set.isDefault], ['manual', false])
+    assert.equal((await call('set_merge_policy', { project_id: fd.id, policy: null })).policy, 'auto')
+    await assert.rejects(call('set_merge_policy', { project_id: ms1.id, policy: 'auto' }), /not found/)
+    assert.equal((await call('set_auto_merge_paused', { paused: true })).paused, true)
+    assert.equal((await call('get_merge_policy', { project_id: fd.id })).settings.paused, true)
+    assert.equal((await call('set_auto_merge_paused', { paused: false })).paused, false)
+    await call('update_task', { id: fd.id, repo_path: null })
+  }
 
   // Work-queue status + pause/resume (the runner itself is driven by scripts/queue.ts)
   let qs = await call('get_queue_status')

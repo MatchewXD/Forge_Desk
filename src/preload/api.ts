@@ -91,6 +91,13 @@ import type {
 } from '../shared/review/model.ts'
 import type { Brief } from '../shared/brief/model.ts'
 import type {
+  AutoMergeEntry,
+  AutoMergeSettings,
+  AutoMergeUndoResult,
+  MergePolicy,
+  ProjectMergePolicy
+} from '../shared/review/policy.ts'
+import type {
   VideoAddResult,
   VideoHistoryPoint,
   VideoRefreshResult,
@@ -272,6 +279,7 @@ export interface ForgeApi {
   money: MoneyApi
   review: ReviewApi
   update: UpdateApi
+  autoMerge: AutoMergeApi
   ideas: IdeasApi
   time: TimeApi
   dayJob: DayJobApi
@@ -417,10 +425,34 @@ export interface UpdateApi {
    * installer and quit so it can replace the app. Resolves with the result (only failures are seen).
    */
   rebuild(): Promise<UpdateBuildResult>
+  /** The installer for the newer version if it is already built (auto-merge runs npm run dist), else null */
+  readyInstaller(): Promise<string | null>
+  /** "Update ready – Install": start that installer and quit (only on a click) */
+  install(): Promise<{ ok: boolean; message: string }>
   /** Pushed after each check */
   onStatus(cb: (s: UpdateStatus) => void): () => void
   /** Build output, as it arrives */
   onOutput(cb: (chunk: string) => void): () => void
+}
+
+/** Auto-merge mode (Forge #207): merge policy per project, the switches, the log, Undo. */
+export interface AutoMergeOverview {
+  settings: AutoMergeSettings
+  policies: ProjectMergePolicy[]
+  /** Newest first (last 50) */
+  log: AutoMergeEntry[]
+}
+
+export interface AutoMergeApi {
+  get(): Promise<AutoMergeOverview>
+  /** null = back to the default */
+  setPolicy(projectId: number, policy: MergePolicy | null): Promise<ProjectMergePolicy>
+  setEnabled(on: boolean): Promise<AutoMergeSettings>
+  setPaused(paused: boolean): Promise<AutoMergeSettings>
+  /** git revert -m 1 of the merge, version bump, rebuild (Forge Desk); the task goes back to Review */
+  undo(entryId: number): Promise<AutoMergeUndoResult>
+  /** Restore the DB backup made before that merge: Forge Desk restarts and swaps it in first */
+  restoreBackup(entryId: number): Promise<{ restarting: boolean }>
 }
 
 /** Idea Vault: ideas that aren't tasks yet. */
@@ -674,6 +706,14 @@ export const CHANNELS = {
   updateStatus: 'update:status',
   updateCheck: 'update:check',
   updateRebuild: 'update:rebuild',
+  updateReadyInstaller: 'update:readyInstaller',
+  updateInstall: 'update:install',
+  autoMergeGet: 'autoMerge:get',
+  autoMergeSetPolicy: 'autoMerge:setPolicy',
+  autoMergeSetEnabled: 'autoMerge:setEnabled',
+  autoMergeSetPaused: 'autoMerge:setPaused',
+  autoMergeUndo: 'autoMerge:undo',
+  autoMergeRestoreBackup: 'autoMerge:restoreBackup',
   updateChanged: 'update:changed',
   updateOutput: 'update:output',
   ideasSearch: 'ideas:search',

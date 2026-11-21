@@ -15,6 +15,8 @@ export function UpdateBanner(): React.JSX.Element | null {
   const [log, setLog] = useState('')
   const [running, setRunning] = useState(false)
   const [result, setResult] = useState<UpdateBuildResult | null>(null)
+  // Auto-merge (Forge #207) already ran npm run dist: then it's just "Install".
+  const [ready, setReady] = useState<string | null>(null)
   const logRef = useRef<HTMLPreElement>(null)
 
   useEffect(() => {
@@ -30,6 +32,11 @@ export function UpdateBanner(): React.JSX.Element | null {
   useEffect(() => {
     if (logRef.current) logRef.current.scrollTop = logRef.current.scrollHeight
   }, [log])
+
+  useEffect(() => {
+    if (!status?.available) return setReady(null)
+    void window.forge.update.readyInstaller().then(setReady, () => setReady(null))
+  }, [status?.checkoutVersion, status?.available, status?.checkedAt])
 
   const building = running || Boolean(status?.building)
   if (!status?.enabled || !status.available || !status.checkoutVersion) return null
@@ -47,6 +54,15 @@ export function UpdateBanner(): React.JSX.Element | null {
       setRunning(false)
     }
   }
+  const install = async (): Promise<void> => {
+    setRunning(true)
+    try {
+      const r = await window.forge.update.install()
+      setResult({ ok: r.ok, message: r.message, installer: ready, exitCode: null })
+    } finally {
+      setRunning(false)
+    }
+  }
   const dismiss = (): void => {
     savePref('updateDismissed', status.checkoutVersion)
     setDismissed(status.checkoutVersion)
@@ -57,7 +73,7 @@ export function UpdateBanner(): React.JSX.Element | null {
   return (
     <div className="update-banner" role="status">
       <div className="update-head">
-        <strong>A newer Forge Desk is ready. Rebuild and install?</strong>
+        <strong>{ready ? 'Update ready – Install' : 'A newer Forge Desk is ready. Rebuild and install?'}</strong>
         {!building && (
           <button type="button" className="icon-btn" onClick={dismiss} aria-label="Not now" title="Not now">
             ×
@@ -81,9 +97,12 @@ export function UpdateBanner(): React.JSX.Element | null {
           starts and Forge Desk closes so it can update.
         </p>
       )}
+      {ready && !building && !result && (
+        <p className="update-sub">The installer is already built. Install when it suits you; Forge Desk closes while it updates.</p>
+      )}
       {result && (
         <p className={result.ok ? 'update-ok' : 'update-error'}>
-          {result.ok ? `${result.message} Starting the installer…` : result.message}
+          {result.ok ? (ready ? result.message : `${result.message} Starting the installer…`) : result.message}
         </p>
       )}
       {log && (
@@ -92,14 +111,20 @@ export function UpdateBanner(): React.JSX.Element | null {
         </pre>
       )}
       <div className="btn-group">
-        <button
-          type="button"
-          className="btn primary"
-          disabled={building || status.blockers.length > 0 || Boolean(result?.ok)}
-          onClick={() => void rebuild()}
-        >
-          {building ? 'Building…' : result && !result.ok ? 'Try again' : 'Rebuild and install'}
-        </button>
+        {ready ? (
+          <button type="button" className="btn primary" disabled={building || Boolean(result?.ok)} onClick={() => void install()}>
+            Install
+          </button>
+        ) : (
+          <button
+            type="button"
+            className="btn primary"
+            disabled={building || status.blockers.length > 0 || Boolean(result?.ok)}
+            onClick={() => void rebuild()}
+          >
+            {building ? 'Building…' : result && !result.ok ? 'Try again' : 'Rebuild and install'}
+          </button>
+        )}
         {!building && (
           <button type="button" className="btn ghost" onClick={dismiss}>
             Not now

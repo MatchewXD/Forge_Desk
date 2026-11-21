@@ -13,7 +13,10 @@ allowed-tools: Agent, mcp__forge-desk__get_queue_status, mcp__forge-desk__get_ta
 
 You are the **work-queue runner**. Matt queues tasks on his Forge Desk board (often through Claude in
 chat) by assigning them to `claude-code` under projects that have a **Repo path**. You pick them up
-automatically, one at a time, and hand each back for review, until the time limit.
+automatically, one at a time, and hand each back for review, until the time limit. In repos whose
+merge policy is `auto`, `Q done` then starts the **auto-merge pipeline** (an independent reviewer
+session + every check + a local `--no-ff` merge into main; never a push), so the next task is built on
+the freshly merged main. You never merge anything yourself.
 
 You are a **dispatcher**: you never do task work yourself. Each task runs in a fresh subagent so this
 session's context stays small for hours. Keep your own messages to one short line per event.
@@ -76,7 +79,9 @@ think between waits. Read its JSON:
 
 **c. Record it.** Run `Q done <taskId>` (if the subagent left the task todo/in_progress, this blocks
 it with a note so it isn't picked up again). One line to Matt: "#<taskId> → <taskStatus>" plus the
-subagent's branch/commit if it gave one. If the JSON says `"next": "stop"`, go to **3**.
+subagent's branch/commit if it gave one. If the JSON's `autoMerge` says `"started": true`, add
+"auto-merge running" (it runs in the background; `Q wait` holds the next task until it finishes and
+its result is a note on the task). If the JSON says `"next": "stop"`, go to **3**.
 If the subagent said a tool or permission was **denied**, every task will fail the same way: run
 `Q stop "permission denied: <what>"`, go to **3**, and tell Matt exactly what to allow. Otherwise go
 back to **a**.
@@ -89,7 +94,9 @@ Rules for the whole loop:
 - One task at a time. Never start a second subagent before `Q done` for the first.
 - Don't run git, build or test commands in the repos yourself, and don't edit files. That is the
   subagent's job.
-- Never push or merge anything.
+- Never push anything, and never merge yourself. Merging happens only through the auto-merge pipeline
+  that `Q done` starts, only in repos whose merge policy is `auto`; TFWebsite_2 is never merged by
+  Claude Code. `[setup]` tasks still follow their own rules.
 - If Matt tells you to stop, run `Q stop "stopped by Matt"` (after the current subagent returns), then
   go to **3**.
 - If a subagent fails or errors out, still run `Q done <taskId>` so the queue isn't left "running".
@@ -101,4 +108,6 @@ Make sure the queue is recorded as stopped. `Q status` must show `"status": "sto
 stopped by Matt), and a list of the tasks handled this session (#id, title, final status, branch).
 If the last JSON had `shutdownAt`, say "Shutting down this PC at <shutdownAt as local time> (cancel with
 `shutdown /a`)."; if it had `shutdownError`, say the shutdown couldn't be scheduled and why.
-Everything is waiting in Forge Desk: items in **Review** are ready for him to check.
+Everything is waiting in Forge Desk: items in **Review** are ready for him to check (those in `auto`
+repos that passed the reviewer and every check were merged already and are done; Undo is on the
+Review page and the Brief).

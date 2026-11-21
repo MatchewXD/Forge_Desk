@@ -2,7 +2,8 @@ import { app, BrowserWindow, dialog, ipcMain, Notification, powerMonitor, shell 
 import { spawn } from 'node:child_process'
 import { readFile } from 'node:fs/promises'
 import { basename } from 'node:path'
-import { writeFileSync } from 'node:fs'
+import { existsSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
 import {
@@ -102,9 +103,24 @@ import {
   type TransactionQuery,
   type UpdateAccountInput
 } from '../shared/money/index.ts'
-import { ReviewService } from '../shared/review/index.ts'
+import {
+  AutoMergePipeline,
+  AutoMergeStore,
+  ReviewService,
+  applyPendingRestore,
+  requestRestore,
+  type MergePolicy
+} from '../shared/review/index.ts'
+import {
+  TEST_LAUNCH_RESULT_PREFIX,
+  isTestLaunch,
+  showWhenReady,
+  windowModeOptions,
+  type TestLaunchPage,
+  type TestLaunchResult
+} from '../shared/update/launch.ts'
 import { BriefService } from '../shared/brief/index.ts'
-import { UPDATE_CHECK_MINUTES, UpdateService, type UpdateStatus } from '../shared/update/index.ts'
+import { UPDATE_CHECK_MINUTES, UpdateService, installerFileName, type UpdateStatus } from '../shared/update/index.ts'
 import { AnthropicSummaryClient, validateApiKey } from '../shared/db/watch-anthropic.ts'
 import { CHANNELS, type IpcResult, type WatchSummarizerStatus } from '../preload/api'
 import { registerAssetScheme, setupAssets } from './assets'
@@ -130,6 +146,9 @@ let email: EmailService
 // Money data: separate encrypted file + Windows Credential Manager (see src/shared/money).
 const money = new MoneyService()
 let review: ReviewService
+/** Auto-merge mode (Forge #207): policies, switches, log; the pipeline here is only used for Undo. */
+let autoMerge: AutoMergeStore
+let autoMergePipeline: AutoMergePipeline
 let brief: BriefService
 let updates: UpdateService
 let lastUpdate: UpdateStatus | null = null
@@ -153,6 +172,11 @@ let hasYtDlp = false
 
 // The forge-asset:// scheme (asset files + thumbnails) must be registered before 'ready'.
 registerAssetScheme()
+
+// Test launch (`--test-launch`, Forge #207): open every page invisibly on a temp DB copy and report
+// console errors. Its own userData folder, so Matt's localStorage and settings are never touched.
+const testLaunch = isTestLaunch(process.argv, process.env)
+if (testLaunch) app.setPath('userData', join(tmpdir(), `forge-desk-test-launch-${process.pid}`))
 
 function handle<A extends unknown[], T>(channel: string, fn: (...args: A) => T | Promise<T>): void {
   ipcMain.handle(channel, async (_event, ...args): Promise<IpcResult<T>> => {
@@ -433,6 +457,24 @@ async function rebuildAndInstall() {
   child.unref()
   setTimeout(() => app.quit(), 2_000)
   return result
+}
+
+/** "Update ready – Install": the installer for the checkout's version is already built (auto-merge ran npm run dist). */
+function readyInstaller(): string | null {
+  const v = lastUpdate?.checkoutVersion
+  if (!lastUpdate?.available || !v) return null
+  const file = join(updates.checkoutPath, 'dist', installerFileName(v))
+  return existsSync(file) ? file : null
+}
+
+/** Start the already-built installer and quit (only on Matt's click; never automatically). */
+function installReady(): { ok: boolean; message: string } {
+  const installer = readyInstaller()
+  if (!installer) return { ok: false, message: 'No built installer for the new version; use Rebuild and install.' }
+  const child = spawn(installer, [], { detached: true, stdio: 'ignore', windowsHide: false })
+  child.unref()
+  setTimeout(() => app.quit(), 2_000)
+  return { ok: true, message: `Starting ${basename(installer)}; Forge Desk will close so it can update.` }
 }
 
 // ---- Money ----
@@ -744,6 +786,33 @@ function registerIpc(dbPath: string): void {
   handle(CHANNELS.updateStatus, () => lastUpdate ?? checkForUpdate())
   handle(CHANNELS.updateCheck, () => checkForUpdate())
   handle(CHANNELS.updateRebuild, () => rebuildAndInstall())
+  handle(CHANNELS.updateReadyInstaller, () => {
+    if (!lastUpdate) checkForUpdate()
+    return readyInstaller()
+  })
+  handle(CHANNELS.updateInstall, () => installReady())
+  // Auto-merge mode (Forge #207)
+  handle(CHANNELS.autoMergeGet, () => ({ settings: autoMerge.settings(), policies: autoMerge.listPolicies(), log: autoMerge.log().slice(0, 50) }))
+  handle(CHANNELS.autoMergeSetPolicy, (projectId: number, policy: MergePolicy | null) => autoMerge.setPolicy(projectId, policy))
+  handle(CHANNELS.autoMergeSetEnabled, (on: boolean) => autoMerge.setEnabled(on))
+  handle(CHANNELS.autoMergeSetPaused, (paused: boolean) => autoMerge.setPaused(paused))
+  handle(CHANNELS.autoMergeUndo, async (entryId: number) => {
+    const result = await autoMergePipeline.undo(entryId)
+    checkForUpdate()
+    return changed(result)
+  })
+  handle(CHANNELS.autoMergeRestoreBackup, (entryId: number) => {
+    const entry = autoMerge.entry(entryId)
+    if (!entry.backupPath) throw new Error('That merge has no database backup')
+    if (dbPath === ':memory:') throw new Error('No database file to restore')
+    requestRestore(dbPath, entry.backupPath)
+    // The DB can't be swapped while open: restart, and the swap happens before it is opened again.
+    setTimeout(() => {
+      app.relaunch()
+      app.quit()
+    }, 500)
+    return { restarting: true }
+  })
   handle(CHANNELS.reviewUndoMerge, (id: number, commit: string) => changed(review.undoMerge(id, commit)))
   handle(CHANNELS.reviewRunFollowUp, async (id: number, command: string) => changed(await review.runFollowUp(id, command)))
   handle(CHANNELS.reviewRequestConflictFix, (id: number, conflicts: string[]) =>
@@ -877,12 +946,13 @@ function watchExternalChanges(): void {
 }
 
 function createWindow(): void {
+  const mode = windowModeOptions(testLaunch)
   mainWindow = new BrowserWindow({
     width: 1280,
     height: 820,
     minWidth: 900,
     minHeight: 560,
-    show: false,
+    ...mode,
     title: 'Forge Desk',
     icon: appIcon,
     backgroundColor: '#0f1115',
@@ -891,11 +961,13 @@ function createWindow(): void {
       preload: join(__dirname, '../preload/index.js'),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: true
+      sandbox: true,
+      ...mode.webPreferences
     }
   })
 
-  mainWindow.on('ready-to-show', () => mainWindow?.show())
+  if (showWhenReady(testLaunch)) mainWindow.on('ready-to-show', () => mainWindow?.show())
+  else void runTestLaunch(mainWindow)
   mainWindow.on('closed', () => (mainWindow = null))
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
     // Links (also from the sandboxed email frame) open in the default browser; web and mail links only.
@@ -910,6 +982,58 @@ function createWindow(): void {
   }
 }
 
+const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms))
+
+/**
+ * Test launch: after load, open every page (the renderer exposes window.__forgeTest), collect console
+ * errors per page, check the window stayed hidden and unfocused, print one result line and exit.
+ */
+async function runTestLaunch(win: BrowserWindow): Promise<void> {
+  const result: TestLaunchResult = { ok: false, pages: [], errors: [], everVisible: false, everFocused: false }
+  let current: string[] = result.errors
+  win.webContents.on('console-message', (...a: unknown[]) => {
+    const e = a[0] as { level?: unknown; message?: unknown }
+    const level = e?.level ?? a[1]
+    const message = String(e?.message ?? a[2] ?? '')
+    if (level === 'error' || level === 3) current.push(message)
+  })
+  win.webContents.on('render-process-gone', (_e, d) => result.errors.push(`renderer gone: ${d.reason}`))
+  win.webContents.on('did-fail-load', (_e, code, desc) => result.errors.push(`load failed: ${code} ${desc}`))
+  win.webContents.on('preload-error', (_e, path, err) => result.errors.push(`preload error in ${path}: ${err.message}`))
+  win.on('show', () => (result.everVisible = true))
+  win.on('focus', () => (result.everFocused = true))
+  const finish = (): void => {
+    result.ok =
+      !result.everVisible && !result.everFocused && result.errors.length === 0 && result.pages.length > 0 &&
+      result.pages.every((p) => !p.errors.length && !p.visible)
+    process.stdout.write(`${TEST_LAUNCH_RESULT_PREFIX}${JSON.stringify(result)}\n`)
+    app.exit(result.ok ? 0 : 1)
+  }
+  const timeout = setTimeout(() => {
+    result.errors.push('test launch timed out')
+    finish()
+  }, 180_000)
+  try {
+    await new Promise<void>((r) => (win.webContents.isLoading() ? win.webContents.once('did-finish-load', () => r()) : r()))
+    await sleep(2_000)
+    const pages = (await win.webContents.executeJavaScript('window.__forgeTest ? window.__forgeTest.pages : null')) as string[] | null
+    if (!pages?.length) result.errors.push('the renderer exposed no pages (window.__forgeTest missing)')
+    for (const page of pages ?? []) {
+      const entry: TestLaunchPage = { page, errors: [], visible: false }
+      current = entry.errors
+      await win.webContents.executeJavaScript(`window.__forgeTest.go(${JSON.stringify(page)})`)
+      await sleep(1_200)
+      entry.visible = win.isVisible()
+      result.pages.push(entry)
+    }
+    current = result.errors
+  } catch (err) {
+    result.errors.push((err as Error).message)
+  }
+  clearTimeout(timeout)
+  finish()
+}
+
 function defaultThumbBase(): string {
   return join(app.getPath('appData'), 'ForgeDesk', 'forge-desk.db')
 }
@@ -917,6 +1041,15 @@ function defaultThumbBase(): string {
 app.whenReady().then(() => {
   app.setAppUserModelId('com.forgedesk.app')
   const dbPath = defaultDbPath()
+  // A DB backup restore asked for from an auto-merge Undo happens here, before the DB is opened.
+  if (!testLaunch && dbPath !== ':memory:') {
+    try {
+      const restored = applyPendingRestore(dbPath)
+      if (restored) console.log(`[auto-merge] restored ${restored.restored} (previous DB kept as ${restored.safetyCopy})`)
+    } catch (err) {
+      console.error('[auto-merge] restore failed:', err instanceof Error ? err.message : err)
+    }
+  }
   db = openDatabase(dbPath)
   repo = new TaskRepository(db)
   website = new WebsiteTaskboardService()
@@ -924,7 +1057,9 @@ app.whenReady().then(() => {
   watch = new WatchRepository(db, { secrets: new FileWatchSecrets(dirname(dbPath === ':memory:' ? defaultThumbBase() : dbPath)) })
   calendars = new CalendarService()
   email = new EmailService(db, { credentials: new DpapiCredentialStore() })
-  review = new ReviewService(repo)
+  autoMerge = new AutoMergeStore(db, repo)
+  review = new ReviewService(repo, { autoMergeRunning: () => autoMerge.running() })
+  autoMergePipeline = new AutoMergePipeline({ store: autoMerge, review, tasks: repo, dbPath })
   // Only the installed app offers a rebuild; a dev run is the checkout itself.
   updates = new UpdateService({
     installedVersion: app.getVersion(),
@@ -951,7 +1086,8 @@ app.whenReady().then(() => {
     ideas,
     dayJob,
     hotTopics: { listHot: (now: Date) => hotTopics.listHot(now) },
-    health
+    health,
+    autoMerges: { onDay: (day: string) => autoMerge.onDay(day) }
   })
   keyStore = new WindowsCredentialStore()
   clockifyKeys = new WindowsCredentialStore(CLOCKIFY_CREDENTIAL_TARGET, 'Clockify API key for the Forge Desk time import')
@@ -986,14 +1122,17 @@ app.whenReady().then(() => {
   })
   watchExternalChanges()
   createWindow()
-  scheduleWatchChecks()
-  scheduleCalendarRefresh()
-  scheduleEmailSync()
-  scheduleMoneyRefresh()
-  scheduleUpdateChecks()
-  scheduleVideoRefresh()
-  scheduleDayJob()
-  scheduleHealthReminders()
+  // A test launch only opens the pages: no feed checks, syncs, timers, reminders or update checks.
+  if (!testLaunch) {
+    scheduleWatchChecks()
+    scheduleCalendarRefresh()
+    scheduleEmailSync()
+    scheduleMoneyRefresh()
+    scheduleUpdateChecks()
+    scheduleVideoRefresh()
+    scheduleDayJob()
+    scheduleHealthReminders()
+  }
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow()

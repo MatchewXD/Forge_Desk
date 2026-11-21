@@ -11,6 +11,7 @@ import type { MoneyCheck } from '../money/model.ts'
 import type { TaskRepository } from '../db/repository.ts'
 import type { WatchRepository } from '../db/watch-repository.ts'
 import type { WebsiteTaskboard } from '../website/model.ts'
+import type { AutoMergeEntry } from '../review/policy.ts'
 import { BRIEF_CARDS, type BriefCardProvider, type BriefContext } from './cards.ts'
 import { BRIEF_FIRST_VISIT_HOURS, BRIEF_LAST_SEEN_KEY, type Brief, type BriefCard } from './model.ts'
 
@@ -49,6 +50,12 @@ export interface IdeaSourceLike {
   search(q: { limit?: number }): { ideas: Idea[] }
 }
 
+/** Auto-merge runs (Forge #207): the "Merged today" card. */
+export interface AutoMergeSourceLike {
+  /** Runs logged on a local date, newest first */
+  onDay(day: string): AutoMergeEntry[]
+}
+
 /** Hot topics on the Watch List (Forge #200): shown at the top of the Brief. */
 export interface HotTopicSourceLike {
   listHot(now: Date): HotTopic[]
@@ -68,6 +75,7 @@ export interface BriefServiceOptions {
   dayJob?: DayJobSourceLike | null
   hotTopics?: HotTopicSourceLike | null
   health?: HealthSourceLike | null
+  autoMerges?: AutoMergeSourceLike | null
   /** Cards to build (default BRIEF_CARDS) */
   providers?: BriefCardProvider[]
   /** Don't hold the Brief up longer than this for the website (default 4 s); its card is skipped instead */
@@ -178,7 +186,8 @@ export class BriefService {
       weekTime: sync(o.time ? () => o.time!.getWeekTime(today) : null),
       dayJob: sync(o.dayJob ? () => o.dayJob!.getWeek(today) : null),
       ideas: sync(o.ideas ? () => ({ inbox: o.ideas!.counts().inbox, newest: o.ideas!.search({ limit: 50 }).ideas }) : null),
-      health: sync(o.health ? () => o.health!.getToday(now) : null)
+      health: sync(o.health ? () => o.health!.getToday(now) : null),
+      autoMerges: sync(o.autoMerges ? () => o.autoMerges!.onDay(today) : null)
     }
   }
 
