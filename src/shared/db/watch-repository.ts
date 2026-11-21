@@ -892,14 +892,22 @@ export class WatchRepository {
       )
   }
 
-  /** The video has no captions: it stays a normal Watch List card, marked "No transcript available". */
-  markNoTranscript(videoId: string, durationSeconds: number | null = null, now: Date = new Date()): void {
+  /**
+   * The video has no captions (or YouTube wouldn't hand them over after WATCH_TRANSCRIPT_MAX_ATTEMPTS
+   * tries; `reason` says why): it stays a normal Watch List card, marked "No transcript available".
+   */
+  markNoTranscript(
+    videoId: string,
+    durationSeconds: number | null = null,
+    now: Date = new Date(),
+    reason: string | null = null
+  ): void {
     this.db
       .prepare(
-        `UPDATE watch_summaries SET status = 'no_transcript', last_error = NULL, next_attempt_at = NULL,
-           duration_seconds = COALESCE(?, duration_seconds), summarized_at = ? WHERE video_id = ?`
+        `UPDATE watch_summaries SET status = 'no_transcript', last_error = ?, next_attempt_at = NULL,
+           attempts = attempts + ?, duration_seconds = COALESCE(?, duration_seconds), summarized_at = ? WHERE video_id = ?`
       )
-      .run(durationSeconds, now.toISOString(), videoId)
+      .run(reason, reason ? 1 : 0, durationSeconds, now.toISOString(), videoId)
   }
 
   /**
@@ -924,6 +932,28 @@ export class WatchRepository {
       .prepare('UPDATE watch_summaries SET status = ?, attempts = ?, last_error = ?, next_attempt_at = ? WHERE video_id = ?')
       .run(giveUp ? 'failed' : 'pending', attempts, error, next, videoId)
     return giveUp ? 'failed' : 'pending'
+  }
+
+  /**
+   * One time (Forge #213): summaries stuck on "YouTube returned an empty transcript" before the
+   * transcript fix are tried again now, from a fresh attempt count. Returns how many were reset.
+   */
+  retryEmptyTranscriptsOnce(): number {
+    const key = 'watch.summary.emptyTranscriptRetry213'
+    if (this.getSetting(key)) return 0
+    let n = 0
+    this.tx(() => {
+      n = Number(
+        this.db
+          .prepare(
+            `UPDATE watch_summaries SET status = 'pending', attempts = 0, last_error = NULL, next_attempt_at = NULL
+             WHERE status IN ('pending', 'failed') AND last_error LIKE 'YouTube returned an empty transcript%'`
+          )
+          .run().changes
+      )
+      this.setSetting(key, new Date().toISOString())
+    })
+    return n
   }
 
   /** Try a failed (or waiting) summary again now. */
