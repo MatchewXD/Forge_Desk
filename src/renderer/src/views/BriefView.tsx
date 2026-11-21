@@ -4,6 +4,7 @@ import { useForge } from '../store'
 import { loadPref, savePref } from '../lib'
 import { useHideAmounts } from '../money'
 import { UpNextCard, UpNextToggle } from '../components/UpNext'
+import { DayJobBanner } from '../components/DayJob'
 
 const api = window.forge
 
@@ -101,6 +102,7 @@ export function BriefView(props: {
           </div>
         </header>
         <div className="brief-scroll">
+          <DayJobBanner />
           <UpNextCard today={props.today} onOpenTask={props.onOpenTask} onOpenPage={props.onOpenUpNext} />
           {error && <p className="section-empty brief-error">{error}</p>}
           {brief && brief.cards.length === 0 && (

@@ -26,6 +26,7 @@ import { UpNextView } from './views/UpNextView'
 import { MapView } from './views/MapView'
 import { NowView } from './views/NowView'
 import { UpdateBanner } from './components/UpdateBanner'
+import { DayJobPrompt } from './components/DayJob'
 import { ancestorIds, countCompleted, indexTree, loadPref, savePref } from './lib'
 import type { AddTarget } from './components/TaskTree'
 
@@ -220,6 +221,7 @@ export default function App(): React.JSX.Element {
         </main>
         <UpdateBanner />
         {focus && forge.loaded && <FocusView onExit={() => setFocus(false)} />}
+        <DayJobPrompt />
         {forge.notice && (
           <div
             key={forge.notice.id}

@@ -190,7 +190,8 @@ export class NowRepository {
       const s = this.requireSession()
       if (s.pausedAt) return
       const running = this.time.getRunning(now)
-      if (running) this.time.stopTimer(now)
+      // The day-job timer only stops by hand (Forge #198).
+      if (running && !running.dayJob) this.time.stopTimer(now)
       s.pausedAt = now.toISOString()
       this.saveSession(s)
     })
@@ -263,6 +264,8 @@ export class NowRepository {
 
   private startTimerOn(item: UpNextItem, now: Date): void {
     if (!TIMER_LEVELS.includes(item.level)) return // visions can't be timed
+    // A running day-job timer keeps running (Forge #198): it only stops by hand.
+    if (this.time.getRunning(now)?.dayJob) return
     this.time.startTimer(item.id, { now })
   }
 

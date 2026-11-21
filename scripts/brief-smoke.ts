@@ -5,7 +5,7 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { TaskRepository, WatchRepository, addDays, openDatabase, toLocalDateString } from '../src/shared/db/index.ts'
+import { TaskRepository, WatchRepository, addDays, openDatabase, toLocalDateString, type DayJobWeek } from '../src/shared/db/index.ts'
 import type { WebsiteTaskboard, ActivityItem } from '../src/shared/website/model.ts'
 import {
   BRIEF_CARDS,
@@ -216,6 +216,35 @@ try {
   const failing = new BriefService(db, { tasks, watch, website: { getTaskboard: () => Promise.reject(new Error('down')) } })
   b = await failing.getBrief({ lastSeenAt: visit })
   assert.equal(card(b, 'website'), undefined)
+
+  // ---- Day job card (Forge #198), from a fake source ----
+  const djWeek: DayJobWeek = {
+    weekStart: addDays(toLocalDateString(), -2),
+    dayJobSeconds: 46 * 3600,
+    businessSeconds: 18 * 3600,
+    businessTitle: 'Together Forge',
+    itemTitle: 'Day job',
+    running: true,
+    runningSince: new Date(Date.now() - 2 * HOUR).toISOString(),
+    flags: [
+      { entryId: 7, date: toLocalDateString(), endedAt: new Date().toISOString(), reason: 'cutoff', title: 'Day job', startedAt: new Date(Date.now() - 10 * HOUR).toISOString(), seconds: 10 * 3600 }
+    ]
+  }
+  let djSource: DayJobWeek | null = djWeek
+  const withDayJob = new BriefService(db, { tasks, watch, dayJob: { getWeek: () => djSource } })
+  b = await withDayJob.getBrief({ lastSeenAt: visit })
+  const dj = card(b, 'day-job')!
+  assert.equal(dj.summary, 'Day job this week: 46 h · Together Forge: 18 h')
+  assert.equal(dj.page, 'time')
+  assert.equal(dj.lines[0].tone, 'danger', 'an entry the cutoff stopped is flagged first')
+  assert.match(dj.lines[0].text, /^Stopped automatically at /)
+  assert.match(dj.lines[1].text, /^Running since /)
+  djSource = { ...djWeek, dayJobSeconds: 0, running: false, runningSince: null, flags: [] }
+  b = await withDayJob.getBrief({ lastSeenAt: visit })
+  assert.equal(card(b, 'day-job'), undefined, 'nothing tracked, nothing running: no card')
+  djSource = null
+  b = await withDayJob.getBrief({ lastSeenAt: visit })
+  assert.equal(card(b, 'day-job'), undefined, 'no day-job item: no card')
 
   // ---- order, line limit, extensibility, error isolation ----
   b = await withSite.getBrief({ lastSeenAt: cutoff })

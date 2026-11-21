@@ -161,6 +161,7 @@ try {
     'set_countdown',
     'set_queue_paused',
     'set_queue_shutdown_when_done',
+    'set_timer_start',
     'set_up_next',
     'start_timer',
     'stop_timer',
@@ -595,6 +596,40 @@ try {
     assert.equal(onlyWeb.entryCount, 1)
     assert.equal(onlyWeb.entries[0].workType.id, web.id)
     assert.equal((await call('get_time_report', { work_type_id: null })).entryCount, 0)
+
+    // Day job timer (Forge #198): only stops by hand; set_timer_start fixes a start; get_time_report splits it.
+    {
+      const lifeVision = await call('create_task', { title: 'Life', level: 'vision' })
+      const jobItem = await call('create_task', { title: 'Day job', parent_id: lifeVision.id, level: 'project' })
+      const sdb = openDatabase(join(dir, 'test.db'))
+      // No work days, so the server's auto-start never fires during the test; the guard still applies.
+      sdb
+        .prepare("INSERT INTO app_settings (key, value) VALUES ('dayjob.settings', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
+        .run(JSON.stringify({ enabled: true, taskId: jobItem.id, workDays: [], useCalendar: false }))
+      sdb.close()
+      const t0 = Date.now()
+      const startIso = new Date(t0 - 3 * 60_000).toISOString()
+      const dj = await call('start_timer', { task_id: jobItem.id, note: 'Day job', started_at: startIso })
+      assert.equal(dj.dayJob, true)
+      assert.equal(dj.entry.startedAt, startIso)
+      await assert.rejects(call('start_timer', { task_id: timed.id }), /day-job timer is running/)
+      assert.equal((await call('stop_timer', { peek: true })).running.entry.id, dj.entry.id, 'still running')
+      const earlier = new Date(t0 - 10 * 60_000).toISOString()
+      const fixedStart = await call('set_timer_start', { started_at: earlier })
+      assert.equal(fixedStart.entry.startedAt, earlier)
+      await assert.rejects(call('set_timer_start', { started_at: new Date(t0 + 3_600_000).toISOString() }), /future/)
+      const djReport = await call('get_time_report')
+      assert.equal(djReport.dayJob.item.id, jobItem.id)
+      assert.ok(djReport.dayJob.dayJobSeconds >= 600)
+      assert.equal(typeof djReport.dayJob.sharePercent, 'number')
+      assert.equal(djReport.dayJobStatus.running, true)
+      // "Yes, stop it": stop_day_job lets the business timer take over.
+      const biz = await call('start_timer', { task_id: timed.id, stop_day_job: true })
+      assert.equal(biz.dayJob, false)
+      await call('stop_timer')
+      const djBrief = await call('get_brief', { since: new Date(t0 - 86_400_000).toISOString() })
+      assert.ok(djBrief.cards.some((c: any) => c.id === 'day-job' && /^Day job this week:/.test(c.summary)))
+    }
 
     // Video Stats (Forge #180): the app stores videos + stats; the MCP tool reads them.
     {

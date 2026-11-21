@@ -193,7 +193,7 @@ const api: ForgeApi = {
   },
   time: {
     running: () => call(CHANNELS.timeRunning),
-    start: (taskId) => call(CHANNELS.timeStart, taskId),
+    start: (taskId, opts) => call(CHANNELS.timeStart, taskId, opts),
     stop: () => call(CHANNELS.timeStop),
     entries: (filter) => call(CHANNELS.timeEntries, filter),
     addEntry: (input) => call(CHANNELS.timeAddEntry, input),
@@ -220,6 +220,13 @@ const api: ForgeApi = {
     setClockifyKey: (key) => call(CHANNELS.timeSetClockifyKey, key),
     removeClockifyKey: () => call(CHANNELS.timeRemoveClockifyKey),
     fetchClockifyApi: () => call(CHANNELS.timeFetchClockifyApi)
+  },
+  dayJob: {
+    status: () => call(CHANNELS.dayJobStatus),
+    saveSettings: (patch) => call(CHANNELS.dayJobSaveSettings, patch),
+    report: (query) => call(CHANNELS.dayJobReport, query),
+    dismissFlag: (entryId) => call(CHANNELS.dayJobDismissFlag, entryId),
+    stop: () => call(CHANNELS.dayJobStop)
   },
   videos: {
     list: (query) => call(CHANNELS.videosList, query),

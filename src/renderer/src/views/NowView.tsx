@@ -7,6 +7,7 @@ import { indexTree } from '../lib'
 import { DeadlineChip } from '../components/Badges'
 import { useNow, useTimerElapsed } from '../components/Timer'
 import { PlanPanel } from './UpNextView'
+import { DayJobBanner } from '../components/DayJob'
 
 /**
  * The Now page (Forge #181): only the current task, as one big calm card, so the order is decided once
@@ -107,6 +108,7 @@ export function NowView(props: { today: string; onOpenTask: (id: number) => void
           </div>
         </header>
         <div className="today-scroll now-scroll">
+          <DayJobBanner />
           {state.summary && !session && (
             <SummaryCard state={state} onDismiss={() => void act((a) => a.dismissSummary())} onBack={state.undo?.kind === 'done' ? back : undefined} />
           )}

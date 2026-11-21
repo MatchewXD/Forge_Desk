@@ -55,6 +55,7 @@ import type {
   WatchSummaryStats
 } from '../shared/db/model.ts'
 import type { WeeklyRecap } from '../shared/db/recap.ts'
+import type { DayJobGroupBy, DayJobReport, DayJobSettings, DayJobStatus } from '../shared/db/day-job.ts'
 import type { WebsiteConfig, WebsiteTaskboard } from '../shared/website/model.ts'
 import type { EmailAccountInput, EmailList, EmailMessage, EmailSyncResult } from '../shared/email/model.ts'
 import type {
@@ -237,6 +238,7 @@ export interface ForgeApi {
   update: UpdateApi
   ideas: IdeasApi
   time: TimeApi
+  dayJob: DayJobApi
   videos: VideosApi
 }
 
@@ -350,11 +352,25 @@ export interface IdeasApi {
   toTask(ideaId: number, input: IdeaToTaskInput): Promise<{ idea: Idea; task: Task }>
 }
 
+/** Day job timer (Forge #198): settings, today's status, the "time lost to the job" report. */
+export interface DayJobApi {
+  status(): Promise<DayJobStatus>
+  saveSettings(patch: Partial<DayJobSettings>): Promise<DayJobStatus>
+  report(query: { groupBy?: DayJobGroupBy; periods?: number }): Promise<DayJobReport>
+  /** Stop flagging an entry the 11 PM cutoff stopped */
+  dismissFlag(entryId: number): Promise<DayJobStatus>
+  /** "I'm back at my desk": stop the day-job timer now */
+  stop(): Promise<TimeEntryWithPath | null>
+}
+
 /** Time tracking (timer, entries, reports, Clockify import). */
 export interface TimeApi {
   running(): Promise<RunningTimer | null>
-  /** Start a timer on an item; stops any other running timer first */
-  start(taskId: number): Promise<RunningTimer>
+  /**
+   * Start a timer on an item; stops any other running timer first. A running day-job timer is only
+   * replaced with `stopDayJob` (otherwise this rejects with DAY_JOB_RUNNING_MESSAGE).
+   */
+  start(taskId: number, opts?: { stopDayJob?: boolean }): Promise<RunningTimer>
   /** Free-text timer: description + item, category or client › project (Forge #182) */
   startFree(input: TimerStartInput): Promise<RunningTimer>
   /** Stop the running timer (null if none was running) */
@@ -604,6 +620,11 @@ export const CHANNELS = {
   timeSetClockifyKey: 'time:setClockifyKey',
   timeRemoveClockifyKey: 'time:removeClockifyKey',
   timeFetchClockifyApi: 'time:fetchClockifyApi',
+  dayJobStatus: 'dayJob:status',
+  dayJobSaveSettings: 'dayJob:saveSettings',
+  dayJobReport: 'dayJob:report',
+  dayJobDismissFlag: 'dayJob:dismissFlag',
+  dayJobStop: 'dayJob:stop',
   videosList: 'videos:list',
   videosAdd: 'videos:add',
   videosUpdate: 'videos:update',

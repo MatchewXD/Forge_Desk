@@ -1,4 +1,4 @@
-import { app, BrowserWindow, dialog, ipcMain, shell } from 'electron'
+import { app, BrowserWindow, dialog, ipcMain, powerMonitor, shell } from 'electron'
 import { spawn } from 'node:child_process'
 import { readFile } from 'node:fs/promises'
 import { basename } from 'node:path'
@@ -21,6 +21,9 @@ import {
   type IdeaToTaskInput,
   type UpdateIdeaInput,
   TimeRepository,
+  DayJobRepository,
+  type DayJobGroupBy,
+  type DayJobSettings,
   parseClockifyFile,
   fetchClockifyHistory,
   verifyClockifyKey,
@@ -100,6 +103,7 @@ let upNext: UpNextRepository
 let nowPage: NowRepository
 let ideas: IdeaRepository
 let time: TimeRepository
+let dayJob: DayJobRepository
 /** Entries read by the last Clockify file pick, waiting for the mapping screen to finish. */
 let pendingClockify: ClockifyEntry[] | null = null
 let mainWindow: BrowserWindow | null = null
@@ -231,6 +235,48 @@ function scheduleVideoRefresh(): void {
   }
   setTimeout(tick, 20_000)
   setInterval(tick, 60 * 60_000)
+}
+
+// ---- Day job timer (Forge #198): auto-start at the start time, the 11 PM cutoff, PC activity ----
+/** Last time the PC showed activity (keyboard/mouse), from Windows' idle time; null = not known yet. */
+let lastActivity: Date | null = null
+let activitySavedAt = 0
+
+function runDayJob(): void {
+  try {
+    const r = dayJob.tick(new Date(), { lastActivityAt: lastActivity?.toISOString() ?? dayJob.getLastActivity() })
+    if (r.started || r.backdated || r.capped || r.tookOverFrom) mainWindow?.webContents.send(CHANNELS.dbChanged)
+  } catch (err) {
+    console.error('[day-job] check failed:', err instanceof Error ? err.message : err)
+  }
+}
+
+/** Read the idle time, then run the rules (the rules see the activity from before a sleep first). */
+function dayJobMinute(): void {
+  runDayJob()
+  try {
+    const idle = powerMonitor.getSystemIdleTime()
+    const at = new Date(Date.now() - idle * 1000)
+    if (!lastActivity || at > lastActivity) lastActivity = at
+    // Stored every few minutes so a later run (or the MCP server) knows it after a restart.
+    if (Date.now() - activitySavedAt >= 5 * 60_000) {
+      dayJob.recordActivity(lastActivity)
+      activitySavedAt = Date.now()
+    }
+  } catch {
+    /* no idle time available */
+  }
+}
+
+function scheduleDayJob(): void {
+  runDayJob()
+  setInterval(dayJobMinute, 60_000)
+  // After sleep: run at once (with the activity from before the sleep), so 6:00 is backdated right away.
+  powerMonitor.on('resume', runDayJob)
+  powerMonitor.on('unlock-screen', runDayJob)
+  powerMonitor.on('suspend', () => {
+    if (lastActivity) dayJob.recordActivity(lastActivity)
+  })
 }
 
 // ---- "A newer Forge Desk is ready" (Forge #175): installed version vs the checkout's base branch ----
@@ -372,7 +418,9 @@ function registerIpc(dbPath: string): void {
   handle(CHANNELS.checkWatchFeeds, () => checkWatchFeeds())
   // Time tracking
   handle(CHANNELS.timeRunning, () => time.getRunning())
-  handle(CHANNELS.timeStart, (taskId: number) => time.startTimer(taskId))
+  handle(CHANNELS.timeStart, (taskId: number, opts?: { stopDayJob?: boolean }) =>
+    time.startTimer(taskId, { stopDayJob: opts?.stopDayJob })
+  )
   handle(CHANNELS.timeStop, () => time.stopTimer())
   handle(CHANNELS.timeEntries, (filter?: TimeEntryFilter) => time.listEntries(filter))
   handle(CHANNELS.timeAddEntry, (input: TimeEntryInput) => time.addEntry(input))
@@ -470,6 +518,16 @@ function registerIpc(dbPath: string): void {
     await youtubeKeys.delete()
     return { hasKey: false }
   })
+  // Day job timer (Forge #198): rules in DayJobRepository; the main process runs them on a timer.
+  handle(CHANNELS.dayJobStatus, () => dayJob.getStatus())
+  handle(CHANNELS.dayJobSaveSettings, (patch: Partial<DayJobSettings>) => {
+    dayJob.saveSettings(patch)
+    runDayJob() // a new start time / work day may apply right away
+    return dayJob.getStatus()
+  })
+  handle(CHANNELS.dayJobReport, (query: { groupBy?: DayJobGroupBy; periods?: number }) => dayJob.getReport(query))
+  handle(CHANNELS.dayJobDismissFlag, (entryId: number) => dayJob.dismissFlag(entryId))
+  handle(CHANNELS.dayJobStop, () => (time.getRunning()?.dayJob ? time.stopTimer() : null))
   // Idea Vault
   handle(CHANNELS.ideasSearch, (q?: IdeaQuery) => ideas.search(q))
   handle(CHANNELS.ideasGet, (id: number) => ideas.getIdea(id))
@@ -700,6 +758,7 @@ app.whenReady().then(() => {
   nowPage = new NowRepository(db)
   ideas = new IdeaRepository(db)
   time = new TimeRepository(db)
+  dayJob = new DayJobRepository(db, time, { calendar: calendars })
   videos = new VideoRepository(db)
   // The Brief reads every feature (each source optional; Money respects "Hide amounts" in the UI).
   brief = new BriefService(db, {
@@ -711,7 +770,8 @@ app.whenReady().then(() => {
     money,
     countdowns,
     time,
-    ideas
+    ideas,
+    dayJob
   })
   keyStore = new WindowsCredentialStore()
   clockifyKeys = new WindowsCredentialStore(CLOCKIFY_CREDENTIAL_TARGET, 'Clockify API key for the Forge Desk time import')
@@ -742,6 +802,7 @@ app.whenReady().then(() => {
   scheduleMoneyRefresh()
   scheduleUpdateChecks()
   scheduleVideoRefresh()
+  scheduleDayJob()
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow()
