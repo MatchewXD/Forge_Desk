@@ -24,6 +24,7 @@ import type { CountdownStatus, CreateCountdownInput, UpdateCountdownInput } from
 import { formatDuration } from '@shared/db/model.ts'
 import type { UpNextItem } from '@shared/db/up-next.ts'
 import type { NowState } from '@shared/db/now.ts'
+import { DAY_JOB_RUNNING_MESSAGE } from '@shared/db/day-job.ts'
 import type { WatchSummarizerStatus } from '../../preload/api'
 import { loadPref, longDate, savePref } from './lib'
 
@@ -114,6 +115,12 @@ export interface ForgeData {
   /** Free-text timer: description + item, category or client › project (Forge #182); false on error */
   startFreeTimer: (input: TimerStartInput) => Promise<boolean>
   stopTimer: () => Promise<void>
+  /**
+   * Forge #198: a timer start is waiting for "Stop the day-job timer now?" (the day-job timer only
+   * stops by hand). Answer with answerDayJobPrompt.
+   */
+  dayJobPrompt: boolean
+  answerDayJobPrompt: (stop: boolean) => void
   /** Summary queue state (null until first load) */
   summarizer: WatchSummarizerStatus | null
   /** Mark a Read list item read (toast with Undo) */
@@ -187,6 +194,8 @@ export function useForgeData(): ForgeData {
   const [calendars, setCalendars] = useState<CalendarSource[]>([])
   const [events, setEvents] = useState<CalendarEvent[]>([])
   const seq = useRef(0)
+  const [dayJobPrompt, setDayJobPrompt] = useState(false)
+  const dayJobAnswer = useRef<((stop: boolean) => void) | null>(null)
 
   const notify = useCallback((n: Omit<Notice, 'id'>) => setNotice({ ...n, id: ++noticeSeq }), [])
 
@@ -399,6 +408,34 @@ export function useForgeData(): ForgeData {
     if (out) notify({ kind: 'info', text: `Stopped “${out.title}” · ${formatDuration(out.seconds)}` })
   }
 
+  /** Ask "Stop the day-job timer now?" (Yes / Keep running); resolves true for Yes. */
+  const askStopDayJob = (): Promise<boolean> =>
+    new Promise((resolve) => {
+      dayJobAnswer.current?.(false)
+      dayJobAnswer.current = resolve
+      setDayJobPrompt(true)
+    })
+
+  /**
+   * Start a timer; if the day-job timer is running (the start is refused), ask first and start again
+   * with stopDayJob on Yes. Keep running = nothing changes.
+   */
+  const startChecked = async (start: (stopDayJob: boolean) => Promise<unknown>): Promise<boolean> => {
+    try {
+      await start(false)
+      await refresh()
+      return true
+    } catch (e) {
+      const msg = (e as Error).message
+      if (!msg.includes(DAY_JOB_RUNNING_MESSAGE)) {
+        notify({ kind: 'error', text: msg })
+        return false
+      }
+    }
+    if (!(await askStopDayJob())) return false
+    return (await run(() => start(true))) !== null
+  }
+
   const upNextIds = new Set(upNext.map((i) => i.id))
 
   const removeFromUpNext = async (task: { id: number; title: string }): Promise<void> => {
@@ -441,9 +478,16 @@ export function useForgeData(): ForgeData {
     review,
     timer,
     weekTime,
-    startTimer: async (taskId) => void (await run(() => api.time.start(taskId))),
-    startFreeTimer: async (input) => (await run(() => api.time.startFree(input))) !== null,
+    startTimer: async (taskId) => void (await startChecked((stopDayJob) => api.time.start(taskId, { stopDayJob }))),
+    startFreeTimer: (input) => startChecked((stopDayJob) => api.time.startFree({ ...input, stopDayJob })),
     stopTimer,
+    dayJobPrompt,
+    answerDayJobPrompt: (stop) => {
+      const resolve = dayJobAnswer.current
+      dayJobAnswer.current = null
+      setDayJobPrompt(false)
+      resolve?.(stop)
+    },
     watch,
     email,
     watchChecking,

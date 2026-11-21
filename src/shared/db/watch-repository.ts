@@ -651,9 +651,13 @@ export class WatchRepository {
     this.tx(() => {
       this.db
         .prepare(
-          `INSERT INTO watch_api_usage (at, video_id, model, input_tokens, output_tokens, cost_usd) VALUES (?, ?, ?, ?, ?, ?)`
+          `INSERT INTO watch_api_usage (at, video_id, model, input_tokens, output_tokens, cost_usd, purpose, topic_id,
+             web_searches) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
-        .run(now.toISOString(), videoId, call.model, call.inputTokens, call.outputTokens, call.costUsd)
+        .run(
+          now.toISOString(), videoId, call.model, call.inputTokens, call.outputTokens, call.costUsd,
+          call.purpose ?? 'summary', call.topicId ?? null, call.webSearches ?? 0
+        )
       if (videoId) {
         this.db.prepare('UPDATE watch_summaries SET cost_usd = cost_usd + ? WHERE video_id = ?').run(call.costUsd, videoId)
       }

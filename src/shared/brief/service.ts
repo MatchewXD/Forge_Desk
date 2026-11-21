@@ -2,8 +2,10 @@
 // last-visit time in app_settings so the app and the MCP server share it.
 import type { DatabaseSync } from 'node:sqlite'
 import { addDays, toLocalDateString } from '../db/dates.ts'
-import type { CalendarEvent, Idea, WeekTime } from '../db/model.ts'
+import type { CalendarEvent, HotTopic, Idea, WeekTime } from '../db/model.ts'
 import type { CountdownStatus } from '../db/countdown.ts'
+import type { DayJobWeek } from '../db/day-job.ts'
+import type { HealthToday } from '../db/health.ts'
 import type { EmailList } from '../email/model.ts'
 import type { MoneyCheck } from '../money/model.ts'
 import type { TaskRepository } from '../db/repository.ts'
@@ -35,9 +37,21 @@ export interface CountdownSourceLike {
 export interface TimeSourceLike {
   getWeekTime(today: string): WeekTime
 }
+export interface DayJobSourceLike {
+  /** This week's day job vs business split (null = no day-job item) */
+  getWeek(today: string): DayJobWeek | null
+}
+export interface HealthSourceLike {
+  getToday(now: Date): HealthToday
+}
 export interface IdeaSourceLike {
   counts(): { inbox: number }
   search(q: { limit?: number }): { ideas: Idea[] }
+}
+
+/** Hot topics on the Watch List (Forge #200): shown at the top of the Brief. */
+export interface HotTopicSourceLike {
+  listHot(now: Date): HotTopic[]
 }
 
 export interface BriefServiceOptions {
@@ -51,6 +65,9 @@ export interface BriefServiceOptions {
   countdowns?: CountdownSourceLike | null
   time?: TimeSourceLike | null
   ideas?: IdeaSourceLike | null
+  dayJob?: DayJobSourceLike | null
+  hotTopics?: HotTopicSourceLike | null
+  health?: HealthSourceLike | null
   /** Cards to build (default BRIEF_CARDS) */
   providers?: BriefCardProvider[]
   /** Don't hold the Brief up longer than this for the website (default 4 s); its card is skipped instead */
@@ -105,7 +122,7 @@ export class BriefService {
       today,
       tasks: this.opts.tasks,
       watch: this.opts.watch,
-      ...(await this.loadSources(today))
+      ...(await this.loadSources(today, now))
     }
     const cards: BriefCard[] = []
     for (const p of this.opts.providers ?? BRIEF_CARDS) {
@@ -123,14 +140,20 @@ export class BriefService {
         })
       }
     }
-    return { lastSeenAt, since, generatedAt: now.toISOString(), today, cards }
+    let hotTopics: HotTopic[] = []
+    try {
+      hotTopics = this.opts.hotTopics?.listHot(now) ?? []
+    } catch {
+      /* the topics just don't show */
+    }
+    return { lastSeenAt, since, generatedAt: now.toISOString(), today, hotTopics, cards }
   }
 
   /**
    * Every optional source, loaded side by side. A source that fails (or, for the async ones, takes
    * longer than the timeout) just leaves its card out; it never holds up or breaks the Brief.
    */
-  private async loadSources(today: string): Promise<Omit<BriefContext, 'since' | 'now' | 'today' | 'tasks' | 'watch'>> {
+  private async loadSources(today: string, now: Date): Promise<Omit<BriefContext, 'since' | 'now' | 'today' | 'tasks' | 'watch'>> {
     const o = this.opts
     const sync = <T>(fn: (() => T) | null): T | null => {
       if (!fn) return null
@@ -153,7 +176,9 @@ export class BriefService {
       calendarEvents: sync(o.calendar ? () => o.calendar!.getEvents(today, addDays(today, 1)) : null),
       countdowns: sync(o.countdowns ? () => o.countdowns!.getStatuses(today) : null),
       weekTime: sync(o.time ? () => o.time!.getWeekTime(today) : null),
-      ideas: sync(o.ideas ? () => ({ inbox: o.ideas!.counts().inbox, newest: o.ideas!.search({ limit: 50 }).ideas }) : null)
+      dayJob: sync(o.dayJob ? () => o.dayJob!.getWeek(today) : null),
+      ideas: sync(o.ideas ? () => ({ inbox: o.ideas!.counts().inbox, newest: o.ideas!.search({ limit: 50 }).ideas }) : null),
+      health: sync(o.health ? () => o.health!.getToday(now) : null)
     }
   }
 

@@ -1,4 +1,4 @@
-import { app, BrowserWindow, dialog, ipcMain, shell } from 'electron'
+import { app, BrowserWindow, dialog, ipcMain, Notification, powerMonitor, shell } from 'electron'
 import { spawn } from 'node:child_process'
 import { readFile } from 'node:fs/promises'
 import { basename } from 'node:path'
@@ -21,6 +21,9 @@ import {
   type IdeaToTaskInput,
   type UpdateIdeaInput,
   TimeRepository,
+  DayJobRepository,
+  type DayJobGroupBy,
+  type DayJobSettings,
   parseClockifyFile,
   fetchClockifyHistory,
   verifyClockifyKey,
@@ -43,12 +46,30 @@ import {
   type VideoRefreshResult,
   type VideoStatsQuery,
   type VideoUpdateInput,
+  HealthRepository,
+  searchUsdaFoods,
+  getUsdaFood,
+  verifyUsdaKey,
+  checkUsdaKey,
+  perServing,
+  parseUsdaNutrients,
+  USDA_CREDENTIAL_TARGET,
+  toLocalDateString,
+  addDays,
+  type HealthSettings,
+  type LogWorkoutInput,
+  type MealSlot,
+  type Nutrients,
+  type RecipeStatus,
   WatchSummarizer,
+  HotTopicRepository,
+  HotTopicsRunner,
   WindowsCredentialStore,
   findYtDlp,
   WATCH_CHECK_INTERVAL_MINUTES,
   type ApiKeyStore,
   type WatchChannelMode,
+  type HotTopicSettings,
   type WatchCheckResult,
   type CreateTaskInput,
   type Assignee,
@@ -100,6 +121,7 @@ let upNext: UpNextRepository
 let nowPage: NowRepository
 let ideas: IdeaRepository
 let time: TimeRepository
+let dayJob: DayJobRepository
 /** Entries read by the last Clockify file pick, waiting for the mapping screen to finish. */
 let pendingClockify: ClockifyEntry[] | null = null
 let mainWindow: BrowserWindow | null = null
@@ -112,6 +134,8 @@ let brief: BriefService
 let updates: UpdateService
 let lastUpdate: UpdateStatus | null = null
 let summarizer: WatchSummarizer
+let hotTopics: HotTopicRepository
+let hotRunner: HotTopicsRunner
 // The Anthropic API key lives in Windows Credential Manager; it's read once and kept only in this
 // process's memory (undefined = not read yet). It never goes to the renderer, the DB or a log.
 let keyStore: ApiKeyStore
@@ -120,6 +144,10 @@ let clockifyKeys: ApiKeyStore
 /** Video Stats (Forge #180): the YouTube Data API key, Windows Credential Manager only. */
 let youtubeKeys: ApiKeyStore
 let videos: VideoRepository
+/** Health autopilot (Forge #202) */
+let health: HealthRepository
+/** The USDA FoodData Central key, Windows Credential Manager only. */
+let usdaKeys: ApiKeyStore
 let apiKey: string | null | undefined
 let hasYtDlp = false
 
@@ -175,9 +203,22 @@ function pushSummarizer(): void {
   mainWindow?.webContents.send(CHANNELS.dbChanged)
 }
 
-/** Work through due summaries in the background (never awaited by a check or the UI). */
+/**
+ * Work through due summaries in the background (never awaited by a check or the UI), then look for
+ * hot topics with the new summaries (Forge #200; no API call when nothing is new).
+ */
 function runSummaries(): void {
-  summarizer.run().catch((err) => console.error('[watch] summaries failed:', err instanceof Error ? err.message : err))
+  summarizer
+    .run()
+    .catch((err) => console.error('[watch] summaries failed:', err instanceof Error ? err.message : err))
+    .finally(runHotTopics)
+}
+
+function runHotTopics(): void {
+  hotRunner
+    .run()
+    .catch((err) => console.error('[watch] hot topics failed:', err instanceof Error ? err.message : err))
+    .finally(() => mainWindow?.webContents.send(CHANNELS.dbChanged))
 }
 
 function scheduleWatchChecks(): void {
@@ -231,6 +272,138 @@ function scheduleVideoRefresh(): void {
   }
   setTimeout(tick, 20_000)
   setInterval(tick, 60 * 60_000)
+}
+
+// ---- Day job timer (Forge #198): auto-start at the start time, the 11 PM cutoff, PC activity ----
+/** Last time the PC showed activity (keyboard/mouse), from Windows' idle time; null = not known yet. */
+let lastActivity: Date | null = null
+let activitySavedAt = 0
+
+function runDayJob(): void {
+  try {
+    const r = dayJob.tick(new Date(), { lastActivityAt: lastActivity?.toISOString() ?? dayJob.getLastActivity() })
+    if (r.started || r.backdated || r.capped || r.tookOverFrom) mainWindow?.webContents.send(CHANNELS.dbChanged)
+  } catch (err) {
+    console.error('[day-job] check failed:', err instanceof Error ? err.message : err)
+  }
+}
+
+/** Read the idle time, then run the rules (the rules see the activity from before a sleep first). */
+function dayJobMinute(): void {
+  runDayJob()
+  try {
+    const idle = powerMonitor.getSystemIdleTime()
+    const at = new Date(Date.now() - idle * 1000)
+    if (!lastActivity || at > lastActivity) lastActivity = at
+    // Stored every few minutes so a later run (or the MCP server) knows it after a restart.
+    if (Date.now() - activitySavedAt >= 5 * 60_000) {
+      dayJob.recordActivity(lastActivity)
+      activitySavedAt = Date.now()
+    }
+  } catch {
+    /* no idle time available */
+  }
+}
+
+function scheduleDayJob(): void {
+  runDayJob()
+  setInterval(dayJobMinute, 60_000)
+  // After sleep: run at once (with the activity from before the sleep), so 6:00 is backdated right away.
+  powerMonitor.on('resume', runDayJob)
+  powerMonitor.on('unlock-screen', runDayJob)
+  powerMonitor.on('suspend', () => {
+    if (lastActivity) dayJob.recordActivity(lastActivity)
+  })
+}
+
+// ---- Health autopilot (Forge #202) ----
+/** Everything the Health page shows, in one call. */
+function healthOverview(): unknown {
+  const weekStart = health.defaultWeekStart()
+  const week = health.weeklyCheck()
+  const weekMenu = health.menuForWeek(weekStart)
+  return {
+    today: health.getToday(),
+    settings: health.getSettings(),
+    workDaysSource: health.workDaysSource(),
+    calories: health.calorieInfo(),
+    routines: health.listRoutines(),
+    exercises: health.listExercises(),
+    workouts: health.listWorkouts(addDays(toLocalDateString(), -90)),
+    weight: health.getWeightProgress(),
+    measurements: health.listMeasurements(),
+    strength: health.strengthProgress(),
+    menus: health.listMenus(),
+    recipes: health.listRecipes(),
+    foods: health.listFoods(),
+    suggestions: health.mealSuggestions().map((x) => ({ recipeId: x.recipe.id, why: x.why })),
+    week,
+    weekStart,
+    weekMenu: { menuId: weekMenu.menu?.id ?? null, reason: weekMenu.reason },
+    grocery: health.getGroceryList(weekStart),
+    prep: health.getPrepPlan(weekStart)
+  }
+}
+
+/** Refresh one food's nutrients from USDA FoodData Central (top Foundation / SR Legacy match for its name). */
+async function refreshFoodFromUsda(foodId: number, fdcId?: number): Promise<unknown> {
+  const key = await usdaKeys.get()
+  if (!key) throw new Error('Save a FoodData Central API key first (Health › Settings)')
+  const food = health.listFoods().find((f) => f.id === foodId)
+  if (!food) throw new Error(`Food ${foodId} not found`)
+  if (!food.grams) throw new Error(`Set the grams per serving for ${food.name} first`)
+  let id = fdcId
+  if (!id) {
+    const cacheKey = `search:${food.name.toLowerCase()}`
+    let hits = health.getUsdaCache(cacheKey) as { fdcId: number; description: string }[] | null
+    if (!hits) {
+      hits = await searchUsdaFoods(key, food.name, fetch)
+      health.cacheUsda(cacheKey, hits)
+    }
+    if (!hits.length) throw new Error(`No FoodData Central match for "${food.name}"`)
+    id = hits[0].fdcId
+  }
+  const cached = health.getUsdaCache(`food:${id}`) as { foodNutrients?: unknown } | null
+  const data = cached ? { fdcId: id, raw: cached, per100g: parseUsdaNutrients(cached.foodNutrients) } : await getUsdaFood(key, id, fetch)
+  return health.applyUsdaFood(foodId, data.fdcId, perServing(data.per100g, food.grams) as Nutrients, data.raw)
+}
+
+/**
+ * Gentle desktop notifications (Forge #202): "Eat now" at each meal time (he forgets to eat during long
+ * flow stretches), and the next morning's workout the evening before. Each fires once.
+ */
+function scheduleHealthReminders(): void {
+  const fired = new Set<string>()
+  const tick = (): void => {
+    try {
+      if (!Notification.isSupported()) return
+      const now = new Date()
+      const h = health.getToday(now)
+      const s = health.getSettings()
+      if (!s.eatReminders) return
+      if (h.eatNow && !h.eatNow.exception) {
+        const key = `eat:${h.date}:${h.eatNow.slot}`
+        if (!fired.has(key)) {
+          fired.add(key)
+          const m = h.eatNow
+          const where = m.container ? ` (container ${m.container}${m.storage === 'freezer' ? ', freezer' : ''})` : ''
+          new Notification({ title: `Eat now: ${m.label}`, body: `${m.name ?? 'Your planned meal'}${where}`, silent: false }).show()
+        }
+      }
+      const tomorrow = addDays(h.date, 1)
+      if (now.getHours() >= 20 && h.workout.next?.day === tomorrow) {
+        const key = `eve:${h.date}`
+        if (!fired.has(key)) {
+          fired.add(key)
+          new Notification({ title: `Tomorrow ${s.gymTime}: ${h.workout.next.routineName}`, body: h.workout.next.focus }).show()
+        }
+      }
+    } catch (err) {
+      console.error('[health] reminder failed:', err instanceof Error ? err.message : err)
+    }
+  }
+  setTimeout(tick, 15_000)
+  setInterval(tick, 60_000)
 }
 
 // ---- "A newer Forge Desk is ready" (Forge #175): installed version vs the checkout's base branch ----
@@ -372,7 +545,9 @@ function registerIpc(dbPath: string): void {
   handle(CHANNELS.checkWatchFeeds, () => checkWatchFeeds())
   // Time tracking
   handle(CHANNELS.timeRunning, () => time.getRunning())
-  handle(CHANNELS.timeStart, (taskId: number) => time.startTimer(taskId))
+  handle(CHANNELS.timeStart, (taskId: number, opts?: { stopDayJob?: boolean }) =>
+    time.startTimer(taskId, { stopDayJob: opts?.stopDayJob })
+  )
   handle(CHANNELS.timeStop, () => time.stopTimer())
   handle(CHANNELS.timeEntries, (filter?: TimeEntryFilter) => time.listEntries(filter))
   handle(CHANNELS.timeAddEntry, (input: TimeEntryInput) => time.addEntry(input))
@@ -470,6 +645,16 @@ function registerIpc(dbPath: string): void {
     await youtubeKeys.delete()
     return { hasKey: false }
   })
+  // Day job timer (Forge #198): rules in DayJobRepository; the main process runs them on a timer.
+  handle(CHANNELS.dayJobStatus, () => dayJob.getStatus())
+  handle(CHANNELS.dayJobSaveSettings, (patch: Partial<DayJobSettings>) => {
+    dayJob.saveSettings(patch)
+    runDayJob() // a new start time / work day may apply right away
+    return dayJob.getStatus()
+  })
+  handle(CHANNELS.dayJobReport, (query: { groupBy?: DayJobGroupBy; periods?: number }) => dayJob.getReport(query))
+  handle(CHANNELS.dayJobDismissFlag, (entryId: number) => dayJob.dismissFlag(entryId))
+  handle(CHANNELS.dayJobStop, () => (time.getRunning()?.dayJob ? time.stopTimer() : null))
   // Idea Vault
   handle(CHANNELS.ideasSearch, (q?: IdeaQuery) => ideas.search(q))
   handle(CHANNELS.ideasGet, (id: number) => ideas.getIdea(id))
@@ -491,6 +676,36 @@ function registerIpc(dbPath: string): void {
   handle(CHANNELS.createCountdown, (input: CreateCountdownInput) => countdowns.create(input))
   handle(CHANNELS.updateCountdown, (id: number, patch: UpdateCountdownInput) => countdowns.update(id, patch))
   handle(CHANNELS.deleteCountdown, (id: number) => countdowns.delete(id))
+  // Health autopilot (Forge #202): rules in HealthRepository
+  handle(CHANNELS.healthToday, () => health.getToday())
+  handle(CHANNELS.healthOverview, () => healthOverview())
+  handle(CHANNELS.healthLogWorkout, (input: LogWorkoutInput) => health.logWorkout(input))
+  handle(CHANNELS.healthClearWorkout, (day: string) => health.clearWorkout(day))
+  handle(CHANNELS.healthUnlogExercise, (day: string, exerciseId: number) => health.unlogExercise(day, exerciseId))
+  handle(CHANNELS.healthLogMeal, (input: { day?: string; slot?: MealSlot | null; description: string; nutrients?: Nutrients }) => health.logMealException(input))
+  handle(CHANNELS.healthRemoveMeal, (id: number) => health.removeMealException(id))
+  handle(CHANNELS.healthWeighIn, (lb: number, day?: string) => health.logWeighIn(lb, day ?? toLocalDateString()))
+  handle(CHANNELS.healthRemoveWeighIn, (day: string) => health.removeWeighIn(day))
+  handle(CHANNELS.healthMeasure, (input: { day?: string; waist?: number | null; chest?: number | null; shoulders?: number | null; arms?: number | null }) =>
+    health.logMeasurements(input)
+  )
+  handle(CHANNELS.healthUpdateSettings, (patch: Partial<HealthSettings>) => health.updateSettings(patch))
+  handle(CHANNELS.healthSetRecipeStatus, (id: number, status: RecipeStatus, tested?: boolean) => health.setRecipeStatus(id, status, tested))
+  handle(CHANNELS.healthSetWeekMenu, (weekStart: string, menuId: number | null) => health.setWeekMenu(weekStart, menuId))
+  handle(CHANNELS.healthAttachTasks, (weekStart?: string) => health.attachWeekTasks(repo, weekStart ?? health.defaultWeekStart(), 'me'))
+  handle(CHANNELS.healthUsdaKeyStatus, async () => ({ hasKey: (await usdaKeys.get()) !== null }))
+  // The key only travels renderer -> main; it is verified, saved to Credential Manager, never sent back.
+  handle(CHANNELS.healthSetUsdaKey, async (raw: string) => {
+    const key = checkUsdaKey(raw)
+    await verifyUsdaKey(key, fetch)
+    await usdaKeys.set(key)
+    return { hasKey: true }
+  })
+  handle(CHANNELS.healthRemoveUsdaKey, async () => {
+    await usdaKeys.delete()
+    return { hasKey: false }
+  })
+  handle(CHANNELS.healthRefreshFood, (foodId: number) => refreshFoodFromUsda(foodId))
   // Up Next (Forge #176): rules in UpNextRepository
   handle(CHANNELS.upNextGet, () => upNext.get())
   handle(CHANNELS.upNextSet, (ids: number[]) => upNext.set(ids))
@@ -575,6 +790,26 @@ function registerIpc(dbPath: string): void {
   handle(CHANNELS.runWatchSummaries, () => {
     runSummaries()
     return summarizerStatus()
+  })
+  // Hot topics (Forge #200): rules in HotTopicRepository; detection + research in HotTopicsRunner.
+  handle(CHANNELS.dismissHotTopic, (id: number, markVideos: boolean) => changed(hotTopics.dismiss(id, { markVideos })))
+  handle(CHANNELS.muteHotTopic, (id: number) => changed(hotTopics.mute(id)))
+  handle(CHANNELS.restoreHotTopic, (id: number) => {
+    const t = hotTopics.restore(id)
+    runHotTopics()
+    return changed(t)
+  })
+  handle(CHANNELS.retryHotTopicResearch, (id: number) => {
+    const t = hotTopics.retryResearch(id)
+    runHotTopics()
+    return changed(t)
+  })
+  handle(CHANNELS.getHotTopicStats, () => hotTopics.getStats())
+  handle(CHANNELS.setHotTopicSettings, (patch: Partial<HotTopicSettings>) => {
+    hotTopics.setSettings(patch)
+    hotTopics.recomputeHot()
+    runHotTopics()
+    return changed(hotTopics.getStats())
   })
   // Email: read-only Gmail. Credentials stay in the main process (DPAPI); only the address goes out.
   handle(CHANNELS.emailList, () => email.getList())
@@ -700,7 +935,9 @@ app.whenReady().then(() => {
   nowPage = new NowRepository(db)
   ideas = new IdeaRepository(db)
   time = new TimeRepository(db)
+  dayJob = new DayJobRepository(db, time, { calendar: calendars })
   videos = new VideoRepository(db)
+  health = new HealthRepository(db)
   // The Brief reads every feature (each source optional; Money respects "Hide amounts" in the UI).
   brief = new BriefService(db, {
     tasks: repo,
@@ -711,11 +948,15 @@ app.whenReady().then(() => {
     money,
     countdowns,
     time,
-    ideas
+    ideas,
+    dayJob,
+    hotTopics: { listHot: (now: Date) => hotTopics.listHot(now) },
+    health
   })
   keyStore = new WindowsCredentialStore()
   clockifyKeys = new WindowsCredentialStore(CLOCKIFY_CREDENTIAL_TARGET, 'Clockify API key for the Forge Desk time import')
   youtubeKeys = new WindowsCredentialStore(YOUTUBE_CREDENTIAL_TARGET, 'YouTube Data API key for Forge Desk Video Stats')
+  usdaKeys = new WindowsCredentialStore(USDA_CREDENTIAL_TARGET, 'USDA FoodData Central API key for Forge Desk Health')
   summarizer = new WatchSummarizer({
     repo: watch,
     getClient: async () => {
@@ -723,6 +964,15 @@ app.whenReady().then(() => {
       return key ? new AnthropicSummaryClient(key) : null
     },
     onProgress: pushSummarizer
+  })
+  hotTopics = new HotTopicRepository(db, watch)
+  hotRunner = new HotTopicsRunner({
+    topics: hotTopics,
+    watch,
+    getClient: async () => {
+      const key = await loadApiKey()
+      return key ? new AnthropicSummaryClient(key) : null
+    }
   })
   void findYtDlp().then((r) => (hasYtDlp = r !== null))
   registerIpc(dbPath)
@@ -742,6 +992,8 @@ app.whenReady().then(() => {
   scheduleMoneyRefresh()
   scheduleUpdateChecks()
   scheduleVideoRefresh()
+  scheduleDayJob()
+  scheduleHealthReminders()
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow()

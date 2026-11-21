@@ -57,6 +57,7 @@ export class AnthropicSummaryClient implements SummaryClient {
   }
 
   async complete(req: SummaryRequest): Promise<SummaryResponse> {
+    if (req.webSearch) return this.completeWithSearch(req, req.webSearch.maxUses)
     let msg: Anthropic.Message
     try {
       msg = await this.client.messages.create({
@@ -65,7 +66,7 @@ export class AnthropicSummaryClient implements SummaryClient {
         system: req.system,
         messages: [{ role: 'user', content: req.prompt }],
         // Low effort keeps summaries fast and cheap; the JSON schema keeps the output parseable.
-        output_config: { effort: 'low', format: { type: 'json_schema', schema: SUMMARY_SCHEMA } }
+        output_config: { effort: req.effort ?? 'low', format: { type: 'json_schema', schema: req.schema ?? SUMMARY_SCHEMA } }
       })
     } catch (err) {
       throw toApiError(err)
@@ -85,5 +86,63 @@ export class AnthropicSummaryClient implements SummaryClient {
       throw new SummaryApiError('other', "The model returned something that isn't JSON", usage)
     }
     return { json, ...usage }
+  }
+
+  /**
+   * A plain-text answer with Anthropic's server-side web search tool (Forge #200 hot-topic research).
+   * A long search turn may pause (`pause_turn`); it is continued up to twice. Sources are the pages
+   * the answer cites, else the search results.
+   */
+  private async completeWithSearch(req: SummaryRequest, maxUses: number): Promise<SummaryResponse> {
+    // Haiku takes the basic web search tool; the newer models take the dynamic-filtering one.
+    const tool: Anthropic.ToolUnion = req.model.startsWith('claude-haiku')
+      ? { type: 'web_search_20250305', name: 'web_search', max_uses: maxUses }
+      : { type: 'web_search_20260209', name: 'web_search', max_uses: maxUses }
+    const messages: Anthropic.MessageParam[] = [{ role: 'user', content: req.prompt }]
+    const usage = { inputTokens: 0, outputTokens: 0 }
+    let webSearches = 0
+    let msg: Anthropic.Message | null = null
+    for (let turn = 0; turn < 3; turn++) {
+      try {
+        msg = await this.client.messages.create({
+          model: req.model,
+          max_tokens: req.maxTokens,
+          system: req.system,
+          messages,
+          tools: [tool],
+          output_config: { effort: req.effort ?? 'low' }
+        })
+      } catch (err) {
+        const e = toApiError(err)
+        throw usage.inputTokens ? new SummaryApiError(e.kind, e.message, { ...usage }) : e
+      }
+      usage.inputTokens += msg.usage.input_tokens
+      usage.outputTokens += msg.usage.output_tokens
+      webSearches += msg.usage.server_tool_use?.web_search_requests ?? 0
+      if (msg.stop_reason !== 'pause_turn') break
+      messages.push({ role: 'assistant', content: msg.content })
+    }
+    const billed = { ...usage }
+    if (!msg) throw new SummaryApiError('other', 'No answer from the model')
+    if (msg.stop_reason === 'refusal') throw new SummaryApiError('refusal', 'Claude declined to research this topic', billed)
+    if (msg.stop_reason === 'max_tokens') throw new SummaryApiError('other', 'The briefing was cut off (output limit reached)', billed)
+    const cited: { title: string; url: string }[] = []
+    const found: { title: string; url: string }[] = []
+    const parts: string[] = []
+    for (const b of msg.content) {
+      if (b.type === 'text') {
+        parts.push(b.text)
+        for (const c of b.citations ?? []) {
+          if (c.type === 'web_search_result_location') cited.push({ title: c.title ?? c.url, url: c.url })
+        }
+      } else if (b.type === 'web_search_tool_result' && Array.isArray(b.content)) {
+        for (const r of b.content) found.push({ title: r.title, url: r.url })
+      }
+    }
+    const seen = new Set<string>()
+    const sources = (cited.length ? cited : found).filter((x) => !seen.has(x.url) && seen.add(x.url))
+    const text = parts.join('').trim()
+    if (!text) throw new SummaryApiError('other', 'The model returned an empty briefing', billed)
+    return { json: null, text, sources, webSearches, ...billed }
   }
 }

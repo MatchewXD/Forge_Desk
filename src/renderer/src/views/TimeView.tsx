@@ -16,6 +16,7 @@ import { addDays, parseLocalDate, toLocalDateString } from '@shared/db/dates.ts'
 import { useForge } from '../store'
 import { loadPref, savePref } from '../lib'
 import { WorkTypeChip, WorkTypeEditor, WorkTypeSelect, useWorkTypes } from '../components/WorkTypes'
+import { DayJobTab } from '../components/DayJob'
 import { CategoriesTab, FreeTimerBar, ItemSelect, LifetimeTab, useTimerItems, type ItemOption } from '../components/TimeCategories'
 
 const api = window.forge
@@ -33,13 +34,14 @@ const PRESETS: { id: Preset; label: string }[] = [
   { id: 'custom', label: 'Custom' }
 ]
 
-type Tab = 'summary' | 'detailed' | 'timesheet' | 'lifetime' | 'categories' | 'types'
+type Tab = 'summary' | 'detailed' | 'timesheet' | 'lifetime' | 'dayjob' | 'categories' | 'types'
 
 const TABS: { id: Tab; label: string }[] = [
   { id: 'summary', label: 'Summary' },
   { id: 'detailed', label: 'Detailed' },
   { id: 'timesheet', label: 'Weekly timesheet' },
   { id: 'lifetime', label: 'Lifetime' },
+  { id: 'dayjob', label: 'Day job' },
   { id: 'categories', label: 'Clients & projects' },
   { id: 'types', label: 'Work types' }
 ]
@@ -391,6 +393,7 @@ export function TimeView(props: { onOpenTask: (id: number) => void }): React.JSX
           )}
           {tab === 'timesheet' && <WeeklyTimesheet today={today} workTypeId={workTypeId} onOpenTask={props.onOpenTask} />}
           {tab === 'lifetime' && <LifetimeTab onOpenTask={props.onOpenTask} />}
+          {tab === 'dayjob' && <DayJobTab />}
           {tab === 'categories' && <CategoriesTab onOpenTask={props.onOpenTask} />}
           {tab === 'types' && <WorkTypeEditor />}
         </div>

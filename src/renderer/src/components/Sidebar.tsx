@@ -13,7 +13,7 @@ const BUILD_DATE_LABEL = new Date(__BUILD_DATE__).toLocaleDateString(undefined, 
   year: 'numeric'
 })
 
-export const VIEWS = ['now', 'brief', 'upnext', 'today', 'tasks', 'review', 'board', 'timeline', 'completed', 'assets', 'website', 'watch', 'settings', 'email', 'money', 'recap', 'countdown', 'ideas', 'time', 'videos', 'map'] as const
+export const VIEWS = ['now', 'brief', 'upnext', 'today', 'tasks', 'review', 'board', 'timeline', 'completed', 'assets', 'website', 'watch', 'settings', 'email', 'money', 'recap', 'countdown', 'ideas', 'time', 'videos', 'map', 'health'] as const
 export type View = (typeof VIEWS)[number]
 
 interface NavItem extends NavPageDef {
@@ -58,6 +58,7 @@ const NAV: NavItem[] = [
   { id: 'countdown', label: 'Countdown', icon: icon('M10 2h4M12 14l3-3M12 22a8 8 0 100-16 8 8 0 000 16z') },
   { id: 'time', label: 'Time', icon: icon('M12 21a8 8 0 100-16 8 8 0 000 16zM12 9v4l2.5 2.5M9.5 2.5h5') },
   { id: 'videos', label: 'Video Stats', icon: icon('M4 20V10M10 20V4M16 20v-7M22 20H2') },
+  { id: 'health', label: 'Health', icon: icon('M3 12h4l2-5 4 10 2-5h6') },
   { id: 'assets', label: 'AI Assets', icon: icon('M12 3l2.5 5.5L20 11l-5.5 2.5L12 19l-2.5-5.5L4 11l5.5-2.5z') },
   { id: 'website', label: 'Website', icon: icon('M12 21a9 9 0 100-18 9 9 0 000 18zM3.6 9h16.8M3.6 15h16.8M12 3a14 14 0 010 18M12 3a14 14 0 000 18') },
   { id: 'watch', label: 'Watch List', icon: icon('M4 6h16v12H4zM10 9.5v5l4.5-2.5z') },

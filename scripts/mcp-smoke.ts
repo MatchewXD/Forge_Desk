@@ -10,7 +10,14 @@ import { join, resolve } from 'node:path'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { addDays, toLocalDateString } from '../src/shared/db/dates.ts'
-import { TaskRepository, VideoRepository, WatchRepository, WindowsCredentialStore, openDatabase } from '../src/shared/db/index.ts'
+import {
+  HotTopicRepository,
+  TaskRepository,
+  VideoRepository,
+  WatchRepository,
+  WindowsCredentialStore,
+  openDatabase
+} from '../src/shared/db/index.ts'
 import { CalendarService } from '../src/shared/calendar/index.ts'
 import { DpapiCredentialStore } from '../src/shared/email/index.ts'
 import { startMockImap } from './imap-mock.ts'
@@ -126,10 +133,15 @@ try {
   await client.connect(transport)
   const tools = (await client.listTools()).tools.map((t) => t.name).sort()
   assert.deepEqual(tools, [
+    'add_exercise',
+    'add_food',
     'add_idea',
     'add_note',
+    'add_recipe',
+    'add_routine',
     'add_to_up_next',
     'add_watch_channel',
+    'attach_grocery_list',
     'complete_current',
     'complete_task',
     'create_task',
@@ -137,6 +149,9 @@ try {
     'get_calendar_events',
     'get_countdowns',
     'get_email',
+    'get_health_today',
+    'get_health_week',
+    'get_hot_topics',
     'get_lifetime_time',
     'get_queue_status',
     'get_task',
@@ -153,6 +168,9 @@ try {
     'list_tasks',
     'list_time_categories',
     'list_work_types',
+    'log_meal_exception',
+    'log_weigh_in',
+    'log_workout',
     'mark_watched',
     'move_task',
     'remove_from_up_next',
@@ -161,10 +179,12 @@ try {
     'set_countdown',
     'set_queue_paused',
     'set_queue_shutdown_when_done',
+    'set_timer_start',
     'set_up_next',
     'start_timer',
     'stop_timer',
     'update_asset',
+    'update_health_settings',
     'update_idea',
     'update_task',
     'update_time_category',
@@ -442,6 +462,7 @@ try {
   assert.equal(brief.lastSeenAt, markedAt)
   assert.equal(brief.cards.find((c: any) => c.id === 'watch'), undefined, 'nothing new since the visit')
   assert.ok(brief.cards.some((c: any) => c.id === 'today'), 'due today is not tied to the visit')
+  assert.ok(brief.cards.some((c: any) => c.id === 'health'), 'the Health card is in the MCP Brief too (Forge #206)')
   brief = await call('get_brief', { since: '2000-01-01T00:00:00Z' })
   assert.equal(brief.since, '2000-01-01T00:00:00Z')
   await assert.rejects(call('get_brief', { since: 'yesterday' }))
@@ -596,6 +617,40 @@ try {
     assert.equal(onlyWeb.entries[0].workType.id, web.id)
     assert.equal((await call('get_time_report', { work_type_id: null })).entryCount, 0)
 
+    // Day job timer (Forge #198): only stops by hand; set_timer_start fixes a start; get_time_report splits it.
+    {
+      const lifeVision = await call('create_task', { title: 'Life', level: 'vision' })
+      const jobItem = await call('create_task', { title: 'Day job', parent_id: lifeVision.id, level: 'project' })
+      const sdb = openDatabase(join(dir, 'test.db'))
+      // No work days, so the server's auto-start never fires during the test; the guard still applies.
+      sdb
+        .prepare("INSERT INTO app_settings (key, value) VALUES ('dayjob.settings', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
+        .run(JSON.stringify({ enabled: true, taskId: jobItem.id, workDays: [], useCalendar: false }))
+      sdb.close()
+      const t0 = Date.now()
+      const startIso = new Date(t0 - 3 * 60_000).toISOString()
+      const dj = await call('start_timer', { task_id: jobItem.id, note: 'Day job', started_at: startIso })
+      assert.equal(dj.dayJob, true)
+      assert.equal(dj.entry.startedAt, startIso)
+      await assert.rejects(call('start_timer', { task_id: timed.id }), /day-job timer is running/)
+      assert.equal((await call('stop_timer', { peek: true })).running.entry.id, dj.entry.id, 'still running')
+      const earlier = new Date(t0 - 10 * 60_000).toISOString()
+      const fixedStart = await call('set_timer_start', { started_at: earlier })
+      assert.equal(fixedStart.entry.startedAt, earlier)
+      await assert.rejects(call('set_timer_start', { started_at: new Date(t0 + 3_600_000).toISOString() }), /future/)
+      const djReport = await call('get_time_report')
+      assert.equal(djReport.dayJob.item.id, jobItem.id)
+      assert.ok(djReport.dayJob.dayJobSeconds >= 600)
+      assert.equal(typeof djReport.dayJob.sharePercent, 'number')
+      assert.equal(djReport.dayJobStatus.running, true)
+      // "Yes, stop it": stop_day_job lets the business timer take over.
+      const biz = await call('start_timer', { task_id: timed.id, stop_day_job: true })
+      assert.equal(biz.dayJob, false)
+      await call('stop_timer')
+      const djBrief = await call('get_brief', { since: new Date(t0 - 86_400_000).toISOString() })
+      assert.ok(djBrief.cards.some((c: any) => c.id === 'day-job' && /^Day job this week:/.test(c.summary)))
+    }
+
     // Video Stats (Forge #180): the app stores videos + stats; the MCP tool reads them.
     {
       const app = openDatabase(join(dir, 'test.db'))
@@ -666,6 +721,58 @@ try {
   await call('mark_watched', { video_ids: ['vid2'] })
   wl = await call('get_watch_list')
   assert.deepEqual([wl.toRead.length, wl.recentlyRead.map((v: any) => v.videoId)], [0, ['vid2']])
+
+  // Hot topics (Forge #200): the app detects and researches them; get_hot_topics / get_watch_list relay them.
+  {
+    assert.deepEqual((await call('get_hot_topics')).topics, [])
+    const app = openDatabase(join(dir, 'test.db'))
+    const w = new WatchRepository(app)
+    const other = 'UC' + 'h'.repeat(22)
+    const at = new Date(Date.now() - 3600_000)
+    w.addChannel({ channelId: other, title: 'News Channel', url: 'https://www.youtube.com/@news' }, [], new Date(at.getTime() - 3600_000))
+    w.ingest(other, [
+      {
+        videoId: 'hot1',
+        title: 'Big event explained',
+        description: 'd',
+        url: 'https://www.youtube.com/watch?v=hot1',
+        thumbnailUrl: null,
+        publishedAt: at.toISOString(),
+        isShort: false
+      }
+    ])
+    const topics = new HotTopicRepository(app, w)
+    const candidates = topics.candidates().filter((c) => c.videoId === 'hot1' || c.videoId === 'vid2')
+    assert.equal(candidates.length, 2)
+    topics.applyGroups(
+      [{ topicId: null, title: 'Big event', gist: 'Something big happened.', kind: 'world', videoIds: ['hot1', 'vid2'] }],
+      candidates
+    )
+    const [t] = topics.listHot()
+    topics.saveResearch(t.id, '**What happened:** a big event (rumor: more soon).', [{ title: 'Src', url: 'https://src.example' }])
+    app.close()
+  }
+  const hot = await call('get_hot_topics')
+  assert.deepEqual(
+    hot.topics.map((t: any) => [t.title, t.kind, t.channelCount, t.research.status, t.research.sources[0].url]),
+    [['Big event', 'world', 2, 'done', 'https://src.example']]
+  )
+  assert.match(hot.topics[0].research.briefing, /What happened/)
+  assert.equal(hot.stats.settings.worldMinChannels, 2)
+  wl = await call('get_watch_list', { include_descriptions: false })
+  assert.deepEqual(
+    wl.hotTopics.map((t: any) => [t.title, t.channels.sort()]),
+    [['Big event', ['Based Camp with Simone & Malcolm Collins', 'News Channel']]]
+  )
+  brief = await call('get_brief')
+  assert.equal(brief.hotTopics.length, 1)
+  assert.match(brief.text, /Hot topics: 1/)
+  {
+    // Leave the channel list as the next checks expect it (removing drops its unwatched video from the topic).
+    const app = openDatabase(join(dir, 'test.db'))
+    new WatchRepository(app).removeChannel('UC' + 'h'.repeat(22))
+    app.close()
+  }
 
   // Watch List channels from chat (Forge #199): add / duplicate / mode change / remove, and the key check.
   {
@@ -755,6 +862,40 @@ try {
     }
   }
 
+  // Health autopilot (Forge #202)
+  {
+    const h = await call('get_health_today')
+    assert.ok(['gym', 'rest', 'done', 'skipped'].includes(h.workout.kind))
+    assert.equal(h.meals.length, 5)
+    assert.equal(h.calories.target, 2800)
+    assert.match(h.text, /not medical advice/)
+    await call('add_exercise', { name: 'Barbell row', primary: ['back'], secondary: ['biceps'], heavy_compound: true })
+    const routine = await call('add_routine', { name: 'Pull', focus: 'Back + biceps', region: 'upper', rotation_order: null, exercises: [{ exercise: 'Barbell row', scheme: 'straight', sets: '4x8' }] })
+    assert.deepEqual(routine.exercises[0].ranges.length, 4)
+    await assert.rejects(call('add_routine', { name: 'Bad', exercises: [{ exercise: 'Nope', sets: '3x5' }] }), /No exercise/)
+    await call('add_food', { name: 'Spinach pasta', nutrients: { kcal: 200, protein: 7, iron: 2 }, unit: 'cup cooked', aisle: 'grains' })
+    const recipe = await call('add_recipe', { name: 'Spinach pasta bowl', slot: 'dinner', prep: 'batch', ingredients: [{ food: 'Spinach pasta', servings: 2 }, { food: 'Olive oil', servings: 1 }] })
+    assert.equal(recipe.status, 'mine')
+    assert.ok(recipe.perPortion.kcal > 500)
+    await call('add_food', { name: 'Sweet potato', nutrients: { kcal: 115 } })
+    await assert.rejects(call('add_recipe', { name: 'SP', slot: 'lunch', ingredients: [{ food: 'Sweet potato', servings: 1 }] }), /Allergy/)
+    const ex = await call('log_meal_exception', { slot: 'lunch', description: 'fast food' })
+    assert.equal(ex.nutrients.kcal, 1000)
+    const skipped = await call('log_workout', { status: 'skipped' })
+    assert.equal(skipped.kind, 'skipped')
+    const cleared = await call('log_workout', { clear: true })
+    assert.notEqual(cleared.kind, 'skipped')
+    const w = await call('log_weigh_in', { lb: 135.4 })
+    assert.equal(w.weighIn.lb, 135.4)
+    const week = await call('get_health_week')
+    assert.ok(Array.isArray(week.nutrients.rows) && week.nutrients.rows.length > 10)
+    assert.ok(week.grocery.aisles.length > 0)
+    assert.ok(week.prep.containers.length > 0)
+    const settings = await call('update_health_settings', { patch: { age: 33, bogus: 1 } })
+    assert.equal(settings.age, 33)
+    const attached = await call('attach_grocery_list')
+    assert.equal(attached.groceryTaskId, null, 'no Grocery shopping task in this DB')
+  }
   // Repository rules surface as tool errors
   await assert.rejects(call('create_task', { title: 'Bad', parent_id: vision.id, level: 'task' }), /must be a project/)
   await assert.rejects(call('move_task', { id: task.id, new_parent_id: project.id }), /only be moved under a milestone/)

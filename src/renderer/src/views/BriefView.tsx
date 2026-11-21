@@ -4,6 +4,8 @@ import { useForge } from '../store'
 import { loadPref, savePref } from '../lib'
 import { useHideAmounts } from '../money'
 import { UpNextCard, UpNextToggle } from '../components/UpNext'
+import { DayJobBanner } from '../components/DayJob'
+import { HotTopicsCard } from '../components/HotTopics'
 
 const api = window.forge
 
@@ -101,9 +103,11 @@ export function BriefView(props: {
           </div>
         </header>
         <div className="brief-scroll">
+          <DayJobBanner />
+          {brief && <HotTopicsCard topics={brief.hotTopics ?? []} />}
           <UpNextCard today={props.today} onOpenTask={props.onOpenTask} onOpenPage={props.onOpenUpNext} />
           {error && <p className="section-empty brief-error">{error}</p>}
-          {brief && brief.cards.length === 0 && (
+          {brief && brief.cards.length === 0 && !brief.hotTopics?.length && (
             <div className="empty">
               <h2>All caught up</h2>
               <p className="muted">Nothing new since your last visit.</p>
@@ -173,6 +177,11 @@ function Card(props: {
           {card.lines.map((line, i) => (
             <Line key={i} line={line} onOpenTask={props.onOpenTask} />
           ))}
+          {card.spark && card.spark.length > 1 && (
+            <li className="brief-line brief-spark">
+              <Sparkline values={card.spark} />
+            </li>
+          )}
           {card.more > 0 && (
             <li className="brief-line brief-more">
               <button type="button" className="link-btn" onClick={() => props.onNavigate(card.page)}>
@@ -234,5 +243,20 @@ function Line(props: { line: BriefLine; onOpenTask: (id: number) => void }): Rea
     <li className={cls}>
       <span className="brief-line-link">{content}</span>
     </li>
+  )
+}
+
+/** A tiny line chart (e.g. the Health card's recent weigh-ins). */
+function Sparkline(props: { values: number[] }): React.JSX.Element {
+  const v = props.values
+  const W = 160
+  const H = 28
+  const lo = Math.min(...v)
+  const hi = Math.max(...v)
+  const pts = v.map((x, i) => `${((i / (v.length - 1)) * (W - 4) + 2).toFixed(1)},${(H - 2 - ((x - lo) / Math.max(0.1, hi - lo)) * (H - 4)).toFixed(1)}`)
+  return (
+    <svg className="sparkline" viewBox={`0 0 ${W} ${H}`} width={W} height={H} role="img" aria-label={`Recent: ${v.join(', ')}`}>
+      <polyline points={pts.join(' ')} />
+    </svg>
   )
 }

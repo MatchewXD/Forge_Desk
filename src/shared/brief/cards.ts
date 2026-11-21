@@ -12,6 +12,8 @@ import type { TaskRepository } from '../db/repository.ts'
 import type { WatchRepository } from '../db/watch-repository.ts'
 import { formatDuration, type CalendarEvent, type Idea, type Task, type WeekTime } from '../db/model.ts'
 import type { CountdownStatus } from '../db/countdown.ts'
+import { hoursText, type DayJobWeek } from '../db/day-job.ts'
+import { mealLine, type HealthToday } from '../db/health.ts'
 import { addDays } from '../db/dates.ts'
 import { workTypeSummary } from '../db/recap.ts'
 import type { EmailList } from '../email/model.ts'
@@ -41,6 +43,10 @@ export interface BriefContext {
   weekTime?: WeekTime | null
   /** Idea Vault: Inbox count and the newest ideas */
   ideas?: { inbox: number; newest: Idea[] } | null
+  /** Day job vs business this week, and entries the 11 PM cutoff stopped (Forge #198) */
+  dayJob?: DayJobWeek | null
+  /** Health autopilot: today's workout, meals, reminders */
+  health?: HealthToday | null
 }
 
 export interface BriefCardProvider {
@@ -291,6 +297,36 @@ export const timeCard: BriefCardProvider = {
   }
 }
 
+const isoClock = (iso: string): string => new Date(iso).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
+const weekday = (iso: string): string => new Date(iso).toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' })
+
+/**
+ * Day job (Forge #198): "Day job this week: 46 h · Together Forge: 18 h", the running day-job timer,
+ * and entries the 11 PM cutoff stopped (their end time is a guess until Matt fixes it).
+ */
+export const dayJobCard: BriefCardProvider = {
+  id: 'day-job',
+  title: 'Day job',
+  build(ctx) {
+    const d = ctx.dayJob
+    if (!d) return null
+    if (d.dayJobSeconds <= 0 && !d.running && d.flags.length === 0) return null
+    const lines: BriefLine[] = d.flags.map((f) => ({
+      text: `Stopped automatically at ${isoClock(f.endedAt)} on ${weekday(f.startedAt)}: check the end time`,
+      detail:
+        f.reason === 'activity'
+          ? `last PC activity before the cutoff · ${formatDuration(f.seconds)} · fix it in Time › Detailed`
+          : `no PC activity known, so the cutoff time · ${formatDuration(f.seconds)} · fix it in Time › Detailed`,
+      tone: 'danger'
+    }))
+    if (d.running && d.runningSince) {
+      lines.push({ text: `Running since ${isoClock(d.runningSince)}`, detail: "Stop it with “I'm back at my desk”" })
+    }
+    const biz = d.businessTitle ?? 'Business'
+    return body('time', `${d.itemTitle} this week: ${hoursText(d.dayJobSeconds)} · ${biz}: ${hoursText(d.businessSeconds)}`, lines)
+  }
+}
+
 const ADDED_BY: Record<Idea['addedBy'], string> = { me: 'You', claude: 'Claude', 'claude-code': 'Claude Code' }
 
 /** Idea Vault: ideas saved since the last visit, and how many wait in the Inbox. */
@@ -311,10 +347,42 @@ export const ideasCard: BriefCardProvider = {
   }
 }
 
+/** Health autopilot (Forge #202): "Today: Gym, Heavy A" or "Rest day", plus "Eat now" at meal times. */
+export const healthCard: BriefCardProvider = {
+  id: 'health',
+  title: 'Health',
+  build(ctx) {
+    const h = ctx.health
+    if (!h) return null
+    const w = h.workout
+    const gym =
+      w.kind === 'gym' && w.routine
+        ? `Gym: ${w.routine.name} (${w.routine.focus})`
+        : w.kind === 'done'
+          ? `Gym done: ${w.routine?.name ?? 'workout'}`
+          : w.kind === 'skipped'
+            ? 'Gym skipped today'
+            : 'Rest day'
+    const eat = h.eatNow ? `Eat now: ${mealLine(h.eatNow).replace(/^[^:]+: /, '')}` : ''
+    const lines: BriefLine[] = []
+    if (h.eatNow) lines.push({ text: `Eat now: ${mealLine(h.eatNow)}`, tone: 'warn' })
+    if (w.kind === 'gym') {
+      lines.push({ text: w.title, detail: w.exercises.map((e) => e.name).join(', ') })
+    } else if (w.next) {
+      lines.push({ text: `Next gym: ${w.next.routineName} (${w.next.focus})`, detail: w.next.day })
+    }
+    if (h.nextMeal && !h.eatNow) lines.push({ text: `Next meal ${h.nextMeal.time}: ${mealLine(h.nextMeal)}` })
+    for (const r of h.reminders) lines.push({ text: r, tone: /under target/.test(r) ? 'warn' : 'normal' })
+    if (h.weight.trend != null) lines.push({ text: `Weight ${h.weight.trend.toFixed(1)} lb → ${h.weight.goal} lb`, detail: h.weight.summary })
+    return body('health', [gym, eat].filter(Boolean).join(' · '), lines, h.weight.recent.length > 1 ? { spark: h.weight.recent } : {})
+  }
+}
+
 /** Every card, in page order. */
 export const BRIEF_CARDS: BriefCardProvider[] = [
   claudeCodeCard,
   todayCard,
+  healthCard,
   calendarCard,
   emailCard,
   watchCard,
@@ -322,5 +390,6 @@ export const BRIEF_CARDS: BriefCardProvider[] = [
   moneyCard,
   countdownCard,
   timeCard,
+  dayJobCard,
   ideasCard
 ]

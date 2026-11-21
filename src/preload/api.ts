@@ -52,9 +52,13 @@ import type {
   Timesheet,
   WorkType,
   WorkTypeInput,
-  WatchSummaryStats
+  WatchSummaryStats,
+  HotTopic,
+  HotTopicSettings,
+  HotTopicStats
 } from '../shared/db/model.ts'
 import type { WeeklyRecap } from '../shared/db/recap.ts'
+import type { DayJobGroupBy, DayJobReport, DayJobSettings, DayJobStatus } from '../shared/db/day-job.ts'
 import type { WebsiteConfig, WebsiteTaskboard } from '../shared/website/model.ts'
 import type { EmailAccountInput, EmailList, EmailMessage, EmailSyncResult } from '../shared/email/model.ts'
 import type {
@@ -104,6 +108,32 @@ import type {
 } from '../shared/db/countdown.ts'
 import type { UpNextList, UpNextSuggestion } from '../shared/db/up-next.ts'
 import type { NowState } from '../shared/db/now.ts'
+import type {
+  CalorieTargets,
+  Exercise,
+  Food,
+  GroceryList,
+  HealthSettings,
+  HealthToday,
+  MealLogEntry,
+  MealSlot,
+  Measurement,
+  Menu,
+  NutrientKey,
+  Nutrients,
+  NutrientRow,
+  FixSuggestion,
+  LoggedSet,
+  PrepPlan,
+  RecipeStatus,
+  RecipeView,
+  Routine,
+  StrengthRow,
+  WeighIn,
+  WeightProgress,
+  Workout,
+  WorkoutPlan
+} from '../shared/db/health.ts'
 
 /** The summary queue's state (main process only; mirrors SummarizerProgress in watch-summarizer.ts). */
 export interface WatchSummarizerStatus {
@@ -229,6 +259,13 @@ export interface ForgeApi {
   runWatchSummaries(): Promise<WatchSummarizerStatus>
   /** Summary queue progress, pushed by the main process */
   onWatchSummarizer(cb: (s: WatchSummarizerStatus) => void): () => void
+  /** Hot topics (Forge #200): "Got it" (optionally marking its videos watched / read), Mute, Undo, retry research */
+  dismissHotTopic(id: number, markVideos: boolean): Promise<{ topic: HotTopic; markedVideoIds: string[] }>
+  muteHotTopic(id: number): Promise<HotTopic>
+  restoreHotTopic(id: number): Promise<HotTopic>
+  retryHotTopicResearch(id: number): Promise<HotTopic>
+  getHotTopicStats(): Promise<HotTopicStats>
+  setHotTopicSettings(patch: Partial<HotTopicSettings>): Promise<HotTopicStats>
   /** Fires when the database is changed by another process (e.g. the MCP server). */
   onExternalChange(cb: () => void): () => void
   assets: AssetsApi
@@ -237,7 +274,64 @@ export interface ForgeApi {
   update: UpdateApi
   ideas: IdeasApi
   time: TimeApi
+  dayJob: DayJobApi
   videos: VideosApi
+  health: HealthApi
+}
+
+/** The Health page's data (Forge #202), one call. */
+export interface HealthOverview {
+  today: HealthToday
+  settings: HealthSettings
+  workDaysSource: 'day-job' | 'health'
+  calories: CalorieTargets
+  routines: Routine[]
+  exercises: Exercise[]
+  workouts: Workout[]
+  weight: WeightProgress
+  measurements: Measurement[]
+  strength: StrengthRow[]
+  menus: Menu[]
+  recipes: RecipeView[]
+  foods: Food[]
+  suggestions: { recipeId: number; why: string }[]
+  week: {
+    from: string
+    to: string
+    days: { day: string; nutrients: Nutrients; exceptions: number }[]
+    rows: NutrientRow[]
+    targets: Nutrients
+    low: NutrientKey[]
+    suggestions: FixSuggestion[]
+    nextWeek: { weekStart: string; menuId: number | null; menuName: string | null; reason: string }
+    disclaimer: string
+  }
+  weekStart: string
+  weekMenu: { menuId: number | null; reason: string }
+  grocery: GroceryList
+  prep: PrepPlan
+}
+
+/** Health autopilot (Forge #202). Rules live in HealthRepository. */
+export interface HealthApi {
+  today(): Promise<HealthToday>
+  overview(): Promise<HealthOverview>
+  logWorkout(input: { day?: string; status: 'done' | 'skipped'; routineId?: number | null; exercises?: { exercise: string | number; sets?: LoggedSet[] }[]; note?: string }): Promise<WorkoutPlan>
+  clearWorkout(day: string): Promise<WorkoutPlan>
+  unlogExercise(day: string, exerciseId: number): Promise<WorkoutPlan>
+  logMeal(input: { day?: string; slot?: MealSlot | null; description: string; nutrients?: Nutrients }): Promise<MealLogEntry>
+  removeMeal(id: number): Promise<void>
+  weighIn(lb: number, day?: string): Promise<{ weighIn: WeighIn; progress: WeightProgress; calorieChange: string | null }>
+  removeWeighIn(day: string): Promise<void>
+  measure(input: { day?: string; waist?: number | null; chest?: number | null; shoulders?: number | null; arms?: number | null }): Promise<Measurement>
+  updateSettings(patch: Partial<HealthSettings>): Promise<HealthSettings>
+  setRecipeStatus(id: number, status: RecipeStatus, tested?: boolean): Promise<RecipeView>
+  setWeekMenu(weekStart: string, menuId: number | null): Promise<{ menu: Menu | null; reason: string }>
+  attachTasks(weekStart?: string): Promise<{ groceryTaskId: number | null; mealPrepTaskId: number | null; items: number; message: string }>
+  usdaKeyStatus(): Promise<{ hasKey: boolean }>
+  setUsdaKey(key: string): Promise<{ hasKey: boolean }>
+  removeUsdaKey(): Promise<{ hasKey: boolean }>
+  refreshFood(foodId: number): Promise<Food>
 }
 
 /** Money (personal finances). Read-only towards the bank: SimpleFIN only ever fetches. */
@@ -350,11 +444,25 @@ export interface IdeasApi {
   toTask(ideaId: number, input: IdeaToTaskInput): Promise<{ idea: Idea; task: Task }>
 }
 
+/** Day job timer (Forge #198): settings, today's status, the "time lost to the job" report. */
+export interface DayJobApi {
+  status(): Promise<DayJobStatus>
+  saveSettings(patch: Partial<DayJobSettings>): Promise<DayJobStatus>
+  report(query: { groupBy?: DayJobGroupBy; periods?: number }): Promise<DayJobReport>
+  /** Stop flagging an entry the 11 PM cutoff stopped */
+  dismissFlag(entryId: number): Promise<DayJobStatus>
+  /** "I'm back at my desk": stop the day-job timer now */
+  stop(): Promise<TimeEntryWithPath | null>
+}
+
 /** Time tracking (timer, entries, reports, Clockify import). */
 export interface TimeApi {
   running(): Promise<RunningTimer | null>
-  /** Start a timer on an item; stops any other running timer first */
-  start(taskId: number): Promise<RunningTimer>
+  /**
+   * Start a timer on an item; stops any other running timer first. A running day-job timer is only
+   * replaced with `stopDayJob` (otherwise this rejects with DAY_JOB_RUNNING_MESSAGE).
+   */
+  start(taskId: number, opts?: { stopDayJob?: boolean }): Promise<RunningTimer>
   /** Free-text timer: description + item, category or client › project (Forge #182) */
   startFree(input: TimerStartInput): Promise<RunningTimer>
   /** Stop the running timer (null if none was running) */
@@ -493,6 +601,12 @@ export const CHANNELS = {
   retryWatchSummary: 'watch:retrySummary',
   runWatchSummaries: 'watch:runSummaries',
   watchSummarizerChanged: 'watch:summarizerChanged',
+  dismissHotTopic: 'watch:dismissHotTopic',
+  muteHotTopic: 'watch:muteHotTopic',
+  restoreHotTopic: 'watch:restoreHotTopic',
+  retryHotTopicResearch: 'watch:retryHotTopicResearch',
+  getHotTopicStats: 'watch:hotTopicStats',
+  setHotTopicSettings: 'watch:hotTopicSettings',
   dbChanged: 'db:changed',
   emailList: 'email:list',
   emailGet: 'email:get',
@@ -604,6 +718,11 @@ export const CHANNELS = {
   timeSetClockifyKey: 'time:setClockifyKey',
   timeRemoveClockifyKey: 'time:removeClockifyKey',
   timeFetchClockifyApi: 'time:fetchClockifyApi',
+  dayJobStatus: 'dayJob:status',
+  dayJobSaveSettings: 'dayJob:saveSettings',
+  dayJobReport: 'dayJob:report',
+  dayJobDismissFlag: 'dayJob:dismissFlag',
+  dayJobStop: 'dayJob:stop',
   videosList: 'videos:list',
   videosAdd: 'videos:add',
   videosUpdate: 'videos:update',
@@ -612,5 +731,23 @@ export const CHANNELS = {
   videosRefresh: 'videos:refresh',
   videosKeyStatus: 'videos:keyStatus',
   videosSetKey: 'videos:setKey',
-  videosRemoveKey: 'videos:removeKey'
+  videosRemoveKey: 'videos:removeKey',
+  healthToday: 'health:today',
+  healthOverview: 'health:overview',
+  healthLogWorkout: 'health:logWorkout',
+  healthClearWorkout: 'health:clearWorkout',
+  healthUnlogExercise: 'health:unlogExercise',
+  healthLogMeal: 'health:logMeal',
+  healthRemoveMeal: 'health:removeMeal',
+  healthWeighIn: 'health:weighIn',
+  healthRemoveWeighIn: 'health:removeWeighIn',
+  healthMeasure: 'health:measure',
+  healthUpdateSettings: 'health:updateSettings',
+  healthSetRecipeStatus: 'health:setRecipeStatus',
+  healthSetWeekMenu: 'health:setWeekMenu',
+  healthAttachTasks: 'health:attachTasks',
+  healthUsdaKeyStatus: 'health:usdaKeyStatus',
+  healthSetUsdaKey: 'health:setUsdaKey',
+  healthRemoveUsdaKey: 'health:removeUsdaKey',
+  healthRefreshFood: 'health:refreshFood'
 } as const

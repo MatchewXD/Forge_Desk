@@ -26,6 +26,8 @@ import {
   TaskRepository,
   TIME_GROUPS,
   TimeRepository,
+  DayJobRepository,
+  hoursText,
   type TimeGroupBy,
   VideoRepository,
   describeCorrelation,
@@ -33,6 +35,7 @@ import {
   NowRepository,
   nowSummaryText,
   WatchRepository,
+  HotTopicRepository,
   WATCH_CHANNEL_MODES,
   WindowsCredentialStore,
   DEFAULT_CREDENTIAL_TARGET,
@@ -43,6 +46,11 @@ import {
   type LifetimeNode,
   addDays,
   defaultDbPath,
+  HealthRepository,
+  AISLES,
+  MEAL_SLOTS,
+  RECIPE_SLOTS,
+  SET_SCHEMES,
   recapToMarkdown,
   openDatabase,
   toLocalDateString
@@ -64,6 +72,8 @@ const repo = new TaskRepository(db)
 const assets = new AssetRepository(db)
 const website = new WebsiteTaskboardService()
 const watch = new WatchRepository(db)
+// Hot topics (Forge #200): read-only here; the app detects and researches them.
+const hotTopics = new HotTopicRepository(db, watch)
 // Watch List channels added from chat are resolved the same way the app does (resolveChannel in
 // watch-feed.ts, global fetch). FORGE_DESK_YOUTUBE_ORIGIN (tests only) sends those requests to a
 // local fake YouTube instead.
@@ -90,6 +100,18 @@ const time = new TimeRepository(db)
 const videos = new VideoRepository(db)
 const upNext = new UpNextRepository(db)
 const nowPage = new NowRepository(db)
+// Day job timer (Forge #198): the auto-start / 11 PM cutoff rules run before every tool call, so a
+// day-job timer that should have started at 6:00 starts (backdated) the first time Claude uses Forge Desk.
+const dayJob = new DayJobRepository(db, time, { calendar: calendars })
+function dayJobTick(): void {
+  try {
+    dayJob.tick()
+  } catch (err) {
+    console.error('[forge-desk-mcp] day-job check failed:', err instanceof Error ? err.message : err)
+  }
+}
+dayJobTick()
+const health = new HealthRepository(db)
 // get_brief shows the same cards as the app, except Money: only when Matt turned on "Let Claude read
 // money summaries" (checked on every call, like get_money_summary).
 let briefMoney: MoneyService | null = null
@@ -108,13 +130,17 @@ const brief = new BriefService(db, {
   },
   countdowns,
   time,
-  ideas
+  ideas,
+  dayJob,
+  hotTopics: { listHot: (now: Date) => hotTopics.listHot(now) },
+  health
 })
 
 const server = new McpServer({ name: 'forge-desk', version: '0.1.0' })
 
 /** Run a repository call and return its result as JSON (or a tool error). */
 async function run(fn: () => unknown): Promise<CallToolResult> {
+  dayJobTick()
   try {
     const result = await fn()
     return { content: [{ type: 'text', text: JSON.stringify(result ?? { ok: true }, null, 2) }] }
@@ -608,7 +634,9 @@ server.registerTool(
       "'no_transcript'. mark_watched marks Read list items read. summaries = model, monthly cap and spending, " +
       'plus hasApiKey (is the Anthropic API key saved in Windows Credential Manager: true / false, null = ' +
       "couldn't check) and canRun (key saved and the monthly cap not reached). When hasApiKey is false, " +
-      'Summarize channels wait: tell the user to add the key in the app (Watch List > Summaries).',
+      'Summarize channels wait: tell the user to add the key in the app (Watch List > Summaries). ' +
+      'hotTopics = events several followed channels covered (title, gist, kind, channels, briefing); ' +
+      'get_hot_topics has the full briefings and sources.',
     inputSchema: {
       include_descriptions: z
         .boolean()
@@ -643,8 +671,42 @@ server.registerTool(
         unwatched: list.unwatched.map(shape),
         toRead: list.toRead.map(shape),
         recentlyWatched: list.recentlyWatched.map(shape),
-        recentlyRead: list.recentlyRead.map(shape)
+        recentlyRead: list.recentlyRead.map(shape),
+        hotTopics: hotTopics.listHot().map((t) => ({
+          id: t.id,
+          title: t.title,
+          gist: t.gist,
+          kind: t.kind,
+          channels: [...new Set(t.videos.map((v) => v.channelTitle))],
+          briefing: t.research.briefing
+        }))
       }
+    })
+)
+
+server.registerTool(
+  'get_hot_topics',
+  {
+    title: 'Get hot topics',
+    description:
+      "\"What's everyone talking about?\" Hot topics from the user's Watch List: events or stories that several of " +
+      'the YouTube channels he follows covered within 72 hours (World/News topics at 2+ channels, Fun/Community at ' +
+      '3+, by default), the same topics as the Hot topics card on the Brief. World/News first. Each has title, gist, ' +
+      "kind ('world' = real-world news, 'fun' = memes / drama / game moments, null = unclassified), the videos " +
+      "(channel, title, URL, watched or not) and research: for World/News topics a neutral 150-250 word briefing " +
+      '(Markdown) with source links, made by the app with Claude + web search; status pending = not researched yet ' +
+      '(note says why: no API key, the monthly cap, the daily limit). Relay the briefing and say which channels ' +
+      'covered it; keep rumors marked as rumors. Topics the user dismissed ("Got it") or muted are left out unless ' +
+      'include_hidden. The app finds topics while it is open, so this can be a little behind.',
+    inputSchema: {
+      include_hidden: z.boolean().optional().describe('Also list dismissed and muted hot topics (with their status)')
+    },
+    annotations: { readOnlyHint: true }
+  },
+  (a) =>
+    run(() => {
+      const topics = hotTopics.listHot(new Date(), { includeHidden: a.include_hidden === true })
+      return { topics, stats: hotTopics.getStats() }
     })
 )
 
@@ -1233,20 +1295,55 @@ server.registerTool(
       client: z.string().optional().describe('With project: the Clockify-style client (umbrella), e.g. "Big Picture"'),
       project: z.string().optional().describe('A Clockify-style project name; the category is created if new'),
       note: z.string().optional().describe('Description of the work ("Reviewing new Forge Desk features")'),
-      work_type_id: id.optional().describe("Work type for this entry only (default: the item's, see list_work_types)")
+      work_type_id: id.optional().describe("Work type for this entry only (default: the item's, see list_work_types)"),
+      started_at: z
+        .string()
+        .optional()
+        .describe('When the work really started: HH:MM today or an ISO date-time (default now). E.g. "06:00"'),
+      stop_day_job: z
+        .boolean()
+        .optional()
+        .describe(
+          'The day-job timer only stops by hand: while it runs, starting another timer is refused. Ask Matt ' +
+            '"Stop the day-job timer now?" and pass true only if he says yes.'
+        )
     }
   },
   (a) =>
-    run(() =>
-      time.start({
+    run(() => {
+      const started = time.start({
         taskId: a.task_id,
         categoryId: a.category_id,
         client: a.client,
         project: a.project,
         note: a.note,
-        workTypeId: a.work_type_id
+        workTypeId: a.work_type_id,
+        stopDayJob: a.stop_day_job
       })
-    )
+      if (a.started_at) return { ...started, entry: time.setStart(started.entry.id, a.started_at) }
+      return started
+    })
+)
+
+server.registerTool(
+  'set_timer_start',
+  {
+    title: 'Fix a timer start time',
+    description:
+      'Change when a time entry started, e.g. when Matt says "I actually left at 6" about the running ' +
+      "(day-job) timer. `started_at` is HH:MM on the entry's own day (today for the running timer) or an ISO " +
+      'date-time; entry_id defaults to the running timer. The start must be before the end (or now) and not in ' +
+      'the future. Returns the updated entry.',
+    inputSchema: {
+      started_at: z.string().describe('New start: "06:00" or an ISO date-time'),
+      entry_id: id.optional().describe('A time entry id (default: the running timer)')
+    }
+  },
+  (a) =>
+    run(() => {
+      const entry = time.setStart(a.entry_id ?? null, a.started_at)
+      return { entry, duration: formatDuration(entry.seconds) }
+    })
 )
 
 server.registerTool(
@@ -1255,7 +1352,9 @@ server.registerTool(
     title: 'Stop timer',
     description:
       'Stop the running time-tracking timer. Returns the finished entry (item, start, end, seconds), or ' +
-      '{ running: false } if no timer was running. Also reports what is running when called with peek=true.',
+      '{ running: false } if no timer was running. Also reports what is running when called with peek=true. ' +
+      'This is also how the day-job timer is stopped when Matt says he is back at his desk (`dayJob: true` on ' +
+      'the running timer).',
     inputSchema: {
       peek: z.boolean().optional().describe("Don't stop anything: just return the running timer (or null)")
     },
@@ -1281,7 +1380,10 @@ server.registerTool(
       'running timer and, with include_entries, the individual entries. `byWorkType` = time per work type ' +
       "(Video editing, Website development, …: an entry's own work type, else its item's, else the nearest " +
       "ancestor's; \"No work type\" when none). group_by=work_type returns the per-work-type totals as `groups`, " +
-      'each split per project, instead of day buckets. work_type_id filters to one work type (null = none).',
+      'each split per project, instead of day buckets. work_type_id filters to one work type (null = none). ' +
+      '`dayJob` = the range split into day-job time (the Life › Day job item), business time (under the ' +
+      'Together Forge vision) and other time, plus the share of waking hours the day job took; `dayJobStatus` ' +
+      "= today's day-job timer state (work day?, running since, entries the 11 PM cutoff stopped).",
     inputSchema: {
       from: date.optional().describe('First day (YYYY-MM-DD); default Monday of this week'),
       to: date.optional().describe('Last day (YYYY-MM-DD); default today'),
@@ -1338,6 +1440,20 @@ server.registerTool(
         rows: report.rows.map((r) => ({ ...r, duration: formatDuration(r.seconds) })),
         byWorkType,
         running: time.getRunning(),
+        dayJob: (() => {
+          const split = dayJob.getSplit(from, to)
+          return {
+            ...split,
+            dayJob: hoursText(split.dayJobSeconds),
+            businessHours: hoursText(split.businessSeconds),
+            other: hoursText(split.otherSeconds),
+            sharePercent: Math.round(split.share * 100)
+          }
+        })(),
+        dayJobStatus: (() => {
+          const st = dayJob.getStatus()
+          return { enabled: st.enabled, item: st.item, today: st.today, running: st.running, runningSince: st.runningSince, todayNote: st.todayNote, flags: st.flags }
+        })(),
         entries
       }
     })
@@ -1477,6 +1593,336 @@ server.registerTool(
         videos: list.videos.map(shape)
       }
     })
+)
+
+// ---- Health autopilot (Forge #202): thin wrappers over HealthRepository ----
+const nutrientsSchema = z
+  .record(z.string(), z.number())
+  .describe('Nutrients: kcal, protein, fat, carbs, fiber (g), iron, calcium, magnesium, zinc, potassium, vitC, sodium (mg), vitD, b12, folate, vitA (µg)')
+const loggedSet = z.object({ reps: z.number().min(0), weight: z.number().min(0).nullable().optional() })
+
+server.registerTool(
+  'get_health_today',
+  {
+    title: "Get today's health plan",
+    description:
+      "Matt's Health autopilot for today: the workout card (rest day, or the session with each exercise's " +
+      'sets, reps and suggested weight from progressive overload, and the next session), every planned meal with its ' +
+      'time and prep container, "eat now" / next meal, planned vs target calories and protein, reminders (thaw the ' +
+      'freezer containers, weigh-in due, …), the weight trend, and `text` (the same as plain text). Matt never ' +
+      'plans: use this to tell him what to do right now. General info, not medical advice.',
+    inputSchema: {
+      date: z.string().optional().describe('YYYY-MM-DD (default today); the time of day stays "now"')
+    },
+    annotations: { readOnlyHint: true }
+  },
+  ({ date }) =>
+    run(() => {
+      const now = new Date()
+      if (date) {
+        const [y, m, d] = date.split('-').map(Number)
+        now.setFullYear(y, m - 1, d)
+      }
+      return health.getToday(now)
+    })
+)
+
+server.registerTool(
+  'log_workout',
+  {
+    title: 'Log a workout',
+    description:
+      'Log a gym session: status "done" (by default the whole planned session as planned: every set at the top of ' +
+      'its range at the suggested weight; or only the given exercises, with the actual sets when he says what he ' +
+      'did, e.g. missed reps or a different weight) or "skipped" (the plan just recomputes; the session moves to ' +
+      'the next gym day; never guilt-trip). clear: true undoes the day. Returns the updated workout card.',
+    inputSchema: {
+      day: z.string().optional().describe('YYYY-MM-DD (default today)'),
+      status: z.enum(['done', 'skipped']).optional(),
+      routine: z.string().optional().describe('Routine name, when he did a different one than planned'),
+      exercises: z
+        .array(
+          z.object({
+            exercise: z.union([z.string(), z.number().int()]).describe('Exercise name or id'),
+            sets: z.array(loggedSet).optional().describe('Actual sets; omit = done as planned')
+          })
+        )
+        .optional(),
+      note: z.string().optional(),
+      clear: z.boolean().optional().describe('Remove the log for that day')
+    }
+  },
+  (a) =>
+    run(() => {
+      if (a.clear) return health.clearWorkout(a.day ?? toLocalDateString())
+      if (!a.status) throw new Error('Pass status (done / skipped) or clear: true')
+      let routineId: number | undefined
+      if (a.routine) {
+        const r = health.listRoutines().find((x) => x.name.toLowerCase() === a.routine!.trim().toLowerCase())
+        if (!r) throw new Error(`No routine "${a.routine}"`)
+        routineId = r.id
+      }
+      return health.logWorkout({
+        day: a.day,
+        status: a.status,
+        routineId,
+        note: a.note,
+        exercises: a.exercises?.map((e) => ({ exercise: e.exercise, sets: e.sets?.map((s) => ({ reps: s.reps, weight: s.weight ?? null })) }))
+      })
+    })
+)
+
+server.registerTool(
+  'log_meal_exception',
+  {
+    title: 'Log a meal exception',
+    description:
+      'Planned meals count as eaten. Use this only when Matt ate something else ("ate fast food for lunch"): it ' +
+      "replaces that slot's planned meal (slot omitted = an extra on top). Give a rough estimate if you can " +
+      '(kcal, protein, …); without numbers a generic estimate is used. Never ask him for detail.',
+    inputSchema: {
+      day: z.string().optional().describe('YYYY-MM-DD (default today)'),
+      slot: z.enum(MEAL_SLOTS).optional().describe('breakfast, snack1 (first break), lunch, snack2, dinner; omit for an extra'),
+      description: z.string().min(1),
+      nutrients: nutrientsSchema.optional(),
+      remove_id: z.number().int().positive().optional().describe('Remove a logged exception instead')
+    }
+  },
+  (a) =>
+    run(() => {
+      if (a.remove_id) {
+        health.removeMealException(a.remove_id)
+        return { removed: a.remove_id }
+      }
+      return health.logMealException({ day: a.day, slot: a.slot ?? null, description: a.description, nutrients: a.nutrients })
+    })
+)
+
+server.registerTool(
+  'log_weigh_in',
+  {
+    title: 'Log a weigh-in',
+    description:
+      'Log Matt\'s weight in lb ("weighed 137"). One per day. Runs the pace review: after two weeks of weigh-ins off ' +
+      'the target pace, the calorie target moves by 150 kcal (at most every 14 days). Returns the trend, pace, ' +
+      'projected date for the goal and any calorie change.',
+    inputSchema: { lb: z.number().positive(), day: z.string().optional().describe('YYYY-MM-DD (default today)') }
+  },
+  (a) => run(() => health.logWeighIn(a.lb, a.day ?? toLocalDateString(), AGENT))
+)
+
+server.registerTool(
+  'add_exercise',
+  {
+    title: 'Add an exercise',
+    description:
+      'Add an exercise to the Health library (or update the one with that name): primary and secondary muscle groups ' +
+      '(lower case, e.g. chest, back, shoulders, biceps, triceps, quads, hamstrings, glutes, calves, abs), whether ' +
+      'it is a heavy compound / CNS-heavy lift, and whether it is bodyweight.',
+    inputSchema: {
+      name: z.string().min(1),
+      primary: z.array(z.string()).min(1),
+      secondary: z.array(z.string()).optional(),
+      heavy_compound: z.boolean().optional(),
+      bodyweight: z.boolean().optional(),
+      notes: z.string().optional()
+    }
+  },
+  (a) =>
+    run(() =>
+      health.addExercise({ name: a.name, primary: a.primary, secondary: a.secondary, heavyCompound: a.heavy_compound, bodyweight: a.bodyweight, notes: a.notes })
+    )
+)
+
+server.registerTool(
+  'add_routine',
+  {
+    title: 'Add a routine',
+    description:
+      "Add a workout routine from Matt's dictation (exercises must exist; add_exercise first). Each exercise: a set " +
+      'scheme (rpt = reverse pyramid, heaviest first, −10% per set; rest_pause; straight; pyramid = climbing to the ' +
+      'top set; timed = seconds) and its sets as text ("4-6, 6-8", "3x10-15", "12/10/8/6"). muscles = what the ' +
+      'session targets (the rest rule); region upper / lower / full / core; rotation_order = its place in the ' +
+      'rotation (null = reference only; default the end). replace: true overwrites a routine with the same name.',
+    inputSchema: {
+      name: z.string().min(1),
+      focus: z.string().optional().describe('e.g. "Back + biceps"'),
+      muscles: z.array(z.string()).optional(),
+      region: z.enum(['upper', 'lower', 'full', 'core']).optional(),
+      rotation_order: z.number().int().positive().nullable().optional(),
+      notes: z.string().optional(),
+      exercises: z
+        .array(
+          z.object({
+            exercise: z.string(),
+            scheme: z.enum(SET_SCHEMES).optional(),
+            sets: z.string().describe('e.g. "4-6, 6-8" or "3x10-15"'),
+            increment: z.number().positive().optional().describe('lb added when every set hits the top (default 5)'),
+            notes: z.string().optional()
+          })
+        )
+        .min(1),
+      replace: z.boolean().optional()
+    }
+  },
+  (a) =>
+    run(() =>
+      health.addRoutine({
+        name: a.name,
+        focus: a.focus,
+        muscles: a.muscles,
+        region: a.region,
+        rotationOrder: a.rotation_order,
+        notes: a.notes,
+        replace: a.replace,
+        exercises: a.exercises.map((e) => ({ exercise: e.exercise, scheme: e.scheme, ranges: e.sets, increment: e.increment, notes: e.notes }))
+      })
+    )
+)
+
+server.registerTool(
+  'add_food',
+  {
+    title: 'Add a food',
+    description:
+      'Add a food (or update the one with that name) with nutrients per serving (serving = unit_qty × unit), where ' +
+      'it is in the store (aisle), what you buy (purchase_unit) and how many servings that holds. Foods containing ' +
+      "one of Matt's allergens (Health settings) never reach a meal, suggestion or grocery list.",
+    inputSchema: {
+      name: z.string().min(1),
+      nutrients: nutrientsSchema,
+      unit_qty: z.number().positive().optional(),
+      unit: z.string().optional().describe('e.g. "cup cooked", "Tbsp", "oz"'),
+      grams: z.number().positive().optional(),
+      aisle: z.enum(AISLES).optional(),
+      purchase_unit: z.string().optional().describe('e.g. "can (15 oz)"'),
+      servings_per_purchase: z.number().positive().optional(),
+      pantry: z.boolean().optional().describe('Kept at home (spices, oils): listed as "check you have"'),
+      allergens: z.array(z.string()).optional()
+    }
+  },
+  (a) =>
+    run(() =>
+      health.addFood({
+        name: a.name,
+        nutrients: a.nutrients,
+        unitQty: a.unit_qty,
+        unit: a.unit,
+        grams: a.grams,
+        aisle: a.aisle,
+        purchaseUnit: a.purchase_unit,
+        servingsPerPurchase: a.servings_per_purchase,
+        pantry: a.pantry,
+        allergens: a.allergens
+      })
+    )
+)
+
+server.registerTool(
+  'add_recipe',
+  {
+    title: 'Add a recipe',
+    description:
+      'Add a meal to "My meals" from Matt\'s dictation (or status "suggested" for an idea he hasn\'t approved): ' +
+      'ingredients are food names (add_food first for new ones) with servings per portion. slot breakfast / lunch ' +
+      '/ dinner / snack; prep "batch" (cooked on prep day, portioned into containers) or "fresh"; packable = OK ' +
+      'for work; fridge_days (food-safety window) and freezer_ok decide fridge vs freezer containers. Refused if ' +
+      'it contains an allergen. replace: true overwrites the recipe with that name.',
+    inputSchema: {
+      name: z.string().min(1),
+      slot: z.enum(RECIPE_SLOTS),
+      prep: z.enum(['batch', 'fresh']).optional(),
+      ingredients: z.array(z.object({ food: z.string(), servings: z.number().positive() })).min(1),
+      status: z.enum(['mine', 'suggested', 'rejected']).optional(),
+      tested: z.boolean().optional(),
+      packable: z.boolean().optional(),
+      active_minutes: z.number().int().min(0).optional(),
+      total_minutes: z.number().int().min(0).optional(),
+      fridge_days: z.number().int().positive().optional(),
+      freezer_ok: z.boolean().optional(),
+      tips: z.string().optional(),
+      replace: z.boolean().optional()
+    }
+  },
+  (a) =>
+    run(() =>
+      health.addRecipe({
+        name: a.name,
+        slot: a.slot,
+        prep: a.prep,
+        ingredients: a.ingredients,
+        status: a.status,
+        tested: a.tested,
+        packable: a.packable,
+        activeMinutes: a.active_minutes,
+        totalMinutes: a.total_minutes,
+        fridgeDays: a.fridge_days,
+        freezerOk: a.freezer_ok,
+        tips: a.tips,
+        replace: a.replace
+      })
+    )
+)
+
+server.registerTool(
+  'get_health_week',
+  {
+    title: 'Get the health week',
+    description:
+      "The weekly view: the last 7 days' nutrients vs targets (DRI + his calorie/protein goal; low = consistently " +
+      "under), concrete fixes for next week (swap a meal or a simple add), next week's menu and why, the grocery " +
+      'list (summed, by store aisle, allergy warnings) and the prep plan (batches, numbered containers, fridge vs ' +
+      'freezer, the thaw reminder), plus new-meal suggestions that fill gaps. General info, not medical advice.',
+    inputSchema: {
+      week_start: z.string().optional().describe('Prep day (YYYY-MM-DD) of the week to shop/cook for (default the coming one)')
+    },
+    annotations: { readOnlyHint: true }
+  },
+  (a) =>
+    run(() => {
+      const check = health.weeklyCheck()
+      const ws = a.week_start ?? health.defaultWeekStart()
+      return {
+        nutrients: { from: check.from, to: check.to, rows: check.rows, low: check.low, suggestions: check.suggestions, text: check.text },
+        nextWeek: check.nextWeek,
+        calories: check.calories,
+        grocery: health.getGroceryList(ws),
+        prep: health.getPrepPlan(ws),
+        mealSuggestions: health
+          .mealSuggestions()
+          .slice(0, 5)
+          .map((x) => ({ id: x.recipe.id, name: x.recipe.name, slot: x.recipe.slot, activeMinutes: x.recipe.activeMinutes, why: x.why })),
+        disclaimer: check.disclaimer
+      }
+    })
+)
+
+server.registerTool(
+  'attach_grocery_list',
+  {
+    title: 'Attach the grocery list',
+    description:
+      'Put the coming week\'s grocery list under the weekly "Grocery shopping" task as a checklist (micro-tasks; ' +
+      "last week's generated items are replaced, hand-added ones kept, plus a note with the full list) and the prep " +
+      'instructions as a note on the "Meal prep" task.',
+    inputSchema: { week_start: z.string().optional().describe('Prep day (YYYY-MM-DD); default the coming one') }
+  },
+  (a) => run(() => health.attachWeekTasks(repo, a.week_start ?? health.defaultWeekStart(), AGENT))
+)
+
+server.registerTool(
+  'update_health_settings',
+  {
+    title: 'Update health settings',
+    description:
+      'Change Health settings Matt tells you about, e.g. age, sex, heightIn, startWeightLb, goalWeightLb, ' +
+      'calorieTarget (null = formula), proteinTarget, surplusKcal, activityFactor, gymDays / workDays (0 = Sunday), ' +
+      'gymTime, restPrimaryDays, restSecondaryDays, heavyMinGapDays, allergens, maxActiveCookMinutes, mealTimes ' +
+      '({ workday: { breakfast: "06:00", … }, dayoff: {…} }), eatReminders. Unknown or invalid values are ignored. ' +
+      'Returns the settings in effect.',
+    inputSchema: { patch: z.record(z.string(), z.unknown()) }
+  },
+  (a) => run(() => health.updateSettings(a.patch as never))
 )
 
 const shutdown = (): void => {

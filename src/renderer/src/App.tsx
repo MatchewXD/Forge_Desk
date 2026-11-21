@@ -25,7 +25,9 @@ import { FocusView } from './views/FocusView'
 import { UpNextView } from './views/UpNextView'
 import { MapView } from './views/MapView'
 import { NowView } from './views/NowView'
+import { HealthView } from './views/HealthView'
 import { UpdateBanner } from './components/UpdateBanner'
+import { DayJobPrompt } from './components/DayJob'
 import { ancestorIds, countCompleted, indexTree, loadPref, savePref } from './lib'
 import type { AddTarget } from './components/TaskTree'
 
@@ -162,7 +164,7 @@ export default function App(): React.JSX.Element {
           {!forge.loaded ? null : view === 'brief' ? (
             <BriefView onOpenTask={openTask} onNavigate={navigateTo} today={today} onOpenUpNext={() => navigate('upnext')} />
           ) : view === 'now' ? (
-            <NowView today={today} onOpenTask={openTask} onOpenUpNext={() => navigate('upnext')} />
+            <NowView today={today} onOpenTask={openTask} onOpenUpNext={() => navigate('upnext')} onOpenHealth={() => navigate('health')} />
           ) : view === 'upnext' ? (
             <UpNextView today={today} onOpenTask={openTask} />
           ) : view === 'today' ? (
@@ -206,6 +208,8 @@ export default function App(): React.JSX.Element {
             <TimeView onOpenTask={openTask} />
           ) : view === 'videos' ? (
             <VideoStatsView onOpenTask={openTask} />
+          ) : view === 'health' ? (
+            <HealthView onOpenTask={openTask} />
           ) : (
             <TasksView
               today={today}
@@ -220,6 +224,7 @@ export default function App(): React.JSX.Element {
         </main>
         <UpdateBanner />
         {focus && forge.loaded && <FocusView onExit={() => setFocus(false)} />}
+        <DayJobPrompt />
         {forge.notice && (
           <div
             key={forge.notice.id}

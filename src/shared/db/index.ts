@@ -51,6 +51,27 @@ export {
   type SummaryCall
 } from './watch-summary.ts'
 export { WatchSummarizer, type SummarizerProgress, type SummarizerStop, type SummarizerDeps } from './watch-summarizer.ts'
+export {
+  HotTopicRepository,
+  type TopicCandidate,
+  type TopicContext,
+  type TopicGroup,
+  type ResearchJob
+} from './watch-topics.ts'
+export {
+  HotTopicsRunner,
+  heuristicGroups,
+  parseTopicGroups,
+  buildTopicPrompt,
+  buildResearchPrompt,
+  estimateTopicCost,
+  estimateResearchCost,
+  TOPIC_SCHEMA,
+  TOPIC_BATCH_SIZE,
+  type HotTopicsDeps,
+  type HotTopicsRunResult,
+  type HotTopicsStop
+} from './watch-topic-ai.ts'
 export { WindowsCredentialStore, MemoryKeyStore, DEFAULT_CREDENTIAL_TARGET, type ApiKeyStore } from './watch-keystore.ts'
 // The Anthropic SDK client (watch-anthropic.ts) is deliberately not exported here, so the MCP
 // server never loads the SDK; the app's main process imports it directly.
@@ -89,7 +110,9 @@ export {
   type FeedVideo,
   type ChannelFeed
 } from './watch-feed.ts'
-export { TimeRepository, TimeError, trackedSecondsByTask, totalsByWorkType, WORK_TYPE_NAME_MAX } from './time.ts'
+export { TimeRepository, TimeError, DayJobRunningError, trackedSecondsByTask, totalsByWorkType, WORK_TYPE_NAME_MAX } from './time.ts'
+export * from './day-job.ts'
+export { DayJobRepository, readDayJobSettings, resolveDayJobItem, dayJobItemIds, type DayJobCalendarLike } from './day-job-repository.ts'
 export {
   parseClockifyFile,
   parseClockifyRows,
@@ -122,3 +145,19 @@ export {
   type YouTubeStatsResult,
   type YouTubeVideoData
 } from './youtube-api.ts'
+export * from './health.ts'
+export { HealthRepository, HealthError, parseRanges, type AddExerciseInput, type AddRoutineInput, type AddFoodInput, type AddRecipeInput, type LogWorkoutInput, type WeeklyCheck } from './health-repository.ts'
+export {
+  searchUsdaFoods,
+  getUsdaFood,
+  verifyUsdaKey,
+  checkUsdaKey,
+  parseUsdaNutrients,
+  perServing,
+  UsdaApiError,
+  USDA_API_BASE,
+  USDA_CREDENTIAL_TARGET,
+  type UsdaFetch,
+  type UsdaFood,
+  type UsdaSearchHit
+} from './usda.ts'

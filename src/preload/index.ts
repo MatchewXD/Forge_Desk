@@ -86,6 +86,12 @@ const api: ForgeApi = {
   setWatchSummarySettings: (patch) => call(CHANNELS.setWatchSummarySettings, patch),
   retryWatchSummary: (videoId) => call(CHANNELS.retryWatchSummary, videoId),
   runWatchSummaries: () => call(CHANNELS.runWatchSummaries),
+  dismissHotTopic: (id, markVideos) => call(CHANNELS.dismissHotTopic, id, markVideos),
+  muteHotTopic: (id) => call(CHANNELS.muteHotTopic, id),
+  restoreHotTopic: (id) => call(CHANNELS.restoreHotTopic, id),
+  retryHotTopicResearch: (id) => call(CHANNELS.retryHotTopicResearch, id),
+  getHotTopicStats: () => call(CHANNELS.getHotTopicStats),
+  setHotTopicSettings: (patch) => call(CHANNELS.setHotTopicSettings, patch),
   onWatchSummarizer: (cb) => {
     const listener = (_e: unknown, s: Parameters<typeof cb>[0]): void => cb(s)
     ipcRenderer.on(CHANNELS.watchSummarizerChanged, listener)
@@ -193,7 +199,7 @@ const api: ForgeApi = {
   },
   time: {
     running: () => call(CHANNELS.timeRunning),
-    start: (taskId) => call(CHANNELS.timeStart, taskId),
+    start: (taskId, opts) => call(CHANNELS.timeStart, taskId, opts),
     stop: () => call(CHANNELS.timeStop),
     entries: (filter) => call(CHANNELS.timeEntries, filter),
     addEntry: (input) => call(CHANNELS.timeAddEntry, input),
@@ -221,6 +227,13 @@ const api: ForgeApi = {
     removeClockifyKey: () => call(CHANNELS.timeRemoveClockifyKey),
     fetchClockifyApi: () => call(CHANNELS.timeFetchClockifyApi)
   },
+  dayJob: {
+    status: () => call(CHANNELS.dayJobStatus),
+    saveSettings: (patch) => call(CHANNELS.dayJobSaveSettings, patch),
+    report: (query) => call(CHANNELS.dayJobReport, query),
+    dismissFlag: (entryId) => call(CHANNELS.dayJobDismissFlag, entryId),
+    stop: () => call(CHANNELS.dayJobStop)
+  },
   videos: {
     list: (query) => call(CHANNELS.videosList, query),
     add: (inputs, link) => call(CHANNELS.videosAdd, inputs, link),
@@ -231,6 +244,26 @@ const api: ForgeApi = {
     keyStatus: () => call(CHANNELS.videosKeyStatus),
     setKey: (key) => call(CHANNELS.videosSetKey, key),
     removeKey: () => call(CHANNELS.videosRemoveKey)
+  },
+  health: {
+    today: () => call(CHANNELS.healthToday),
+    overview: () => call(CHANNELS.healthOverview),
+    logWorkout: (input) => call(CHANNELS.healthLogWorkout, input),
+    clearWorkout: (day) => call(CHANNELS.healthClearWorkout, day),
+    unlogExercise: (day, exerciseId) => call(CHANNELS.healthUnlogExercise, day, exerciseId),
+    logMeal: (input) => call(CHANNELS.healthLogMeal, input),
+    removeMeal: (id) => call(CHANNELS.healthRemoveMeal, id),
+    weighIn: (lb, day) => call(CHANNELS.healthWeighIn, lb, day),
+    removeWeighIn: (day) => call(CHANNELS.healthRemoveWeighIn, day),
+    measure: (input) => call(CHANNELS.healthMeasure, input),
+    updateSettings: (patch) => call(CHANNELS.healthUpdateSettings, patch),
+    setRecipeStatus: (id, status, tested) => call(CHANNELS.healthSetRecipeStatus, id, status, tested),
+    setWeekMenu: (weekStart, menuId) => call(CHANNELS.healthSetWeekMenu, weekStart, menuId),
+    attachTasks: (weekStart) => call(CHANNELS.healthAttachTasks, weekStart),
+    usdaKeyStatus: () => call(CHANNELS.healthUsdaKeyStatus),
+    setUsdaKey: (key) => call(CHANNELS.healthSetUsdaKey, key),
+    removeUsdaKey: () => call(CHANNELS.healthRemoveUsdaKey),
+    refreshFood: (foodId) => call(CHANNELS.healthRefreshFood, foodId)
   }
 }
 
