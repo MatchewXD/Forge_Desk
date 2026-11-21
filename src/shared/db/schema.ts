@@ -528,6 +528,42 @@ const MIGRATIONS: (string | Migration)[] = [
     sql: `
   ALTER TABLE watch_channels ADD COLUMN removed_at TEXT;
   `
+  },
+  // 21: Watch List "Hot topics" (Forge #200): recent videos grouped into topics (one topic per
+  // video at most), a topic's research briefing, and what each Anthropic API call was for.
+  // Written while other review branches are open, so it carries a present() check too.
+  {
+    present: (db) =>
+      hasTable(db, 'watch_topics') && hasTable(db, 'watch_topic_videos') && hasColumn(db, 'watch_api_usage', 'purpose'),
+    sql: `
+  CREATE TABLE watch_topics (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    title             TEXT NOT NULL,
+    gist              TEXT NOT NULL DEFAULT '',
+    kind              TEXT CHECK (kind IN ('world','fun')),
+    status            TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','dismissed','muted')),
+    hot_at            TEXT,
+    research_status   TEXT NOT NULL DEFAULT 'none' CHECK (research_status IN ('none','pending','done','failed')),
+    briefing          TEXT,
+    sources           TEXT NOT NULL DEFAULT '[]',
+    research_cost_usd REAL NOT NULL DEFAULT 0,
+    research_error    TEXT,
+    researched_at     TEXT,
+    created_at        TEXT NOT NULL,
+    updated_at        TEXT NOT NULL,
+    status_at         TEXT
+  );
+  CREATE INDEX idx_watch_topics_hot ON watch_topics(hot_at) WHERE hot_at IS NOT NULL;
+  CREATE TABLE watch_topic_videos (
+    video_id   TEXT PRIMARY KEY REFERENCES watch_videos(video_id) ON DELETE CASCADE,
+    topic_id   INTEGER NOT NULL REFERENCES watch_topics(id) ON DELETE CASCADE,
+    added_at   TEXT NOT NULL
+  );
+  CREATE INDEX idx_watch_topic_videos_topic ON watch_topic_videos(topic_id);
+  ALTER TABLE watch_api_usage ADD COLUMN purpose TEXT NOT NULL DEFAULT 'summary';
+  ALTER TABLE watch_api_usage ADD COLUMN topic_id INTEGER;
+  ALTER TABLE watch_api_usage ADD COLUMN web_searches INTEGER NOT NULL DEFAULT 0;
+  `
   }
 ]
 
@@ -561,7 +597,7 @@ function nextMigration(db: DatabaseSync, version: number): { index: number; skip
  * Runs pending migrations, each in its own transaction. Foreign keys are switched off while
  * they run (the PRAGMA is a no-op inside a transaction, so it's set outside) so a migration can
  * rebuild a table, and each one must pass foreign_key_check before it commits. Which migrations are
- * pending is decided by nextMigration(): user_version, plus a schema check for migrations 6-20.
+ * pending is decided by nextMigration(): user_version, plus a schema check for migrations 6-21.
  */
 export function migrate(db: DatabaseSync): void {
   const userVersion = (): number =>

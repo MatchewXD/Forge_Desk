@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import type { WatchChannel, WatchChannelMode, WatchVideo } from '@shared/db/model.ts'
+import type { HotTopicSettings, HotTopicStats, WatchChannel, WatchChannelMode, WatchVideo } from '@shared/db/model.ts'
 import { SUMMARY_MODELS, WATCH_CHECK_INTERVAL_MINUTES } from '@shared/db/model.ts'
 import { useForge } from '../store'
 import { loadPref, savePref } from '../lib'
@@ -713,6 +713,59 @@ function SummarySettings(): React.JSX.Element {
         {stats.pending > 0 && ` · ${stats.pending} waiting`}. Summarizing stops when the next one would go over the cap.
         {summarizer?.hasYtDlp ? ' Transcripts via yt-dlp.' : ''}
       </p>
+      <HotTopicSettingsForm />
     </section>
+  )
+}
+
+/** Hot topics (Forge #200): thresholds, the daily research limit and what research costs. */
+function HotTopicSettingsForm(): React.JSX.Element | null {
+  const { version, notify } = useForge()
+  const [stats, setStats] = useState<HotTopicStats | null>(null)
+  useEffect(() => {
+    window.forge.getHotTopicStats().then(setStats, () => setStats(null))
+  }, [version])
+  if (!stats) return null
+  const s = stats.settings
+  const save = async (patch: Partial<HotTopicSettings>): Promise<void> => {
+    try {
+      setStats(await window.forge.setHotTopicSettings(patch))
+    } catch (e) {
+      notify({ kind: 'error', text: (e as Error).message.replace(/^Error invoking remote method '[^']+': (Error: )?/, '') })
+    }
+  }
+  const num = (label: string, value: number, min: number, max: number, key: keyof HotTopicSettings): React.JSX.Element => (
+    <label className="summary-settings-row">
+      <span className="summary-label">{label}</span>
+      <select value={value} disabled={!s.enabled} onChange={(e) => void save({ [key]: Number(e.target.value) })}>
+        {Array.from({ length: max - min + 1 }, (_, i) => min + i).map((n) => (
+          <option key={n} value={n}>
+            {n}
+            {key === 'maxResearchPerDay' ? '' : ' channels'}
+          </option>
+        ))}
+      </select>
+    </label>
+  )
+  return (
+    <>
+      <h2 className="section-title">Hot topics</h2>
+      <label className="summary-settings-row">
+        <input type="checkbox" checked={s.enabled} onChange={(e) => void save({ enabled: e.target.checked })} />
+        <span>Find topics several channels talk about (shown on the Brief)</span>
+      </label>
+      {num('World/News: hot at', s.worldMinChannels, 2, 10, 'worldMinChannels')}
+      {num('Fun/Community: hot at', s.funMinChannels, 2, 10, 'funMinChannels')}
+      {num('Researched topics per day', s.maxResearchPerDay, 0, 20, 'maxResearchPerDay')}
+      <p className="muted watch-hint">
+        Channels within 72 hours. Grouping uses one cheap Haiku call when new videos come in; each hot World/News topic gets
+        one research call with web search (the model above, up to 5 searches at $0.01 each). Both count toward the monthly
+        cap. This month: {stats.monthResearched} topic{stats.monthResearched === 1 ? '' : 's'} researched,{' '}
+        {usd(stats.monthSpentUsd)} on hot topics
+        {stats.avgCostPerTopicUsd !== null && ` · about ${usd(stats.avgCostPerTopicUsd)} per topic`} · {stats.researchedToday}{' '}
+        researched today. Without an API key (or with the cap reached) topics are still found by matching titles, without a
+        briefing.
+      </p>
+    </>
   )
 }

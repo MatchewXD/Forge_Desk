@@ -10,7 +10,14 @@ import { join, resolve } from 'node:path'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { addDays, toLocalDateString } from '../src/shared/db/dates.ts'
-import { TaskRepository, VideoRepository, WatchRepository, WindowsCredentialStore, openDatabase } from '../src/shared/db/index.ts'
+import {
+  HotTopicRepository,
+  TaskRepository,
+  VideoRepository,
+  WatchRepository,
+  WindowsCredentialStore,
+  openDatabase
+} from '../src/shared/db/index.ts'
 import { CalendarService } from '../src/shared/calendar/index.ts'
 import { DpapiCredentialStore } from '../src/shared/email/index.ts'
 import { startMockImap } from './imap-mock.ts'
@@ -137,6 +144,7 @@ try {
     'get_calendar_events',
     'get_countdowns',
     'get_email',
+    'get_hot_topics',
     'get_lifetime_time',
     'get_queue_status',
     'get_task',
@@ -701,6 +709,58 @@ try {
   await call('mark_watched', { video_ids: ['vid2'] })
   wl = await call('get_watch_list')
   assert.deepEqual([wl.toRead.length, wl.recentlyRead.map((v: any) => v.videoId)], [0, ['vid2']])
+
+  // Hot topics (Forge #200): the app detects and researches them; get_hot_topics / get_watch_list relay them.
+  {
+    assert.deepEqual((await call('get_hot_topics')).topics, [])
+    const app = openDatabase(join(dir, 'test.db'))
+    const w = new WatchRepository(app)
+    const other = 'UC' + 'h'.repeat(22)
+    const at = new Date(Date.now() - 3600_000)
+    w.addChannel({ channelId: other, title: 'News Channel', url: 'https://www.youtube.com/@news' }, [], new Date(at.getTime() - 3600_000))
+    w.ingest(other, [
+      {
+        videoId: 'hot1',
+        title: 'Big event explained',
+        description: 'd',
+        url: 'https://www.youtube.com/watch?v=hot1',
+        thumbnailUrl: null,
+        publishedAt: at.toISOString(),
+        isShort: false
+      }
+    ])
+    const topics = new HotTopicRepository(app, w)
+    const candidates = topics.candidates().filter((c) => c.videoId === 'hot1' || c.videoId === 'vid2')
+    assert.equal(candidates.length, 2)
+    topics.applyGroups(
+      [{ topicId: null, title: 'Big event', gist: 'Something big happened.', kind: 'world', videoIds: ['hot1', 'vid2'] }],
+      candidates
+    )
+    const [t] = topics.listHot()
+    topics.saveResearch(t.id, '**What happened:** a big event (rumor: more soon).', [{ title: 'Src', url: 'https://src.example' }])
+    app.close()
+  }
+  const hot = await call('get_hot_topics')
+  assert.deepEqual(
+    hot.topics.map((t: any) => [t.title, t.kind, t.channelCount, t.research.status, t.research.sources[0].url]),
+    [['Big event', 'world', 2, 'done', 'https://src.example']]
+  )
+  assert.match(hot.topics[0].research.briefing, /What happened/)
+  assert.equal(hot.stats.settings.worldMinChannels, 2)
+  wl = await call('get_watch_list', { include_descriptions: false })
+  assert.deepEqual(
+    wl.hotTopics.map((t: any) => [t.title, t.channels.sort()]),
+    [['Big event', ['Based Camp with Simone & Malcolm Collins', 'News Channel']]]
+  )
+  brief = await call('get_brief')
+  assert.equal(brief.hotTopics.length, 1)
+  assert.match(brief.text, /Hot topics: 1/)
+  {
+    // Leave the channel list as the next checks expect it (removing drops its unwatched video from the topic).
+    const app = openDatabase(join(dir, 'test.db'))
+    new WatchRepository(app).removeChannel('UC' + 'h'.repeat(22))
+    app.close()
+  }
 
   // Watch List channels from chat (Forge #199): add / duplicate / mode change / remove, and the key check.
   {

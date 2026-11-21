@@ -506,8 +506,9 @@ try {
   // categories "16" and #180 Video Stats "17" (a chain), #176 Up Next "15" (also in #177 and #181) and
   // #183 queue shutdown "15". Renumbered 15 work types, 16 time categories, 17 Video Stats, 18 Up Next,
   // 19 queue shutdown. 20 (Forge #199) = watch_channels.removed_at (soft remove keeps watched history).
+  // 21 (Forge #200) = Watch List hot topics (watch_topics, watch_topic_videos, watch_api_usage.purpose).
   {
-    assert.equal(SCHEMA_VERSION, 20)
+    assert.equal(SCHEMA_VERSION, 21)
     const tableExists = (d: DatabaseSync, name: string): boolean =>
       d.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name) !== undefined
     const columnExists = (d: DatabaseSync, table: string, col: string): boolean =>
@@ -605,6 +606,10 @@ try {
           )
           assert.ok(columnExists(d, 'time_entries', 'category_id') && columnExists(d, 'time_entries', 'billable'), v.name)
           assert.ok(columnExists(d, 'watch_channels', 'removed_at'), `${v.name}: migration 20`)
+          assert.ok(
+            tableExists(d, 'watch_topics') && tableExists(d, 'watch_topic_videos') && columnExists(d, 'watch_api_usage', 'purpose'),
+            `${v.name}: migration 21`
+          )
           assert.deepEqual(
             (d.prepare('SELECT task_id FROM up_next').all() as { task_id: number }[]).map((x) => x.task_id),
             v.apply.includes(18) ? [2] : [],

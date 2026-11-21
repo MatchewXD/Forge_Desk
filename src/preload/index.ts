@@ -86,6 +86,12 @@ const api: ForgeApi = {
   setWatchSummarySettings: (patch) => call(CHANNELS.setWatchSummarySettings, patch),
   retryWatchSummary: (videoId) => call(CHANNELS.retryWatchSummary, videoId),
   runWatchSummaries: () => call(CHANNELS.runWatchSummaries),
+  dismissHotTopic: (id, markVideos) => call(CHANNELS.dismissHotTopic, id, markVideos),
+  muteHotTopic: (id) => call(CHANNELS.muteHotTopic, id),
+  restoreHotTopic: (id) => call(CHANNELS.restoreHotTopic, id),
+  retryHotTopicResearch: (id) => call(CHANNELS.retryHotTopicResearch, id),
+  getHotTopicStats: () => call(CHANNELS.getHotTopicStats),
+  setHotTopicSettings: (patch) => call(CHANNELS.setHotTopicSettings, patch),
   onWatchSummarizer: (cb) => {
     const listener = (_e: unknown, s: Parameters<typeof cb>[0]): void => cb(s)
     ipcRenderer.on(CHANNELS.watchSummarizerChanged, listener)

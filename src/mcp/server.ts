@@ -35,6 +35,7 @@ import {
   NowRepository,
   nowSummaryText,
   WatchRepository,
+  HotTopicRepository,
   WATCH_CHANNEL_MODES,
   WindowsCredentialStore,
   DEFAULT_CREDENTIAL_TARGET,
@@ -66,6 +67,8 @@ const repo = new TaskRepository(db)
 const assets = new AssetRepository(db)
 const website = new WebsiteTaskboardService()
 const watch = new WatchRepository(db)
+// Hot topics (Forge #200): read-only here; the app detects and researches them.
+const hotTopics = new HotTopicRepository(db, watch)
 // Watch List channels added from chat are resolved the same way the app does (resolveChannel in
 // watch-feed.ts, global fetch). FORGE_DESK_YOUTUBE_ORIGIN (tests only) sends those requests to a
 // local fake YouTube instead.
@@ -122,7 +125,8 @@ const brief = new BriefService(db, {
   countdowns,
   time,
   ideas,
-  dayJob
+  dayJob,
+  hotTopics: { listHot: (now: Date) => hotTopics.listHot(now) }
 })
 
 const server = new McpServer({ name: 'forge-desk', version: '0.1.0' })
@@ -623,7 +627,9 @@ server.registerTool(
       "'no_transcript'. mark_watched marks Read list items read. summaries = model, monthly cap and spending, " +
       'plus hasApiKey (is the Anthropic API key saved in Windows Credential Manager: true / false, null = ' +
       "couldn't check) and canRun (key saved and the monthly cap not reached). When hasApiKey is false, " +
-      'Summarize channels wait: tell the user to add the key in the app (Watch List > Summaries).',
+      'Summarize channels wait: tell the user to add the key in the app (Watch List > Summaries). ' +
+      'hotTopics = events several followed channels covered (title, gist, kind, channels, briefing); ' +
+      'get_hot_topics has the full briefings and sources.',
     inputSchema: {
       include_descriptions: z
         .boolean()
@@ -658,8 +664,42 @@ server.registerTool(
         unwatched: list.unwatched.map(shape),
         toRead: list.toRead.map(shape),
         recentlyWatched: list.recentlyWatched.map(shape),
-        recentlyRead: list.recentlyRead.map(shape)
+        recentlyRead: list.recentlyRead.map(shape),
+        hotTopics: hotTopics.listHot().map((t) => ({
+          id: t.id,
+          title: t.title,
+          gist: t.gist,
+          kind: t.kind,
+          channels: [...new Set(t.videos.map((v) => v.channelTitle))],
+          briefing: t.research.briefing
+        }))
       }
+    })
+)
+
+server.registerTool(
+  'get_hot_topics',
+  {
+    title: 'Get hot topics',
+    description:
+      "\"What's everyone talking about?\" Hot topics from the user's Watch List: events or stories that several of " +
+      'the YouTube channels he follows covered within 72 hours (World/News topics at 2+ channels, Fun/Community at ' +
+      '3+, by default), the same topics as the Hot topics card on the Brief. World/News first. Each has title, gist, ' +
+      "kind ('world' = real-world news, 'fun' = memes / drama / game moments, null = unclassified), the videos " +
+      "(channel, title, URL, watched or not) and research: for World/News topics a neutral 150-250 word briefing " +
+      '(Markdown) with source links, made by the app with Claude + web search; status pending = not researched yet ' +
+      '(note says why: no API key, the monthly cap, the daily limit). Relay the briefing and say which channels ' +
+      'covered it; keep rumors marked as rumors. Topics the user dismissed ("Got it") or muted are left out unless ' +
+      'include_hidden. The app finds topics while it is open, so this can be a little behind.',
+    inputSchema: {
+      include_hidden: z.boolean().optional().describe('Also list dismissed and muted hot topics (with their status)')
+    },
+    annotations: { readOnlyHint: true }
+  },
+  (a) =>
+    run(() => {
+      const topics = hotTopics.listHot(new Date(), { includeHidden: a.include_hidden === true })
+      return { topics, stats: hotTopics.getStats() }
     })
 )
 

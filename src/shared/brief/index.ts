@@ -24,6 +24,7 @@ export {
   type EmailSourceLike,
   type GetBriefOptions,
   type IdeaSourceLike,
+  type HotTopicSourceLike,
   type MoneySourceLike,
   type TimeSourceLike,
   type WebsiteSource

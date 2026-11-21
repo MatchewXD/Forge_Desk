@@ -1,5 +1,6 @@
 // Types for the Brief page ("Since you were last here") and the MCP `get_brief` tool.
 // Renderer-safe: types and pure helpers only, no Node imports.
+import type { HotTopic } from '../db/model.ts'
 
 /** app_settings key holding the last time the Brief was viewed (ISO). */
 export const BRIEF_LAST_SEEN_KEY = 'brief.lastSeenAt'
@@ -46,6 +47,11 @@ export interface Brief {
   generatedAt: string
   /** Local date (YYYY-MM-DD) the brief was built for */
   today: string
+  /**
+   * Hot topics (Forge #200): events several followed channels covered, shown in their own card at
+   * the top of the page (not tied to the last visit: shown until "Got it", Mute, or a week old).
+   */
+  hotTopics: HotTopic[]
   cards: BriefCard[]
 }
 
@@ -70,7 +76,15 @@ export function timeAgo(iso: string | null, now: number = Date.now()): string {
 /** Plain-text version of a brief (for the MCP tool and logs). */
 export function briefToText(brief: Brief, now: number = Date.now()): string {
   const out = [`Since you were last here (${timeAgo(brief.lastSeenAt, now)})`]
-  if (brief.cards.length === 0) out.push('', 'Nothing new.')
+  if (brief.hotTopics.length) {
+    out.push('', `Hot topics: ${brief.hotTopics.length}`)
+    for (const t of brief.hotTopics) {
+      const label = t.kind === 'world' ? 'World/News' : t.kind === 'fun' ? 'Fun/Community' : 'Topic'
+      const channels = [...new Set(t.videos.map((v) => v.channelTitle))].join(', ')
+      out.push(`- [${label}] ${t.title}${t.gist ? `: ${t.gist}` : ''} (${channels})`)
+    }
+  }
+  if (brief.cards.length === 0 && brief.hotTopics.length === 0) out.push('', 'Nothing new.')
   for (const card of brief.cards) {
     out.push('', `${card.title}: ${card.summary}`)
     for (const l of card.lines) out.push(`- ${l.text}${l.detail ? ` (${l.detail})` : ''}`)

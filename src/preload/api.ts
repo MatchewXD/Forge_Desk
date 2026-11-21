@@ -52,7 +52,10 @@ import type {
   Timesheet,
   WorkType,
   WorkTypeInput,
-  WatchSummaryStats
+  WatchSummaryStats,
+  HotTopic,
+  HotTopicSettings,
+  HotTopicStats
 } from '../shared/db/model.ts'
 import type { WeeklyRecap } from '../shared/db/recap.ts'
 import type { DayJobGroupBy, DayJobReport, DayJobSettings, DayJobStatus } from '../shared/db/day-job.ts'
@@ -230,6 +233,13 @@ export interface ForgeApi {
   runWatchSummaries(): Promise<WatchSummarizerStatus>
   /** Summary queue progress, pushed by the main process */
   onWatchSummarizer(cb: (s: WatchSummarizerStatus) => void): () => void
+  /** Hot topics (Forge #200): "Got it" (optionally marking its videos watched / read), Mute, Undo, retry research */
+  dismissHotTopic(id: number, markVideos: boolean): Promise<{ topic: HotTopic; markedVideoIds: string[] }>
+  muteHotTopic(id: number): Promise<HotTopic>
+  restoreHotTopic(id: number): Promise<HotTopic>
+  retryHotTopicResearch(id: number): Promise<HotTopic>
+  getHotTopicStats(): Promise<HotTopicStats>
+  setHotTopicSettings(patch: Partial<HotTopicSettings>): Promise<HotTopicStats>
   /** Fires when the database is changed by another process (e.g. the MCP server). */
   onExternalChange(cb: () => void): () => void
   assets: AssetsApi
@@ -509,6 +519,12 @@ export const CHANNELS = {
   retryWatchSummary: 'watch:retrySummary',
   runWatchSummaries: 'watch:runSummaries',
   watchSummarizerChanged: 'watch:summarizerChanged',
+  dismissHotTopic: 'watch:dismissHotTopic',
+  muteHotTopic: 'watch:muteHotTopic',
+  restoreHotTopic: 'watch:restoreHotTopic',
+  retryHotTopicResearch: 'watch:retryHotTopicResearch',
+  getHotTopicStats: 'watch:hotTopicStats',
+  setHotTopicSettings: 'watch:hotTopicSettings',
   dbChanged: 'db:changed',
   emailList: 'email:list',
   emailGet: 'email:get',
