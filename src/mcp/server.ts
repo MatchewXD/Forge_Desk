@@ -38,9 +38,11 @@ import {
   WatchRepository,
   HotTopicRepository,
   WATCH_CHANNEL_MODES,
+  WATCH_BACKFILL_MAX_HOURS,
   WindowsCredentialStore,
   DEFAULT_CREDENTIAL_TARGET,
   type FetchLike,
+  type YtDlpRunner,
   formatDuration,
   formatHours,
   lifetimeMark,
@@ -83,6 +85,8 @@ const youtubeOrigin = process.env.FORGE_DESK_YOUTUBE_ORIGIN?.replace(/\/+$/, '')
 const youtubeFetch: FetchLike | undefined = youtubeOrigin
   ? (url, init) => globalThis.fetch(url.replace(/^https:\/\/www\.youtube\.com/, youtubeOrigin), init)
   : undefined
+// Tests never run yt-dlp (it would reach the real YouTube); otherwise it's used when installed.
+const youtubeYtDlp: YtDlpRunner | null | undefined = youtubeOrigin ? null : undefined
 // Only "is the Anthropic API key there?" is ever asked: the key itself never reaches this process.
 // FORGE_DESK_CRED_PREFIX (tests) points at a throwaway credential name instead of the app's.
 const credPrefix = process.env.FORGE_DESK_CRED_PREFIX
@@ -812,13 +816,23 @@ server.registerTool(
       'Follow a YouTube channel, like Add channel on the Watch List page. Accepts a channel URL, an @handle or a ' +
       'channel id (UC…); handles and URLs are looked up on YouTube the same way the app does. Returns the ' +
       "channel's title: tell the user and check it's the channel he meant (e.g. the main channel, not a clips " +
-      'channel). The channel starts empty: only videos published from now on appear. Following a channel that ' +
-      'is already on the list is refused and nothing changes (use update_watch_channel to change it). The app ' +
-      'checks new channels on its next feed check (every 45 min while open).',
+      "channel). The channel's videos from the last 48 hours (the app's \"Recent videos on add\" setting, or " +
+      'backfill_hours) come along: they go on the Watch List (Shorts hidden if set), or for a summarize channel ' +
+      'on the Read list with summaries (within the monthly cap); older ones are skipped and newer ones appear as ' +
+      'they come out. Returns how many recent videos were added. Following a channel that is already on the ' +
+      'list is refused and nothing changes (use update_watch_channel, or backfill_watch_channel for older ' +
+      'videos). The app checks new channels on its next feed check (every 45 min while open).',
     inputSchema: {
       url_or_handle: z.string().min(1).describe('Channel URL, @handle or channel id (UC…)'),
       mode: watchMode.optional().describe("Default 'watch'. 'summarize' = Claude summaries on the Read list (needs the API key)"),
-      hide_shorts: z.boolean().optional().describe('Hide Shorts from this channel (default true)')
+      hide_shorts: z.boolean().optional().describe('Hide Shorts from this channel (default true)'),
+      backfill_hours: z
+        .number()
+        .int()
+        .min(0)
+        .max(WATCH_BACKFILL_MAX_HOURS)
+        .optional()
+        .describe("Also list videos published in the last N hours (default: the app's setting, 48; 0 = start empty)")
     }
   },
   (a) =>
@@ -826,10 +840,39 @@ server.registerTool(
       const c = await watch.addChannelFromInput(a.url_or_handle, {
         hideShorts: a.hide_shorts ?? true,
         mode: a.mode,
-        fetch: youtubeFetch
+        backfillHours: a.backfill_hours,
+        fetch: youtubeFetch,
+        ytdlp: youtubeYtDlp
       })
-      return { added: true, channel: channelOut(c) }
+      // A new channel's listed videos are exactly the recent ones it brought along.
+      return { added: true, channel: channelOut(c), recentVideos: c.unwatchedCount }
     })
+)
+
+server.registerTool(
+  'backfill_watch_channel',
+  {
+    title: "Pull a Watch List channel's recent videos",
+    description:
+      'Like "Pull recent videos" on the Watch List page: put a followed channel' + "'s videos from the last `hours` " +
+      "(default: the app's setting, 48) on the list, e.g. ones that came out just before the user followed it. " +
+      'Videos already listed or marked watched are skipped (never duplicated), Shorts stay hidden if the ' +
+      "channel hides them, and a summarize channel's videos go on the Read list and get summaries (the app " +
+      'works through them while open, within the monthly cap). Fetches the channel from YouTube. Returns how ' +
+      'many videos were added.',
+    inputSchema: {
+      channel_id: channelId,
+      hours: z
+        .number()
+        .positive()
+        .max(WATCH_BACKFILL_MAX_HOURS)
+        .optional()
+        .describe(`How far back, in hours (default the app's setting, 48; at most ${WATCH_BACKFILL_MAX_HOURS})`)
+    },
+    annotations: { idempotentHint: true }
+  },
+  (a) =>
+    run(() => watch.pullRecentVideos(a.channel_id, { hours: a.hours, fetch: youtubeFetch, ytdlp: youtubeYtDlp }))
 )
 
 server.registerTool(

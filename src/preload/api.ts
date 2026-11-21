@@ -29,6 +29,7 @@ import type {
   TodayView,
   TreeOptions,
   UpdateTaskInput,
+  WatchBackfillResult,
   WatchChannel,
   WatchCheckResult,
   WatchChannelMode,
@@ -192,6 +193,10 @@ export interface ForgeApi {
   setWatchHideShorts(channelId: string, hide: boolean): Promise<WatchChannel>
   /** Check every channel's feed now (also runs on start and on a timer in the main process). */
   checkWatchFeeds(): Promise<WatchCheckResult>
+  /** "Pull recent videos" (Forge #210): list a channel's videos from the last `hours` (default: the setting) */
+  pullWatchRecent(channelId: string, hours?: number): Promise<WatchBackfillResult>
+  /** "Recent videos on add" setting, in hours (0 = a new channel starts empty) */
+  setWatchBackfillHours(hours: number): Promise<number>
   /** Calendar occurrences overlapping [from, to] (inclusive dates), from the cached feeds */
   getCalendarEvents(from: string, to?: string): Promise<CalendarEvent[]>
   listCalendars(): Promise<CalendarSource[]>
@@ -602,6 +607,8 @@ export const CHANNELS = {
   removeWatchChannel: 'watch:removeChannel',
   setWatchHideShorts: 'watch:setHideShorts',
   checkWatchFeeds: 'watch:check',
+  pullWatchRecent: 'watch:pullRecent',
+  setWatchBackfillHours: 'watch:setBackfillHours',
   setWatchPatreon: 'watch:setPatreon',
   removeWatchPatreon: 'watch:removePatreon',
   getBrief: 'brief:get',

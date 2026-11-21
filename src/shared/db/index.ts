@@ -18,6 +18,7 @@ export { scanAssetRoots, readImageSize, pathKey } from './asset-scan.ts'
 export {
   WatchRepository,
   WATCH_FEED_SIZE,
+  ONE_TIME_BACKFILL_SINCE,
   summaryRetryDelayMs,
   type WatchRepositoryOptions,
   type SummaryJob

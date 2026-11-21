@@ -1,12 +1,15 @@
 import type { DatabaseSync } from 'node:sqlite'
 import {
   DEFAULT_SUMMARY_CAP_USD,
+  DEFAULT_WATCH_BACKFILL_HOURS,
+  WATCH_BACKFILL_MAX_HOURS,
   DEFAULT_SUMMARY_MODEL,
   SUMMARY_MODELS,
   WATCH_CHANNEL_MODES,
   WATCH_RECENT_LIMIT,
   WATCH_SUMMARY_MAX_ATTEMPTS,
   type AddWatchChannelInput,
+  type WatchBackfillResult,
   type WatchChannel,
   type WatchChannelMode,
   type WatchSummary,
@@ -34,6 +37,23 @@ const BACKFILL_MAX = 50
 const SETTING_MODEL = 'watch.summaryModel'
 const SETTING_CAP = 'watch.monthlyCapUsd'
 const SETTING_CAP_HIT = 'watch.capHitMonth'
+const SETTING_BACKFILL_HOURS = 'watch.backfillHours'
+const SETTING_ONE_TIME_BACKFILL = 'watch.oneTimeBackfill210'
+
+/**
+ * Forge #210's one-time backfill: videos of the channels followed when it shipped, published since
+ * Fri Nov 20 2026, 00:00 Pacific (PST = UTC-8).
+ */
+export const ONE_TIME_BACKFILL_SINCE = '2026-11-20T08:00:00.000Z'
+/** A database first opened long after that (e.g. a fresh install) skips the one-time backfill. */
+const ONE_TIME_BACKFILL_UNTIL_MS = Date.parse(ONE_TIME_BACKFILL_SINCE) + 14 * 24 * 3600_000
+
+/** Options for the network calls that read YouTube. */
+interface YouTubeOpts {
+  fetch?: FetchLike
+  ytdlp?: YtDlpRunner | null
+  now?: Date
+}
 
 interface ChannelRow {
   id: number
@@ -203,8 +223,9 @@ export interface WatchRepositoryOptions {
  * Watch List reads/writes and rules, shared by the app (which also runs the feed checks) and the
  * MCP server (get_watch_list / mark_watched).
  *
- * Rules: a channel "starts empty" — videos published before it was added are stored as `seen`
- * and never listed (likewise Patreon episodes published before its Patreon feed was linked). Newer
+ * Rules: videos published before a channel was added are stored as `seen` and never listed
+ * (likewise Patreon episodes published before its Patreon feed was linked), except the ones a
+ * backfill puts on the list (addRecent: the last 48 h when adding it, or "Pull recent videos"). Newer
  * videos become `unwatched` and stay until marked watched (nothing expires). The last
  * WATCH_RECENT_LIMIT watched ones are listed for Undo.
  *
@@ -269,7 +290,8 @@ export class WatchRepository {
       recentlyWatched: recent(false).map((r) => toVideo(r)),
       recentlyRead: recent(true).map((r) => toVideo(r)),
       channels: this.listChannels(),
-      summaries: this.getSummaryStats()
+      summaries: this.getSummaryStats(),
+      backfillHours: this.getBackfillHours()
     }
   }
 
@@ -438,6 +460,71 @@ export class WatchRepository {
     })
   }
 
+  /**
+   * Backfill (Forge #210): put a channel's YouTube videos published after `since` on the list, as
+   * if they had come out after the channel was added. Unknown ones are added as unwatched; ones
+   * stored as `seen` (out before the channel was added) become unwatched. Videos already listed or
+   * watched are left alone, so this never duplicates anything and can be run again safely. Same
+   * rules as a feed check afterwards: Shorts of a hide_shorts channel stay hidden, Patreon twins
+   * are re-matched (a sure twin already watched on Patreon marks the video watched), and a
+   * Summarize channel's new videos are queued for summaries (the queue keeps to the monthly cap).
+   * Returns how many went on the list (hidden Shorts not counted).
+   */
+  addRecent(channelId: string, videos: FeedVideo[], since: string, now: Date = new Date()): number {
+    const channel = this.requireChannel(channelId)
+    const sinceMs = Date.parse(since)
+    if (!Number.isFinite(sinceMs)) throw new WatchError(`Not a date: ${since}`)
+    const at = now.toISOString()
+    return this.tx(() => {
+      const listedIds: string[] = []
+      const known = this.db.prepare('SELECT channel_id, source, status FROM watch_videos WHERE video_id = ?')
+      const insert = this.db.prepare(
+        `INSERT INTO watch_videos (video_id, channel_id, source, title, description, url, thumbnail_url, published_at,
+           is_short, status, first_seen_at) VALUES (?, ?, 'youtube', ?, ?, ?, ?, ?, ?, 'unwatched', ?)`
+      )
+      const promote = this.db.prepare(
+        `UPDATE watch_videos SET status = 'unwatched', first_seen_at = ? WHERE video_id = ? AND status = 'seen'`
+      )
+      const handled = new Set<string>()
+      for (const v of videos) {
+        if (handled.has(v.videoId) || !(Date.parse(v.publishedAt) > sinceMs)) continue
+        handled.add(v.videoId)
+        const row = known.get(v.videoId) as { channel_id: string; source: string; status: WatchVideoStatus } | undefined
+        if (!row) {
+          insert.run(
+            v.videoId, channelId, v.title, v.description, v.url, v.thumbnailUrl, v.publishedAt, v.isShort ? 1 : 0, at
+          )
+          listedIds.push(v.videoId)
+        } else if (row.channel_id === channelId && row.source === 'youtube' && row.status === 'seen') {
+          if (Number(promote.run(at, v.videoId).changes) > 0) listedIds.push(v.videoId)
+        }
+      }
+      if (channel.hasPatreon) this.rematch(channelId)
+      if (channel.mode === 'summarize') this.enqueueSummaries(now)
+      // Counted after re-matching: one whose sure Patreon twin was already watched isn't listed.
+      const stillListed = this.db.prepare(
+        `SELECT 1 FROM watch_videos v JOIN watch_channels c ON c.channel_id = v.channel_id
+         WHERE v.video_id = ? AND v.status = 'unwatched' AND ${VISIBLE}`
+      )
+      return listedIds.filter((id) => stillListed.get(id)).length
+    })
+  }
+
+  /** Hours of recent videos a newly added channel brings along (0 = starts empty). */
+  getBackfillHours(): number {
+    const text = this.getSetting(SETTING_BACKFILL_HOURS)
+    const n = text === null ? NaN : Number(text)
+    return Number.isInteger(n) && n >= 0 && n <= WATCH_BACKFILL_MAX_HOURS ? n : DEFAULT_WATCH_BACKFILL_HOURS
+  }
+
+  setBackfillHours(hours: number): number {
+    if (!Number.isInteger(hours) || hours < 0 || hours > WATCH_BACKFILL_MAX_HOURS) {
+      throw new WatchError(`Recent videos on add must be a whole number of hours from 0 to ${WATCH_BACKFILL_MAX_HOURS}`)
+    }
+    this.setSetting(SETTING_BACKFILL_HOURS, String(hours))
+    return hours
+  }
+
   /** A failed check (e.g. offline). Keeps last_checked_at as the last successful one. */
   recordCheckError(channelId: string, error: string, source: WatchSource = 'youtube'): void {
     const col = source === 'patreon' ? 'patreon_last_error' : 'last_error'
@@ -515,18 +602,134 @@ export class WatchRepository {
 
   // ---------- network (used by the app; async) ----------
 
-  /** Resolve a channel URL / @handle, then follow it with its current videos as already seen. */
+  /**
+   * Resolve a channel URL / @handle, then follow it. Its videos from the last `backfillHours`
+   * (default: the setting, 48 h) go on the list (Forge #210); older ones count as already seen.
+   */
   async addChannelFromInput(
     raw: string,
-    opts: { hideShorts?: boolean; mode?: WatchChannelMode; fetch?: FetchLike; now?: Date } = {}
+    opts: { hideShorts?: boolean; mode?: WatchChannelMode; backfillHours?: number } & YouTubeOpts = {}
   ): Promise<WatchChannel> {
+    const now = opts.now ?? new Date()
+    const hours = opts.backfillHours ?? this.getBackfillHours()
+    if (!Number.isInteger(hours) || hours < 0 || hours > WATCH_BACKFILL_MAX_HOURS) {
+      throw new WatchError(`backfill hours must be a whole number from 0 to ${WATCH_BACKFILL_MAX_HOURS}`)
+    }
     const { channelId, url, feed } = await resolveChannel(raw, opts.fetch)
     this.refuseDuplicate(channelId)
-    return this.addChannel(
+    const since = new Date(now.getTime() - hours * 3600_000).toISOString()
+    let extra: FeedVideo[] = []
+    if (hours > 0) {
+      try {
+        extra = await this.recentUploads(channelId, feed.videos, since, opts)
+      } catch {
+        // Only the part past the feed's 15 videos is lost; "Pull recent videos" can try again.
+      }
+    }
+    this.refuseDuplicate(channelId) // still not followed after the fetches
+    const channel = this.addChannel(
       { channelId, title: feed.title || channelId, url, hideShorts: opts.hideShorts, mode: opts.mode },
       feed.videos,
-      opts.now
+      now
     )
+    if (hours === 0) return channel
+    this.addRecent(channelId, [...feed.videos, ...extra], since, now)
+    return this.getChannel(channelId)!
+  }
+
+  /**
+   * "Pull recent videos" (Forge #210): fetch a followed channel's feed (and, when all of its 15
+   * videos are in the window, walk its uploads for older ones) and put the videos published in the
+   * last `hours` (default: the setting) — or since `since` — on the list. See addRecent().
+   */
+  async pullRecentVideos(
+    channelId: string,
+    opts: { hours?: number; since?: string } & YouTubeOpts = {}
+  ): Promise<WatchBackfillResult> {
+    const c = this.requireChannel(channelId)
+    const now = opts.now ?? new Date()
+    let since: string
+    if (opts.since !== undefined) {
+      const t = Date.parse(opts.since)
+      if (!Number.isFinite(t)) throw new WatchError(`Not a date: ${opts.since}`)
+      since = new Date(t).toISOString()
+    } else {
+      // The setting may be 0 ("new channels start empty"); pulling still means the default window.
+      const hours = opts.hours ?? (this.getBackfillHours() || DEFAULT_WATCH_BACKFILL_HOURS)
+      if (!Number.isFinite(hours) || hours <= 0 || hours > WATCH_BACKFILL_MAX_HOURS) {
+        throw new WatchError(`hours must be more than 0 and at most ${WATCH_BACKFILL_MAX_HOURS}`)
+      }
+      since = new Date(now.getTime() - hours * 3600_000).toISOString()
+    }
+    const feed = await fetchChannelFeed(channelId, opts.fetch)
+    const extra = await this.recentUploads(channelId, feed.videos, since, opts)
+    this.requireChannel(channelId) // still followed after the fetches
+    const added = this.addRecent(channelId, [...feed.videos, ...extra], since, now)
+    return { channelId, title: c.title, since, added }
+  }
+
+  /**
+   * The window may reach further back than the feed (it holds only the latest 15): when every feed
+   * video is inside it, walk the channel's uploads (newest first) past the feed until one published
+   * at or before `since` (at most BACKFILL_MAX fetched). Known videos are taken from the DB.
+   */
+  private async recentUploads(
+    channelId: string,
+    feed: FeedVideo[],
+    since: string,
+    opts: YouTubeOpts
+  ): Promise<FeedVideo[]> {
+    if (feed.length < WATCH_FEED_SIZE) return []
+    const sinceMs = Date.parse(since)
+    if (feed.some((v) => !(Date.parse(v.publishedAt) > sinceMs))) return []
+    const inFeed = new Set(feed.map((v) => v.videoId))
+    const extra: FeedVideo[] = []
+    let fetched = 0
+    for (const id of await listChannelUploads(channelId, { fetch: opts.fetch, ytdlp: opts.ytdlp })) {
+      if (inFeed.has(id)) continue
+      const stored = this.getVideo(id)
+      let video: FeedVideo
+      if (stored) {
+        const { videoId, title, description, url, thumbnailUrl, publishedAt, isShort } = stored
+        video = { videoId, title, description, url, thumbnailUrl, publishedAt, isShort }
+      } else {
+        if (fetched >= BACKFILL_MAX) break
+        fetched++
+        const { durationSeconds: _d, ...info } = await fetchVideoInfo(id, { fetch: opts.fetch })
+        video = info
+      }
+      if (!(Date.parse(video.publishedAt) > sinceMs)) break
+      extra.push(video)
+    }
+    return extra
+  }
+
+  /**
+   * Forge #210's one-time backfill, run once by the app after a feed check: every followed
+   * channel's videos published since ONE_TIME_BACKFILL_SINCE that aren't listed yet go on the list
+   * (see addRecent: nothing duplicated, watched stays watched). Marked done once every channel
+   * succeeded (a failing one, e.g. offline, is tried again next check; re-running is harmless).
+   * A database first opened more than two weeks later skips it. Returns the videos added, or null
+   * when there was nothing to do.
+   */
+  async runOneTimeBackfill(opts: YouTubeOpts = {}): Promise<{ added: number; errors: string[] } | null> {
+    if (this.getSetting(SETTING_ONE_TIME_BACKFILL)) return null
+    const now = opts.now ?? new Date()
+    if (now.getTime() > ONE_TIME_BACKFILL_UNTIL_MS) {
+      this.setSetting(SETTING_ONE_TIME_BACKFILL, `skipped ${now.toISOString()}`)
+      return null
+    }
+    let added = 0
+    const errors: string[] = []
+    for (const c of this.listChannels()) {
+      try {
+        added += (await this.pullRecentVideos(c.channelId, { ...opts, since: ONE_TIME_BACKFILL_SINCE })).added
+      } catch (err) {
+        if (this.getChannel(c.channelId)) errors.push(`${c.title}: ${err instanceof Error ? err.message : String(err)}`)
+      }
+    }
+    if (!errors.length) this.setSetting(SETTING_ONE_TIME_BACKFILL, `done ${now.toISOString()}`)
+    return { added, errors }
   }
 
   /**

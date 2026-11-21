@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import type { HotTopicSettings, HotTopicStats, WatchChannel, WatchChannelMode, WatchVideo } from '@shared/db/model.ts'
-import { SUMMARY_MODELS, WATCH_CHECK_INTERVAL_MINUTES } from '@shared/db/model.ts'
+import { DEFAULT_WATCH_BACKFILL_HOURS, SUMMARY_MODELS, WATCH_BACKFILL_MAX_HOURS, WATCH_CHECK_INTERVAL_MINUTES } from '@shared/db/model.ts'
 import { useForge } from '../store'
 import { loadPref, savePref } from '../lib'
 
@@ -112,7 +112,7 @@ export function WatchView(): React.JSX.Element {
 
           {summarizing && <SummarizerBanner />}
 
-          {panel === 'channels' && <ChannelSettings channels={watch.channels} />}
+          {panel === 'channels' && <ChannelSettings channels={watch.channels} backfillHours={watch.backfillHours} />}
           {panel === 'summaries' && <SummarySettings />}
 
           {showTabs && (
@@ -163,7 +163,7 @@ export function WatchView(): React.JSX.Element {
               <h2>{watch.channels.length === 0 ? 'No channels yet' : 'All caught up'}</h2>
               <p className="muted">
                 {watch.channels.length === 0
-                  ? 'Add a YouTube channel under Channels. Videos it publishes after that will show up here.'
+                  ? 'Add a YouTube channel under Channels. Its recent videos, and new ones as they come out, will show up here.'
                   : 'New videos will show up here until you mark them watched.'}
               </p>
             </div>
@@ -287,11 +287,40 @@ function RecentlyWatched(props: { videos: WatchVideo[]; label: string }): React.
   )
 }
 
-function ChannelSettings(props: { channels: WatchChannel[] }): React.JSX.Element {
-  const { addWatchChannel, removeWatchChannel, setWatchHideShorts, removeWatchPatreon, setWatchChannelMode } = useForge()
+function ChannelSettings(props: { channels: WatchChannel[]; backfillHours: number }): React.JSX.Element {
+  const {
+    addWatchChannel,
+    removeWatchChannel,
+    setWatchHideShorts,
+    removeWatchPatreon,
+    setWatchChannelMode,
+    pullWatchRecent,
+    setWatchBackfillHours
+  } = useForge()
   const [input, setInput] = useState('')
   const [hideShorts, setHideShorts] = useState(true)
   const [busy, setBusy] = useState(false)
+  const [pulling, setPulling] = useState<string | null>(null)
+  const [hours, setHours] = useState(String(props.backfillHours))
+  useEffect(() => setHours(String(props.backfillHours)), [props.backfillHours])
+
+  const pull = async (channelId: string): Promise<void> => {
+    if (pulling) return
+    setPulling(channelId)
+    try {
+      await pullWatchRecent(channelId)
+    } finally {
+      setPulling(null)
+    }
+  }
+
+  const saveHours = (): void => {
+    const n = Number(hours)
+    if (hours.trim() === '' || n === props.backfillHours) return setHours(String(props.backfillHours))
+    void setWatchBackfillHours(n).then((ok) => {
+      if (!ok) setHours(String(props.backfillHours))
+    })
+  }
 
   const submit = async (e: React.FormEvent): Promise<void> => {
     e.preventDefault()
@@ -340,6 +369,15 @@ function ChannelSettings(props: { channels: WatchChannel[] }): React.JSX.Element
               />
               Hide Shorts
             </label>
+            <button
+              type="button"
+              className="btn ghost"
+              disabled={pulling !== null}
+              title={`Put ${c.title}'s videos from the last ${props.backfillHours || DEFAULT_WATCH_BACKFILL_HOURS} hours on the list (ones already listed or watched are skipped)`}
+              onClick={() => void pull(c.channelId)}
+            >
+              {pulling === c.channelId ? 'Pulling…' : 'Pull recent videos'}
+            </button>
             <button
               type="button"
               className="btn ghost danger"
@@ -399,8 +437,27 @@ function ChannelSettings(props: { channels: WatchChannel[] }): React.JSX.Element
           {busy ? 'Adding…' : 'Add channel'}
         </button>
       </form>
+      <label className="watch-check watch-backfill-hours">
+        Recent videos on add:
+        <input
+          type="number"
+          min={0}
+          max={WATCH_BACKFILL_MAX_HOURS}
+          step={1}
+          value={hours}
+          onChange={(e) => setHours(e.target.value)}
+          onBlur={saveHours}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter') saveHours()
+          }}
+          aria-label="Hours of recent videos a new channel brings along"
+        />
+        hours
+      </label>
       <p className="muted watch-hint">
-        Only videos published after you add a channel show up. <b>Summarize</b> channels get a Claude summary of each new
+        A new channel brings along its videos from the last {props.backfillHours} hours
+        {props.backfillHours === 0 ? ' (none: it starts empty)' : ''}; after that, videos show up as they come out.{' '}
+        <b>Pull recent videos</b> adds a followed channel's recent ones it missed. <b>Summarize</b> channels get a Claude summary of each new
         video (from its YouTube captions) on the Read list instead; set up the API key under Summaries.
       </p>
     </section>

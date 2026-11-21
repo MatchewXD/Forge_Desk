@@ -9,6 +9,7 @@ import {
   MemoryWatchSecrets,
   WatchRepository,
   WATCH_RECENT_LIMIT,
+  ONE_TIME_BACKFILL_SINCE,
   matchEpisodes,
   normalizeTitle,
   parsePatreonFeed,
@@ -167,10 +168,11 @@ try {
   const before = '2026-11-18T09:00:00+00:00'
   const after = (h: number): string => new Date(t0.getTime() + h * 3_600_000).toISOString()
 
-  // Add by @handle: resolved through the channel page; current videos count as seen ("starts empty").
+  // Add by @handle: resolved through the channel page; with no backfill window (0 h) current videos
+  // count as seen ("starts empty"). The 48 h default is tested under "Backfill" below.
   pages.set('https://www.youtube.com/@SimoneandMalcolm', `<link rel="canonical" href="https://www.youtube.com/channel/${BASED_CAMP}">`)
   feeds.set(BASED_CAMP, feedXml(BASED_CAMP, 'Based Camp', [{ id: 'old1', title: 'Old 1', published: before }]))
-  const ch = await watch.addChannelFromInput('@SimoneandMalcolm', { fetch: fakeFetch, now: t0 })
+  const ch = await watch.addChannelFromInput('@SimoneandMalcolm', { fetch: fakeFetch, now: t0, backfillHours: 0 })
   assert.equal(ch.channelId, BASED_CAMP)
   assert.equal(ch.title, 'Based Camp')
   assert.equal(ch.url, 'https://www.youtube.com/@SimoneandMalcolm')
@@ -271,9 +273,14 @@ try {
   assert.throws(() => watch.markUnwatched(many.at(-1)!.id), /no longer followed/)
   assert.throws(() => watch.removeChannel(OTHER), /Not following/)
   assert.throws(() => watch.setChannelMode(OTHER, 'summarize'), /Not following/)
-  // Following it again (here in Summarize mode) starts empty from then; the history stays watched.
+  // Following it again (here in Summarize mode, no backfill) starts empty from then; the history stays watched.
   feeds.set(OTHER, feedXml(OTHER, 'Other', [{ id: 'oOld', title: 'Already out', published: after(60) }, ...many]))
-  const again = await watch.addChannelFromInput(OTHER, { fetch: fakeFetch, now: new Date(after(80)), mode: 'summarize' })
+  const again = await watch.addChannelFromInput(OTHER, {
+    fetch: fakeFetch,
+    now: new Date(after(80)),
+    mode: 'summarize',
+    backfillHours: 0
+  })
   assert.deepEqual([again.mode, again.hideShorts, again.addedAt, again.lastCheckedAt !== null], ['summarize', true, after(80), true])
   assert.equal(watch.getVideo('oOld')!.status, 'seen')
   assert.equal(watch.getVideo(many[0].id)!.status, 'watched')
@@ -492,6 +499,175 @@ try {
     file.deletePatreonUrl(BASED_CAMP)
     assert.equal(file.getPatreonUrl(BASED_CAMP), null)
     assert.ok(!existsSync(file.path))
+  }
+
+  // ---------- Backfill (Forge #210): recent videos when adding, "Pull recent videos", one-time ----------
+  {
+    const bdb = openDatabase(join(dir, 'backfill.db'))
+    const secrets = new MemoryWatchSecrets()
+    const repo = new WatchRepository(bdb, { secrets })
+    repo.removeChannel(BASED_CAMP)
+    const A = 'UCbackfillAAAAAAAAAAAAAA'
+    const B = 'UCbackfillBBBBBBBBBBBBBB'
+    const FULL = 'UCbackfillCCCCCCCCCCCCCC'
+    const now = new Date('2026-11-21T15:00:00.000Z') // Sat 7 AM Pacific
+    const ago = (h: number): string => new Date(now.getTime() - h * 3_600_000).toISOString()
+    // Fake YouTube: feeds, the channels' Videos tabs (uploads, newest first) and watch pages; Patreon RSS.
+    const feeds = new Map<string, Entry[]>()
+    const uploads = new Map<string, string[]>()
+    const pagesById = new Map<string, Entry>()
+    let patreon: PatreonItem[] = []
+    const urls: string[] = []
+    let down = false
+    const fake: FetchLike = async (url) => {
+      urls.push(url)
+      if (down) throw Object.assign(new TypeError('fetch failed'), { cause: { code: 'ENOTFOUND' } })
+      const ok = (body: string): Awaited<ReturnType<FetchLike>> => ({ ok: true, status: 200, text: async () => body })
+      const u = new URL(url)
+      if (u.hostname === 'www.patreon.com') return ok(patreonXml(patreon))
+      if (u.pathname === '/feeds/videos.xml') {
+        const id = u.searchParams.get('channel_id')!
+        return ok(feedXml(id, `Channel ${id.slice(-1)}`, feeds.get(id) ?? []))
+      }
+      const tab = /^\/channel\/(UC[\w-]{22})\/videos$/.exec(u.pathname)
+      if (tab) return ok((uploads.get(tab[1]) ?? []).map((id) => `{"videoId":"${id}"}`).join(','))
+      const page = u.pathname === '/watch' ? pagesById.get(u.searchParams.get('v')!) : undefined
+      if (page) return ok(`<meta name="title" content="${page.title}"><meta itemprop="datePublished" content="${page.published}">`)
+      return { ok: false, status: 404, text: async () => '' }
+    }
+    const yt = { fetch: fake, ytdlp: null, now }
+    const rows = (channelId: string): number =>
+      (bdb.prepare('SELECT COUNT(*) AS n FROM watch_videos WHERE channel_id = ?').get(channelId) as { n: number }).n
+
+    // Adding a channel brings its last 48 h along (the default setting); older ones are seen. The
+    // window is "published after now - 48 h"; a hidden Short is stored but not listed or counted.
+    assert.equal(repo.getWatchList().backfillHours, 48)
+    feeds.set(A, [
+      { id: 'aRecent0001', title: 'One hour old', published: ago(1) },
+      { id: 'aShort00001', title: 'A Short', published: ago(2), short: true },
+      { id: 'aRecent0002', title: 'Yesterday', published: ago(47) },
+      { id: 'aEdge000001', title: 'Exactly 48 h', published: ago(48) },
+      { id: 'aOld0000001', title: 'Older', published: ago(49) }
+    ])
+    let ch = await repo.addChannelFromInput(A, yt)
+    assert.equal(ch.unwatchedCount, 2)
+    assert.deepEqual(repo.getWatchList().unwatched.map((v) => v.videoId), ['aRecent0001', 'aRecent0002'])
+    assert.deepEqual(
+      ['aShort00001', 'aEdge000001', 'aOld0000001'].map((id) => repo.getVideo(id)!.status),
+      ['unwatched', 'seen', 'seen']
+    )
+    assert.equal(repo.getVideo('aRecent0002')!.firstSeenAt, now.toISOString())
+    assert.ok(!urls.some((x) => x.endsWith('/videos')), 'a feed with room to spare: the uploads list is not needed')
+
+    // A Patreon episode watched before its YouTube upload was listed (a sure twin).
+    patreon = [{ guid: 'twin', title: 'The twin episode', published: new Date(Date.parse(ago(55))).toUTCString(), media: 'audio/mpeg' }]
+    await repo.setPatreonFeed(A, 'https://www.patreon.com/rss/a?auth=x', { fetch: fake, now: new Date(ago(100)) })
+    repo.markWatched(['patreon:twin'], now)
+
+    // "Pull recent videos" over 72 h: the older ones go on the list; the watched one stays watched,
+    // listed ones aren't duplicated, and the YouTube twin of the watched Patreon episode comes in watched.
+    repo.markWatched(['aRecent0001'], now)
+    feeds.get(A)!.push({ id: 'aTwin000001', title: 'The twin episode', published: ago(56) })
+    const before = rows(A)
+    let r = await repo.pullRecentVideos(A, { ...yt, hours: 72 })
+    assert.deepEqual(r, { channelId: A, title: 'Channel A', since: ago(72), added: 2 })
+    assert.deepEqual(repo.getWatchList().unwatched.map((v) => v.videoId), ['aRecent0002', 'aEdge000001', 'aOld0000001'])
+    assert.equal(repo.getVideo('aRecent0001')!.status, 'watched')
+    assert.equal(repo.getVideo('aTwin000001')!.status, 'watched')
+    assert.equal(rows(A), before + 1) // only the twin was new
+    // Running it again changes nothing.
+    r = await repo.pullRecentVideos(A, { ...yt, hours: 72 })
+    assert.equal(r.added, 0)
+    assert.equal(rows(A), before + 1)
+    await assert.rejects(repo.pullRecentVideos(OTHER, yt), /Not following/)
+    await assert.rejects(repo.pullRecentVideos(A, { ...yt, hours: 0 }), /more than 0/)
+    await assert.rejects(repo.pullRecentVideos(A, { ...yt, hours: 337 }), /at most 336/)
+    await assert.rejects(repo.pullRecentVideos(A, { ...yt, since: 'soon' }), /Not a date/)
+    // Offline: an error, nothing changed.
+    down = true
+    await assert.rejects(repo.pullRecentVideos(A, yt), /offline/)
+    down = false
+
+    // The setting: 0 = new channels start empty; pulling then still uses a window (48 h by default).
+    assert.equal(repo.setBackfillHours(0), 0)
+    assert.equal(repo.getWatchList().backfillHours, 0)
+    for (const bad of [-1, 337, 1.5, NaN]) assert.throws(() => repo.setBackfillHours(bad), /whole number of hours from 0 to 336/)
+    feeds.set(B, [
+      { id: 'bRecent0001', title: 'B one hour old', published: ago(1) },
+      { id: 'bFriday0001', title: 'B Friday 1 AM Pacific', published: '2026-11-20T09:00:00.000Z' },
+      { id: 'bThursday01', title: 'B Thursday 11:59 PM Pacific', published: '2026-11-20T07:59:00.000Z' }
+    ])
+    ch = await repo.addChannelFromInput(B, yt)
+    assert.equal(ch.unwatchedCount, 0)
+    await assert.rejects(repo.addChannelFromInput(FULL, { ...yt, backfillHours: -1 }), /whole number/)
+    r = await repo.pullRecentVideos(B, { ...yt, hours: 2 })
+    assert.equal(r.added, 1)
+    assert.equal(repo.getVideo('bFriday0001')!.status, 'seen')
+    repo.setBackfillHours(48)
+
+    // More than the feed's 15 videos in the window: the uploads are walked (newest first) until one
+    // published before the window; a Summarize channel's backfilled videos are queued for summaries.
+    const fullFeed = Array.from({ length: 15 }, (_, i) => ({
+      id: `cFeed${String(i).padStart(6, '0')}`,
+      title: `Feed ${i}`,
+      published: ago(i + 1)
+    }))
+    const extra = [
+      { id: 'cExtra00001', title: 'Extra 1', published: ago(30) },
+      { id: 'cExtra00002', title: 'Extra 2', published: ago(40) },
+      { id: 'cOld0000001', title: 'Before the window', published: ago(60) },
+      { id: 'cNever00001', title: 'Never fetched', published: ago(70) }
+    ]
+    feeds.set(FULL, fullFeed)
+    uploads.set(FULL, [...fullFeed, ...extra].map((v) => v.id))
+    for (const v of extra) pagesById.set(v.id, v)
+    ch = await repo.addChannelFromInput(FULL, { ...yt, mode: 'summarize' })
+    assert.equal(ch.unwatchedCount, 17)
+    assert.equal(repo.getVideo('cExtra00002')!.title, 'Extra 2') // details from the watch page
+    assert.equal(repo.getVideo('cOld0000001'), null)
+    assert.ok(!urls.some((x) => x.includes('cNever00001')))
+    let wl = repo.getWatchList()
+    assert.equal(wl.toRead.filter((v) => v.channelId === FULL).length, 17)
+    assert.ok(wl.toRead.every((v) => v.summary?.status === 'pending'))
+    assert.equal(wl.summaries.pending, 17)
+    // A failing watch page doesn't stop the add (only the part past the feed is missing).
+    repo.removeChannel(FULL)
+    pagesById.delete('cExtra00001')
+    ch = await repo.addChannelFromInput(FULL, yt)
+    assert.equal(ch.unwatchedCount, 15)
+    for (const v of extra) pagesById.set(v.id, v)
+
+    // The one-time backfill: since Fri Nov 20, 00:00 Pacific, for every followed channel; retried
+    // while a channel fails; then never again.
+    assert.equal(ONE_TIME_BACKFILL_SINCE, '2026-11-20T08:00:00.000Z')
+    assert.match(
+      new Date(ONE_TIME_BACKFILL_SINCE).toLocaleString('en-US', { timeZone: 'America/Los_Angeles' }),
+      /^11\/20\/2026, 12:00:00\sAM$/
+    )
+    down = true
+    let once = await repo.runOneTimeBackfill(yt)
+    assert.equal(once!.errors.length, 3)
+    assert.equal(repo.getVideo('bFriday0001')!.status, 'seen')
+    down = false
+    once = await repo.runOneTimeBackfill(yt)
+    assert.deepEqual(once, { added: 2, errors: [] }) // B's Friday video + FULL's Extra 1 (Extra 2 is from Thursday)
+    assert.equal(repo.getVideo('bFriday0001')!.status, 'unwatched')
+    assert.equal(repo.getVideo('bThursday01')!.status, 'seen')
+    assert.equal(repo.getVideo('aRecent0001')!.status, 'watched')
+    assert.equal(repo.getVideo('cExtra00001')!.status, 'unwatched')
+    assert.equal(repo.getVideo('cExtra00002'), null)
+    const fetches = urls.length
+    assert.equal(await repo.runOneTimeBackfill(yt), null)
+    assert.equal(urls.length, fetches)
+    bdb.close()
+
+    // A database first opened long after it shipped skips it (nothing fetched), for good.
+    const ldb = openDatabase(join(dir, 'late.db'))
+    const late = new WatchRepository(ldb)
+    assert.equal(await late.runOneTimeBackfill({ ...yt, now: new Date('2026-12-10T00:00:00Z') }), null)
+    assert.equal(await late.runOneTimeBackfill(yt), null)
+    assert.equal(urls.length, fetches)
+    ldb.close()
   }
 
   console.log('watch-smoke: all checks passed')

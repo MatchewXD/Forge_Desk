@@ -53,7 +53,8 @@ await new Promise<void>((r) => feed.listen(0, '127.0.0.1', r))
 const feedUrl = `http://127.0.0.1:${(feed.address() as AddressInfo).port}/private-secret123/basic.ics`
 
 // A fake YouTube for add_watch_channel (FORGE_DESK_YOUTUBE_ORIGIN): a channel page for @TestChan and
-// its Atom feed (one video that is already out, so it counts as seen). Never contacts YouTube.
+// its Atom feed (an old video that counts as seen, one from 2 h ago that adding brings along, and one
+// from 60 h ago that only a 72 h backfill_watch_channel brings). Never contacts YouTube.
 const TEST_CHANNEL = 'UCtestchannel0000000000a'
 const youtubeHits: string[] = []
 const youtube = createServer((req, res) => {
@@ -64,8 +65,18 @@ const youtube = createServer((req, res) => {
   } else if (u.pathname === '/feeds/videos.xml' && u.searchParams.get('channel_id') === TEST_CHANNEL) {
     res.writeHead(200, { 'content-type': 'application/atom+xml' }).end(
       `<feed><yt:channelId>${TEST_CHANNEL}</yt:channelId><title>Test Channel</title>` +
-        `<entry><yt:videoId>tcOld</yt:videoId><title>Already out</title><published>2026-01-01T00:00:00+00:00</published>` +
-        `<link rel="alternate" href="https://www.youtube.com/watch?v=tcOld"/></entry></feed>`
+        [
+          ['tcRecent', 'Two hours old', new Date(Date.now() - 2 * 3600_000).toISOString()],
+          ['tcMid', 'Sixty hours old', new Date(Date.now() - 60 * 3600_000).toISOString()],
+          ['tcOld', 'Already out', '2026-01-01T00:00:00+00:00']
+        ]
+          .map(
+            ([id, title, published]) =>
+              `<entry><yt:videoId>${id}</yt:videoId><title>${title}</title><published>${published}</published>` +
+              `<link rel="alternate" href="https://www.youtube.com/watch?v=${id}"/></entry>`
+          )
+          .join('') +
+        `</feed>`
     )
   } else {
     res.writeHead(404).end()
@@ -142,6 +153,7 @@ try {
     'add_to_up_next',
     'add_watch_channel',
     'attach_grocery_list',
+    'backfill_watch_channel',
     'complete_current',
     'complete_task',
     'create_task',
@@ -816,7 +828,22 @@ try {
       wl.channels.map((c: any) => [c.title, c.mode]),
       [['Based Camp with Simone & Malcolm Collins', 'summarize'], ['Test Channel', 'summarize']]
     )
-    assert.equal(wl.unwatched.length + wl.toRead.length, 0) // starts empty: the old video is only "seen"
+    // The last 48 h come along (Forge #210): the 2 h old video, on the Read list (summarize) with a
+    // summary queued; the older ones are only "seen".
+    assert.equal(added.recentVideos, 1)
+    assert.deepEqual([wl.unwatched.length, wl.toRead.map((v: any) => v.videoId)], [0, ['tcRecent']])
+    assert.equal(wl.toRead[0].summary.status, 'pending')
+    // backfill_watch_channel: a wider window brings the 60 h old one; again, nothing is duplicated.
+    let pulled = await call('backfill_watch_channel', { channel_id: TEST_CHANNEL, hours: 72 })
+    assert.deepEqual([pulled.channelId, pulled.title, pulled.added], [TEST_CHANNEL, 'Test Channel', 1])
+    pulled = await call('backfill_watch_channel', { channel_id: TEST_CHANNEL, hours: 72 })
+    assert.equal(pulled.added, 0)
+    wl = await call('get_watch_list')
+    assert.deepEqual(wl.toRead.map((v: any) => v.videoId), ['tcRecent', 'tcMid'])
+    assert.ok(!youtubeHits.some((h) => h.endsWith('/videos')), 'a short feed: no uploads walk')
+    await assert.rejects(call('backfill_watch_channel', { channel_id: 'UCnope', hours: 5 }), /Not following/)
+    await assert.rejects(call('backfill_watch_channel', { channel_id: TEST_CHANNEL, hours: 0 }))
+    await assert.rejects(call('backfill_watch_channel', { channel_id: TEST_CHANNEL, hours: 1000 }))
     // Duplicates are refused (by id or URL) and change nothing.
     await assert.rejects(
       call('add_watch_channel', { url_or_handle: TEST_CHANNEL, mode: 'watch' }),

@@ -542,6 +542,51 @@ try {
     db.close()
   }
 
+  // ---------- backfill (Forge #210): backfilled videos of a Summarize channel keep to the cap ----------
+  {
+    const db = openDatabase(join(dir, 'backfill.db'))
+    const repo = new WatchRepository(db)
+    const yt = makeYouTube()
+    const now = new Date(H(100))
+    for (let i = 0; i < 4; i++) {
+      const v = { id: `bfill${String(i).padStart(6, '0')}`, title: `Backfilled ${i}`, published: H(90 + i), cues: cues(20) }
+      yt.all.set(v.id, v)
+      yt.feed.unshift(v)
+    }
+    db.prepare('UPDATE watch_channels SET added_at = ?, mode = ?').run(H(100), 'summarize')
+    await repo.checkFeeds({ fetch: yt.fetch, now, ytdlp: null })
+    assert.equal(repo.getWatchList().toRead.length, 0) // out before the channel was added: seen
+    const client = new FakeClient()
+    const summarizer = new WatchSummarizer({
+      repo,
+      getClient: async () => client,
+      fetch: yt.fetch,
+      ytdlp: null,
+      now: () => now
+    })
+    const r = await repo.pullRecentVideos(BASED_CAMP, { hours: 48, fetch: yt.fetch, ytdlp: null, now })
+    assert.equal(r.added, 4)
+    assert.equal(repo.getSummaryStats(now).pending, 4)
+    // At the cap nothing is summarized (and nothing spent); the videos wait on the Read list.
+    repo.setSummarySettings({ monthlyCapUsd: 0 })
+    let p = await summarizer.run()
+    assert.equal(p.stopped, 'cap')
+    assert.equal(client.requests.length, 0)
+    assert.equal(repo.getSummaryStats(now).monthSpentUsd, 0)
+    assert.equal(repo.getWatchList().toRead.length, 4)
+    // Below the cap they are summarized and counted like any other summary.
+    repo.setSummarySettings({ monthlyCapUsd: 5 })
+    p = await summarizer.run()
+    assert.deepEqual([p.stopped, p.done], [null, 4])
+    const stats = repo.getSummaryStats(now)
+    assert.equal(stats.monthSummaries, 4)
+    assert.ok(Math.abs(stats.monthSpentUsd - 4 * summaryCost('claude-haiku-5-5', 2000, 400)) < 1e-12)
+    // Pulling again doesn't queue (or pay for) anything twice.
+    assert.equal((await repo.pullRecentVideos(BASED_CAMP, { hours: 48, fetch: yt.fetch, ytdlp: null, now })).added, 0)
+    assert.equal(repo.getSummaryStats(now).pending, 0)
+    db.close()
+  }
+
   // ---------- key stores ----------
   {
     const mem = new MemoryKeyStore()

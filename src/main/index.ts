@@ -195,7 +195,20 @@ let checking: Promise<WatchCheckResult> | null = null
 function checkWatchFeeds(): Promise<WatchCheckResult> {
   checking ??= watch
     .checkFeeds()
-    .then((r) => {
+    .then(async (r) => {
+      // Forge #210: once, after the first check, list the videos the followed channels put out since
+      // Fri Nov 20 (no-op afterwards; not in test launches, which run on a throwaway DB copy).
+      if (!testLaunch) {
+        try {
+          const once = await watch.runOneTimeBackfill()
+          if (once) {
+            r.newVideos += once.added
+            for (const e of once.errors) console.error('[watch] one-time backfill:', e)
+          }
+        } catch (err) {
+          console.error('[watch] one-time backfill failed:', err instanceof Error ? err.message : err)
+        }
+      }
       runSummaries()
       return r
     })
@@ -585,6 +598,13 @@ function registerIpc(dbPath: string): void {
     watch.addChannelFromInput(input, { hideShorts })
   )
   handle(CHANNELS.checkWatchFeeds, () => checkWatchFeeds())
+  handle(CHANNELS.pullWatchRecent, async (channelId: string, hours?: number) => {
+    const r = await watch.pullRecentVideos(channelId, { hours })
+    runSummaries() // a Summarize channel's backfilled videos get summaries (within the monthly cap)
+    mainWindow?.webContents.send(CHANNELS.dbChanged)
+    return r
+  })
+  handle(CHANNELS.setWatchBackfillHours, (hours: number) => watch.setBackfillHours(hours))
   // Time tracking
   handle(CHANNELS.timeRunning, () => time.getRunning())
   handle(CHANNELS.timeStart, (taskId: number, opts?: { stopDayJob?: boolean }) =>
