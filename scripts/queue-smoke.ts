@@ -12,6 +12,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { TaskRepository, openDatabase } from '../src/shared/db/index.ts'
+import { AutoMergeStore } from '../src/shared/review/index.ts'
 
 const run = promisify(execFile)
 const QUEUE = resolve(import.meta.dirname, 'queue.ts')
@@ -33,7 +34,10 @@ const env: NodeJS.ProcessEnv = {
   ...process.env,
   FORGE_DESK_DB: dbPath,
   FORGE_DESK_QUEUE_POLL_SECONDS: '1',
-  FORGE_DESK_SHUTDOWN_CMD: JSON.stringify([process.execPath, shutdownStub])
+  FORGE_DESK_SHUTDOWN_CMD: JSON.stringify([process.execPath, shutdownStub]),
+  // Auto-merge (Forge #207): run it inside `done` and never call Claude (a stub reviewer that says CONCERN).
+  FORGE_DESK_AUTOMERGE_INLINE: '1',
+  FORGE_DESK_REVIEWER_CMD: JSON.stringify([process.execPath, '-e', "console.log('VERDICT: CONCERN')"])
 }
 const shutdownCalls = (): string[][] =>
   existsSync(shutdownLog) ? readFileSync(shutdownLog, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []
@@ -103,6 +107,24 @@ try {
   let d = await q('done', String(t1.id))
   assert.deepEqual([d.taskStatus, d.next, d.blockedStreak], ['review', 'wait', 0])
   assert.equal(repo.getQueueStatus().status, 'idle')
+  // No hand-back report naming a branch, so auto-merge has nothing to merge (Forge #207).
+  assert.deepEqual(d.autoMerge, { started: false, reason: 'no branch in the hand-back report' })
+
+  // One at a time: while an auto-merge pipeline runs, `wait` hands out no task (the next one must be
+  // built on the freshly merged main), then picks it up once the pipeline is gone.
+  {
+    const am = new AutoMergeStore(db, repo)
+    am.setRunning({ taskId: t1.id, repoPath: repoA, pid: process.pid, startedAt: new Date().toISOString(), logPath: null })
+    const waiting = todo(mA.id, 'queued during an auto-merge')
+    const busy = await q('wait', '--max-seconds', '2')
+    assert.deepEqual([busy.event, busy.status], ['keep-waiting', `auto-merging #${t1.id}`])
+    am.setRunning(null)
+    const picked = await q('wait', '--max-seconds', '5')
+    assert.deepEqual([picked.event, picked.taskId], ['task', waiting.id])
+    repo.updateTask(waiting.id, { status: 'review' })
+    const dw = await q('done', String(waiting.id))
+    assert.equal(dw.autoMerge.started, false)
+  }
 
   // Dirty repo: its higher-priority task is blocked with a note; the next task is picked instead
   writeFileSync(join(repoB, 'wip.txt'), 'uncommitted\n')

@@ -19,6 +19,7 @@ import { workTypeSummary } from '../db/recap.ts'
 import type { EmailList } from '../email/model.ts'
 import { formatCents, type MoneyCheck } from '../money/model.ts'
 import type { ActivityKind, WebsiteTaskboard } from '../website/model.ts'
+import type { AutoMergeEntry } from '../review/policy.ts'
 import { BRIEF_MAX_LINES, type BriefCard, type BriefLine } from './model.ts'
 
 export interface BriefContext {
@@ -47,6 +48,8 @@ export interface BriefContext {
   dayJob?: DayJobWeek | null
   /** Health autopilot: today's workout, meals, reminders */
   health?: HealthToday | null
+  /** Today's auto-merge runs (Forge #207), newest first */
+  autoMerges?: AutoMergeEntry[] | null
 }
 
 export interface BriefCardProvider {
@@ -90,6 +93,47 @@ export const claudeCodeCard: BriefCardProvider = {
       ...review.sort(newest).map((t) => line(t, 'Waiting for review', 'warn')),
       ...finished.sort(newest).map((t) => line(t, 'Finished', 'good'))
     ])
+  }
+}
+
+/**
+ * Merged today (Forge #207): each auto-merge in plain language (with Undo and a link to the task,
+ * where the reviewer note is), and the runs that fell back to manual review: "Needs you: 1 (reason)".
+ */
+export const mergedTodayCard: BriefCardProvider = {
+  id: 'merged-today',
+  title: 'Merged today',
+  build(ctx) {
+    const runs = ctx.autoMerges ?? []
+    if (!runs.length) return null
+    const merged = runs.filter((e) => e.outcome === 'merged')
+    const live = merged.filter((e) => !e.undoneAt)
+    // A task may fall back, be fixed and merge later: only fallbacks still waiting in Review count.
+    const needs = runs.filter((e) => e.outcome === 'manual' && ctx.tasks.getTask(e.taskId)?.status === 'review')
+    const seen = new Set<number>()
+    const needsYou = needs.filter((e) => (seen.has(e.taskId) ? false : (seen.add(e.taskId), true)))
+    if (!merged.length && !needsYou.length) return null
+    const parts = [
+      live.length ? `${live.length} merged` : '',
+      merged.length > live.length ? `${merged.length - live.length} undone` : '',
+      needsYou.length ? `Needs you: ${needsYou.length}${needsYou.length === 1 ? ` (${needsYou[0].reasons[0] ?? 'see the task'})` : ''}` : ''
+    ].filter(Boolean)
+    const lines: BriefLine[] = [
+      ...merged.map((e) => ({
+        text: e.summary || e.taskTitle,
+        detail: `#${e.taskId} · ${e.projectTitle ?? ''} · reviewer ${e.reviewerVerdict ?? '?'}${e.version ? ` · v${e.version}` : ''}${e.undoneAt ? ' · undone' : ''}`,
+        tone: e.undoneAt ? ('normal' as const) : ('good' as const),
+        taskId: e.taskId,
+        autoMergeId: e.undoneAt ? undefined : e.id
+      })),
+      ...needsYou.map((e) => ({
+        text: `Needs you: #${e.taskId} ${e.taskTitle}`,
+        detail: e.reasons.join('; ') || 'left in Review',
+        tone: 'warn' as const,
+        taskId: e.taskId
+      }))
+    ]
+    return body('review', parts.join(' · '), lines)
   }
 }
 
@@ -380,6 +424,7 @@ export const healthCard: BriefCardProvider = {
 
 /** Every card, in page order. */
 export const BRIEF_CARDS: BriefCardProvider[] = [
+  mergedTodayCard,
   claudeCodeCard,
   todayCard,
   healthCard,

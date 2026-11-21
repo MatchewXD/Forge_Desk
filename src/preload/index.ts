@@ -170,6 +170,8 @@ const api: ForgeApi = {
     status: () => call(CHANNELS.updateStatus),
     check: () => call(CHANNELS.updateCheck),
     rebuild: () => call(CHANNELS.updateRebuild),
+    readyInstaller: () => call(CHANNELS.updateReadyInstaller),
+    install: () => call(CHANNELS.updateInstall),
     onStatus: (cb) => {
       const listener = (_e: unknown, s: Parameters<typeof cb>[0]): void => cb(s)
       ipcRenderer.on(CHANNELS.updateChanged, listener)
@@ -180,6 +182,14 @@ const api: ForgeApi = {
       ipcRenderer.on(CHANNELS.updateOutput, listener)
       return () => ipcRenderer.removeListener(CHANNELS.updateOutput, listener)
     }
+  },
+  autoMerge: {
+    get: () => call(CHANNELS.autoMergeGet),
+    setPolicy: (projectId, policy) => call(CHANNELS.autoMergeSetPolicy, projectId, policy),
+    setEnabled: (on) => call(CHANNELS.autoMergeSetEnabled, on),
+    setPaused: (paused) => call(CHANNELS.autoMergeSetPaused, paused),
+    undo: (entryId) => call(CHANNELS.autoMergeUndo, entryId),
+    restoreBackup: (entryId) => call(CHANNELS.autoMergeRestoreBackup, entryId)
   },
   ideas: {
     search: (q) => call(CHANNELS.ideasSearch, q),

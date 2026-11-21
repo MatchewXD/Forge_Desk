@@ -261,7 +261,7 @@ try {
     }
   }
   const quiet: BriefCardProvider = { id: 'quiet', title: 'Quiet', build: () => null }
-  const custom = new BriefService(db, { tasks, watch, providers: [broken, quiet, ...BRIEF_CARDS.slice(0, 1)] })
+  const custom = new BriefService(db, { tasks, watch, providers: [broken, quiet, ...BRIEF_CARDS.filter((p) => p.id === 'claude-code')] })
   b = await custom.getBrief({ lastSeenAt: cutoff })
   assert.deepEqual(b.cards.map((c) => c.id), ['broken', 'claude-code'])
   assert.equal(b.cards[0].lines[0].text, 'boom')

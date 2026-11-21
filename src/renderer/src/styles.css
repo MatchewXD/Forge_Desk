@@ -6401,3 +6401,27 @@ a.brief-line-link:hover {
     grid-column: 1 / -1;
   }
 }
+
+/* ---- Auto-merge mode (Forge #207) ---- */
+.policy-chip {
+  display: inline-block;
+  margin-left: 8px;
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  vertical-align: middle;
+}
+.policy-chip.auto { background: rgba(63, 191, 127, 0.14); color: var(--success); }
+.policy-chip.manual { background: var(--accent-soft); color: var(--accent); }
+.automerge-log { margin-top: 24px; }
+.automerge-log ul { list-style: none; margin: 0; padding: 0; }
+.automerge-entry { padding: 8px 0; border-bottom: 1px solid var(--border); }
+.automerge-entry.manual .automerge-reasons { color: var(--warning); font-size: 12px; margin-top: 2px; }
+.automerge-entry.undone { opacity: 0.6; }
+.automerge-undo { display: inline-flex; gap: 8px; align-items: center; margin-left: 8px; }
+.automerge-switch { display: flex; gap: 8px; align-items: center; margin-top: 6px; flex-wrap: wrap; }
+.settings-check { display: flex; gap: 8px; align-items: flex-start; margin: 6px 0; color: var(--text-2); }
+.policy-table { border-collapse: collapse; margin-top: 10px; }
+.policy-table td { padding: 4px 12px 4px 0; vertical-align: middle; }
+.error-text { color: var(--danger); }

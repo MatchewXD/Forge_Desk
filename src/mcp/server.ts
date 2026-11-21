@@ -12,6 +12,7 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js'
 import { z } from 'zod'
 import {
+  TaskError,
   ASSET_KINDS,
   ASSIGNEES,
   AssetRepository,
@@ -60,6 +61,7 @@ import { CALENDAR_MAX_RANGE_DAYS, CALENDAR_REFRESH_MS, CalendarService } from '.
 import { DpapiCredentialStore, EMAIL_CATEGORIES, EmailService } from '../shared/email/index.ts'
 import { MoneyService, getMoneyAiAccess, moneySummaryForAi } from '../shared/money/index.ts'
 import { BriefService, briefToText } from '../shared/brief/index.ts'
+import { AutoMergeStore } from '../shared/review/index.ts'
 
 // Who this server speaks for: authors notes when add_note gets no explicit author.
 // Set FORGE_DESK_AGENT=claude-code in Claude Code's config; Claude Desktop uses the default.
@@ -112,6 +114,8 @@ function dayJobTick(): void {
 }
 dayJobTick()
 const health = new HealthRepository(db)
+/** Auto-merge mode (Forge #207): merge policy per project + the pause switch */
+const autoMerge = new AutoMergeStore(db, repo)
 // get_brief shows the same cards as the app, except Money: only when Matt turned on "Let Claude read
 // money summaries" (checked on every call, like get_money_summary).
 let briefMoney: MoneyService | null = null
@@ -133,7 +137,8 @@ const brief = new BriefService(db, {
   ideas,
   dayJob,
   hotTopics: { listHot: (now: Date) => hotTopics.listHot(now) },
-  health
+  health,
+  autoMerges: { onDay: (day: string) => autoMerge.onDay(day) }
 })
 
 const server = new McpServer({ name: 'forge-desk', version: '0.1.0' })
@@ -432,6 +437,62 @@ server.registerTool(
     annotations: { idempotentHint: true }
   },
   (a) => run(() => repo.setQueuePaused(a.paused))
+)
+
+server.registerTool(
+  'get_merge_policy',
+  {
+    title: 'Get merge policies (auto-merge mode)',
+    description:
+      'Merge policy of every project with a repo_path (or just one: project_id or repo_path). policy "auto" = ' +
+      'after a task is handed back, the work queue runs an independent reviewer session and every check, and ' +
+      'merges it into main itself (never pushes) unless a stop condition applies (reviewer CONCERN, failing ' +
+      'check, conflict, money/credentials/deleting data/PC control in the diff, [manual] tag, "Matt reviews"); ' +
+      '"manual" = the reviewer writes a "safe to merge?" note and Matt merges from the Review page. isDefault = ' +
+      'nothing saved (Forge Desk, Art Projects and Hive Mind Domination default to auto, everything else to ' +
+      'manual). Also returns the switches (enabled, paused, running) and the recent auto-merge runs.',
+    inputSchema: { project_id: id.optional(), repo_path: z.string().min(1).optional() },
+    annotations: { readOnlyHint: true }
+  },
+  (a) =>
+    run(() => {
+      let policies = autoMerge.listPolicies()
+      if (a.project_id != null) policies = [autoMerge.getPolicy(a.project_id)]
+      else if (a.repo_path) {
+        const p = repo.listTasks({ level: 'project', repoPath: a.repo_path })[0]
+        if (!p) throw new TaskError(`No project has the repo path ${a.repo_path}`)
+        policies = [autoMerge.getPolicy(p.id)]
+      }
+      return { policies, settings: autoMerge.settings(), recent: autoMerge.log().slice(0, 10) }
+    })
+)
+
+server.registerTool(
+  'set_merge_policy',
+  {
+    title: 'Set a project\'s merge policy',
+    description:
+      'Set a project\'s merge policy: "auto" (the work queue may merge finished tasks itself after the reviewer ' +
+      'and all checks pass; never pushes) or "manual" (Matt merges). policy null = back to the default. Only ' +
+      'projects with a repo_path. Never set "auto" for TFWebsite_2 (togetherforge.net): merging its main ' +
+      'deploys to production with real users, payments and auth.',
+    inputSchema: { project_id: id, policy: z.enum(['auto', 'manual']).nullable() },
+    annotations: { idempotentHint: true }
+  },
+  (a) => run(() => autoMerge.setPolicy(a.project_id, a.policy))
+)
+
+server.registerTool(
+  'set_auto_merge_paused',
+  {
+    title: 'Pause or resume auto-merge',
+    description:
+      'The big "Pause auto-merge" switch. paused=true: finished tasks still get the reviewer note, but nothing ' +
+      'is merged automatically; they wait in Review for Matt. paused=false resumes auto-merge in "auto" repos.',
+    inputSchema: { paused: z.boolean() },
+    annotations: { idempotentHint: true }
+  },
+  (a) => run(() => autoMerge.setPaused(a.paused))
 )
 
 server.registerTool(

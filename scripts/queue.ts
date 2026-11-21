@@ -12,6 +12,14 @@
 //   node scripts/queue.ts stop [reason]                end the session
 //   node scripts/queue.ts status                       print the queue status
 //   node scripts/queue.ts brief                        print the /next-task procedure (for task subagents)
+//   node scripts/queue.ts automerge <taskId>           run the auto-merge pipeline on a task in Review
+//                                                      (normally started by `done` in the background)
+//
+// Auto-merge (Forge #207): when `done` sees the task in Review and auto-merge is on, it starts
+// `automerge <id>` as a hidden background process (its output goes to auto-merge-logs/ next to the
+// DB) and records it in app_settings; `wait` hands out no task while it runs, so the next task is
+// built on the freshly merged main. FORGE_DESK_AUTOMERGE_INLINE=1 runs it inside `done` instead
+// (tests). FORGE_DESK_REVIEWER_CMD replaces the reviewer command (see review/automerge.ts).
 //
 // `npm run queue:wait` = `node scripts/queue.ts wait`. Uses the same DB as the app
 // (FORGE_DESK_DB to override). FORGE_DESK_QUEUE_POLL_SECONDS overrides the poll interval (tests).
@@ -20,9 +28,10 @@
 // `wait`/`done` run `shutdown /s /t 300 /c "Forge Desk work queue finished"` (cancel: `shutdown /a`)
 // and print `shutdownAt`. FORGE_DESK_SHUTDOWN_CMD (a JSON array, e.g. ["node","stub.js"]) replaces
 // the `shutdown` program, with the same arguments appended; the tests use it so nothing shuts down.
-import { execFileSync } from 'node:child_process'
-import { existsSync, readFileSync } from 'node:fs'
-import { resolve } from 'node:path'
+import { execFileSync, spawn } from 'node:child_process'
+import { existsSync, mkdirSync, openSync, readFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join, resolve } from 'node:path'
 import {
   QUEUE_SHUTDOWN_DELAY_SECONDS,
   QUEUE_TIME_LIMIT_REASON,
@@ -31,8 +40,10 @@ import {
   formatQueueTime,
   normalizeRepoPath,
   openDatabase,
+  defaultDbPath,
   type QueuePick
 } from '../src/shared/db/index.ts'
+import { AutoMergePipeline, AutoMergeStore, ReviewService } from '../src/shared/review/index.ts'
 
 const MAX_BLOCKED_IN_A_ROW = 3
 const args = process.argv.slice(2)
@@ -44,8 +55,54 @@ const flag = (name: string): string | undefined => {
 const print = (o: unknown): void => console.log(JSON.stringify(o))
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms))
 
-const db = openDatabase()
+const dbPath = defaultDbPath()
+const db = openDatabase(dbPath)
 const repo = new TaskRepository(db)
+const autoMerge = new AutoMergeStore(db, repo)
+
+function pipeline(log?: (line: string) => void): AutoMergePipeline {
+  const review = new ReviewService(repo)
+  return new AutoMergePipeline({ store: autoMerge, review, tasks: repo, dbPath, log })
+}
+
+function autoMergeLogPath(taskId: number): string {
+  const dir = join(dbPath === ':memory:' ? tmpdir() : dirname(dbPath), 'auto-merge-logs')
+  mkdirSync(dir, { recursive: true })
+  return join(dir, `task-${taskId}-${new Date().toISOString().replace(/[:.]/g, '-')}.log`)
+}
+
+/**
+ * After a task: start the auto-merge pipeline if it applies. Returns what to print, and whether a
+ * background run was started (then that run, not `done`, may shut the PC down when it finishes).
+ */
+async function startAutoMerge(taskId: number): Promise<{ autoMerge: unknown; background: boolean }> {
+  const p = pipeline()
+  const why = p.wants(taskId)
+  if (why) return { autoMerge: { started: false, reason: why }, background: false }
+  if (process.env.FORGE_DESK_AUTOMERGE_INLINE === '1') {
+    const r = await p.run(taskId)
+    return { autoMerge: summarize(r), background: false }
+  }
+  const logPath = autoMergeLogPath(taskId)
+  const fd = openSync(logPath, 'a')
+  const child = spawn(process.execPath, [import.meta.filename, 'automerge', String(taskId)], {
+    cwd: process.cwd(),
+    detached: true,
+    windowsHide: true,
+    stdio: ['ignore', fd, fd],
+    env: process.env
+  })
+  child.unref()
+  const repoPath = new ReviewService(repo).item(taskId).repoPath ?? ''
+  autoMerge.setRunning({ taskId, repoPath, pid: child.pid ?? 0, startedAt: new Date().toISOString(), logPath })
+  return { autoMerge: { started: true, background: true, logPath }, background: true }
+}
+
+function summarize(r: Awaited<ReturnType<AutoMergePipeline['run']>>): unknown {
+  if (r.outcome === 'skipped') return { started: false, reason: r.reason }
+  const e = r.entry
+  return { outcome: r.outcome, entryId: e.id, reasons: e.reasons, mergeCommit: e.mergeCommit, version: e.version, reviewer: e.reviewerVerdict }
+}
 
 /** Check the pick's repo before any work starts. Returns null if it's fine, else why not. */
 function repoProblem(pick: QueuePick, sessionDir: string): { reason: string; root?: string } | null {
@@ -117,7 +174,9 @@ async function wait(): Promise<void> {
       repo.queueStop(QUEUE_TIME_LIMIT_REASON)
       return print({ event: 'stopped', reason: QUEUE_TIME_LIMIT_REASON, skipped, ...shutdownIfDue() })
     }
-    if (!q.paused) {
+    // One at a time: while an auto-merge runs, the next task waits for the freshly merged main.
+    const merging = autoMerge.running()
+    if (!q.paused && !merging) {
       const pick = repo.nextQueueTask()
       if (pick) {
         const problem = repoProblem(pick, process.cwd())
@@ -146,7 +205,12 @@ async function wait(): Promise<void> {
       }
     }
     if ((Date.now() - started) / 1000 + pollSeconds > maxSeconds) {
-      return print({ event: 'keep-waiting', status: q.paused ? 'paused' : 'idle', endsAt: q.endsAt, skipped })
+      return print({
+        event: 'keep-waiting',
+        status: q.paused ? 'paused' : merging ? `auto-merging #${merging.taskId}` : 'idle',
+        endsAt: q.endsAt,
+        skipped
+      })
     }
     await sleep(pollSeconds * 1000)
   }
@@ -187,9 +251,12 @@ try {
       else if (queue.blockedStreak >= MAX_BLOCKED_IN_A_ROW) [next, reason] = ['stop', `${MAX_BLOCKED_IN_A_ROW} tasks in a row ended blocked`]
       else if (queue.endsAt && Date.now() >= Date.parse(queue.endsAt)) [next, reason] = ['stop', QUEUE_TIME_LIMIT_REASON]
       if (next === 'stop' && queue.status !== 'stopped') repo.queueStop(reason!)
-      // The task has finished (queueEnd cleared it), so a time-limit stop may shut the PC down now.
-      const shutdown = next === 'stop' ? shutdownIfDue() : {}
-      print({ event: 'done', taskId: id, taskStatus, blockedStreak: queue.blockedStreak, next, reason, ...shutdown })
+      const am = await startAutoMerge(id)
+      // The task has finished (queueEnd cleared it), so a time-limit stop may shut the PC down now,
+      // unless an auto-merge is still running in the background (it checks when it finishes).
+      const shutdown = next === 'stop' && !am.background ? shutdownIfDue() : {}
+      const finalStatus = repo.getTask(id)?.status ?? taskStatus
+      print({ event: 'done', taskId: id, taskStatus: finalStatus, blockedStreak: queue.blockedStreak, next, reason, autoMerge: am.autoMerge, ...shutdown })
       break
     }
     case 'stop': {
@@ -198,15 +265,38 @@ try {
       break
     }
     case 'status':
-      print(repo.getQueueStatus())
+      print({ ...repo.getQueueStatus(), autoMerge: autoMerge.settings() })
       break
+    case 'automerge': {
+      const id = Number(args[1])
+      if (!Number.isInteger(id)) throw new TaskError('usage: queue automerge <taskId>')
+      const log = (line: string): void => console.error(`[${new Date().toISOString()}] ${line}`)
+      const p = pipeline(log)
+      autoMerge.setRunning({
+        taskId: id,
+        repoPath: new ReviewService(repo).item(id).repoPath ?? '',
+        pid: process.pid,
+        startedAt: new Date().toISOString(),
+        logPath: null
+      })
+      try {
+        const r = await p.run(id)
+        print({ event: 'automerge', taskId: id, ...(summarize(r) as object) })
+      } finally {
+        autoMerge.clearRunning(process.pid)
+      }
+      // A session that stopped at its time limit while this ran may shut the PC down now.
+      const shutdown = shutdownIfDue()
+      if (shutdown.shutdownAt || shutdown.shutdownError) print(shutdown)
+      break
+    }
     case 'brief':
       // The /next-task procedure for task subagents, via the same pre-approved command as the rest
       // of the runner (so they needn't read ~/.claude, which is outside the session's folder).
       process.stdout.write(readFileSync(resolve(import.meta.dirname, '../tools/claude-code/next-task.md'), 'utf8'))
       break
     default:
-      throw new TaskError('usage: queue start [--hours N] [--shutdown] [--force]|wait|done <id>|stop [reason]|status|brief')
+      throw new TaskError('usage: queue start [--hours N] [--shutdown] [--force]|wait|done <id>|stop [reason]|status|brief|automerge <id>')
   }
 } catch (err) {
   print({ error: err instanceof Error ? err.message : String(err) })

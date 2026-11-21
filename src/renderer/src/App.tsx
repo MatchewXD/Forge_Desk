@@ -59,6 +59,11 @@ export default function App(): React.JSX.Element {
 
   const index = useMemo(() => indexTree(forge.tree), [forge.tree])
 
+  // Test launches (Forge #207): the hidden `--test-launch` run opens every page through this hook.
+  useEffect(() => {
+    ;(window as unknown as { __forgeTest?: unknown }).__forgeTest = { pages: [...VIEWS], go: navigateTo }
+  })
+
   // First run with no saved expansion: open visions and projects.
   useEffect(() => {
     if (!forge.loaded || !firstLoad.current) return

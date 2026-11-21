@@ -21,6 +21,8 @@ export interface BriefLine {
   tone?: BriefTone
   taskId?: number
   url?: string
+  /** An auto-merge the line describes (Forge #207): the page offers Undo for it */
+  autoMergeId?: number
 }
 
 /** One card on the Brief. Cards with nothing to say are left out entirely. */
