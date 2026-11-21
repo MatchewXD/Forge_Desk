@@ -399,6 +399,126 @@ const MIGRATIONS: (string | Migration)[] = [
   );
   CREATE INDEX idx_watch_api_usage_at ON watch_api_usage(at);
   `
+  },
+  // 15: work types (Forge #178): an editable list (Clockify-style tags for the kind of work), a
+  // default per item (projects set it for everything under them; milestones/tasks can override) and
+  // an optional override per time entry. Deleting a work type clears it everywhere (SET NULL).
+  {
+    present: (db) =>
+      hasTable(db, 'work_types') && hasColumn(db, 'tasks', 'work_type_id') && hasColumn(db, 'time_entries', 'work_type_id'),
+    sql: `
+  CREATE TABLE work_types (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    name        TEXT NOT NULL UNIQUE COLLATE NOCASE CHECK (length(trim(name)) > 0),
+    color       TEXT NOT NULL DEFAULT '#8b8d98',
+    sort_order  INTEGER NOT NULL DEFAULT 0,
+    created_at  TEXT NOT NULL
+  );
+  INSERT INTO work_types (name, color, sort_order, created_at) VALUES
+    ('Video editing', '#e5484d', 0, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    ('Website development', '#3e8ef7', 1, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    ('Game development', '#46a758', 2, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    ('Writing', '#f5a524', 3, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    ('Art/AI generation', '#a35bd6', 4, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    ('Admin', '#8b8d98', 5, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    ('Planning', '#12a594', 6, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
+  ALTER TABLE tasks ADD COLUMN work_type_id INTEGER REFERENCES work_types(id) ON DELETE SET NULL;
+  ALTER TABLE time_entries ADD COLUMN work_type_id INTEGER REFERENCES work_types(id) ON DELETE SET NULL;
+  `
+  },
+  // 16: time categories (Forge #182): Clockify client › project pairs (and ones typed into a
+  // free-text timer) kept as categories instead of board tasks, optionally linked to an item so their
+  // time rolls up there. Entries get a category, Clockify tags and the billable flag. Existing
+  // Clockify entries get the category of their import_client / import_project.
+  {
+    present: (db) =>
+      hasTable(db, 'time_categories') && hasColumn(db, 'time_entries', 'category_id') && hasColumn(db, 'time_entries', 'billable'),
+    sql: `
+  CREATE TABLE time_categories (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    client      TEXT NOT NULL DEFAULT '' COLLATE NOCASE,
+    name        TEXT NOT NULL COLLATE NOCASE CHECK (length(trim(name)) > 0),
+    task_id     INTEGER REFERENCES tasks(id) ON DELETE SET NULL,
+    source      TEXT NOT NULL DEFAULT 'manual' CHECK (source IN ('clockify','manual')),
+    created_at  TEXT NOT NULL,
+    UNIQUE (client, name)
+  );
+  CREATE INDEX idx_time_categories_task ON time_categories(task_id);
+  ALTER TABLE time_entries ADD COLUMN category_id INTEGER REFERENCES time_categories(id) ON DELETE SET NULL;
+  ALTER TABLE time_entries ADD COLUMN tags TEXT NOT NULL DEFAULT '';
+  ALTER TABLE time_entries ADD COLUMN billable INTEGER;
+  CREATE INDEX idx_time_category ON time_entries(category_id);
+  INSERT OR IGNORE INTO time_categories (client, name, source, created_at)
+    SELECT DISTINCT trim(COALESCE(import_client, '')), trim(import_project), 'clockify', strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+    FROM time_entries WHERE import_project IS NOT NULL AND length(trim(import_project)) > 0;
+  UPDATE time_entries SET category_id = (
+    SELECT c.id FROM time_categories c
+    WHERE c.client = trim(COALESCE(time_entries.import_client, '')) AND c.name = trim(time_entries.import_project)
+  ) WHERE import_project IS NOT NULL;
+  `
+  },
+  // 17: Video Stats (Forge #180): YouTube videos with their public stats (YouTube Data API v3),
+  // linked to a time category and/or an item for "time spent vs views", notes per video, and one
+  // stats snapshot per video per local day for growth over time.
+  {
+    present: (db) => hasTable(db, 'video_stats') && hasTable(db, 'video_stats_history'),
+    sql: `
+  CREATE TABLE video_stats (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    video_id          TEXT NOT NULL UNIQUE,
+    title             TEXT NOT NULL DEFAULT '',
+    channel_id        TEXT,
+    channel_title     TEXT NOT NULL DEFAULT '',
+    thumbnail_url     TEXT,
+    published_at      TEXT,
+    duration_seconds  INTEGER,
+    views             INTEGER,
+    likes             INTEGER,
+    comments          INTEGER,
+    stats_updated_at  TEXT,
+    last_error        TEXT,
+    category_id       INTEGER REFERENCES time_categories(id) ON DELETE SET NULL,
+    task_id           INTEGER REFERENCES tasks(id) ON DELETE SET NULL,
+    concept           TEXT NOT NULL DEFAULT '',
+    thumbnail_idea    TEXT NOT NULL DEFAULT '',
+    notes             TEXT NOT NULL DEFAULT '',
+    created_at        TEXT NOT NULL,
+    updated_at        TEXT NOT NULL
+  );
+  CREATE INDEX idx_video_stats_category ON video_stats(category_id);
+  CREATE INDEX idx_video_stats_task ON video_stats(task_id);
+  CREATE TABLE video_stats_history (
+    video_id    INTEGER NOT NULL REFERENCES video_stats(id) ON DELETE CASCADE,
+    day         TEXT NOT NULL,
+    fetched_at  TEXT NOT NULL,
+    views       INTEGER,
+    likes       INTEGER,
+    comments    INTEGER,
+    PRIMARY KEY (video_id, day)
+  );
+  `
+  },
+  // 18: Up Next (Forge #176; its branch's "migration 15"): a short, ordered focus list; position 0 = "Now".
+  {
+    present: (db) => hasTable(db, 'up_next'),
+    sql: `
+  CREATE TABLE up_next (
+    task_id   INTEGER PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+    position  INTEGER NOT NULL,
+    added_at  TEXT NOT NULL
+  );
+  `
+  },
+  // 19: /work-queue "shut down the PC when done" (Forge #183; its branch's "migration 15"): the switch, when the shutdown was
+  // scheduled (null = not scheduled), and the last task the runner handled (for the note).
+  // Written while other review branches are open, so it carries a present() check too.
+  {
+    present: (db) => hasColumn(db, 'queue_state', 'shutdown_when_done'),
+    sql: `
+  ALTER TABLE queue_state ADD COLUMN shutdown_when_done INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE queue_state ADD COLUMN shutdown_at TEXT;
+  ALTER TABLE queue_state ADD COLUMN last_task_id INTEGER REFERENCES tasks(id) ON DELETE SET NULL;
+  `
   }
 ]
 
@@ -413,7 +533,8 @@ const isPresent = (db: DatabaseSync, m: string | Migration): boolean | undefined
  * - At or above user_version it is skipped (user_version moves past it) when its schema is already
  *   there.
  * - Migrations without a check (1-5, all shipped in order on main) trust user_version.
- * - Migrations 9-14 (renumbered from parallel branches' "migration 9"/"10") have checks too.
+ * - Migrations 9-14 (renumbered from parallel branches' "migration 9"/"10") have checks too, and so
+ *   do 15-19 (renumbered from the Nov 20 branches' "migration 15"/"16"/"17"; Forge #188).
  */
 function nextMigration(db: DatabaseSync, version: number): { index: number; skip: boolean } | null {
   for (let i = 0; i < MIGRATIONS.length; i++) {
@@ -431,7 +552,7 @@ function nextMigration(db: DatabaseSync, version: number): { index: number; skip
  * Runs pending migrations, each in its own transaction. Foreign keys are switched off while
  * they run (the PRAGMA is a no-op inside a transaction, so it's set outside) so a migration can
  * rebuild a table, and each one must pass foreign_key_check before it commits. Which migrations are
- * pending is decided by nextMigration(): user_version, plus a schema check for migrations 6-14.
+ * pending is decided by nextMigration(): user_version, plus a schema check for migrations 6-19.
  */
 export function migrate(db: DatabaseSync): void {
   const userVersion = (): number =>

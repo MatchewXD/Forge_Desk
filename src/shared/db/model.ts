@@ -91,6 +91,11 @@ export interface Task {
   dailyMinimum: number | null
   /** Optional target date (YYYY-MM-DD) for finishing a daily-minimum goal. */
   finishBy: string | null
+  /**
+   * Kind of work (time tracking). null = inherit from the parent (a project's is the default for
+   * everything under it). Not on visions.
+   */
+  workTypeId: number | null
   sortOrder: number
   createdAt: string
   updatedAt: string
@@ -131,6 +136,8 @@ export interface TaskNode extends Task {
   completions?: Completion[]
   /** Seconds of time tracked on this item and everything under it (a running timer counts up to now). */
   trackedSeconds: number
+  /** Seconds of time logged directly on this item (not its sub-items). */
+  ownTrackedSeconds: number
 }
 
 /** A task with its ancestor titles, root first — used for breadcrumbs in flat lists. */
@@ -203,6 +210,8 @@ export interface CreateTaskInput {
   dailyMinimum?: number | null
   /** Milestone/task only: target finish date for the goal */
   finishBy?: string | null
+  /** Work type (not on visions); null/omitted = inherit from the parent */
+  workTypeId?: number | null
 }
 
 export interface UpdateTaskInput {
@@ -219,6 +228,8 @@ export interface UpdateTaskInput {
   dailyMinimum?: number | null
   /** Milestone/task only; null clears it */
   finishBy?: string | null
+  /** Work type (not on visions); null = inherit from the parent */
+  workTypeId?: number | null
 }
 
 /** /work-queue runner state. 'running' = working on a task, 'idle' = waiting for one. */
@@ -248,6 +259,23 @@ export interface QueueStatus {
   stoppedReason: string | null
   /** Tasks in a row that ended blocked; the runner stops at 3 */
   blockedStreak: number
+  /**
+   * "Shut down the PC when done": when the session reaches its time limit (and no task is running)
+   * the runner schedules a Windows shutdown with a 5-minute warning. Off by default.
+   */
+  shutdownWhenDone: boolean
+  /** When the scheduled shutdown happens (ISO), or null if none was scheduled this session */
+  shutdownAt: string | null
+  /** The last task this session handled (gets the "shutting down" note) */
+  lastTaskId: number | null
+}
+
+/** Warning before a scheduled shutdown (`shutdown /s /t 300`); Matt can cancel it with `shutdown /a`. */
+export const QUEUE_SHUTDOWN_DELAY_SECONDS = 300
+
+/** Time of day for "Shutting down at 11:58 PM" (local time, used by the app and the runner). */
+export function formatQueueTime(iso: string, locale?: string): string {
+  return new Date(iso).toLocaleTimeString(locale, { hour: 'numeric', minute: '2-digit' })
 }
 
 /** A queue pick: the task plus the project (and repo) it belongs to. */
@@ -708,6 +736,14 @@ export interface TimeEntry {
   importProject: string | null
   importClient: string | null
   importTask: string | null
+  /** Work type set on this entry itself (overrides the item's); null = use the item's */
+  workTypeId: number | null
+  /** Time category (a Clockify client › project, or one typed into a free-text timer); null = none */
+  categoryId: number | null
+  /** Clockify tags, comma-separated ('' = none) */
+  tags: string
+  /** Clockify's billable flag (null = unknown / not from Clockify) */
+  billable: boolean | null
 }
 
 /** A time entry with its item's title and the titles above it (project first, below the vision). */
@@ -715,6 +751,17 @@ export interface TimeEntryWithPath extends TimeEntry {
   /** Item title, or a label like "Clockify: <project>" / "(deleted item)" */
   title: string
   path: string[]
+  /** The item's project (null for imported time kept as imported, or a deleted item) */
+  projectId: number | null
+  /** Effective work type: the entry's own, else the item's, else the nearest ancestor's; null = none */
+  workType: WorkTypeRef | null
+  /**
+   * The item the time counts for: the entry's own item, else the item its category is linked to
+   * (null = neither: unlinked category time, or a deleted item).
+   */
+  itemId: number | null
+  /** The entry's category, if any */
+  category: TimeCategoryRef | null
 }
 
 export interface RunningTimer {
@@ -724,28 +771,42 @@ export interface RunningTimer {
 }
 
 export interface TimeEntryInput {
-  taskId: number
+  /** The item; may be left out when a category is given */
+  taskId?: number | null
+  /** A time category (client › project); an entry needs an item, a category, or both */
+  categoryId?: number | null
   startedAt: string
   endedAt: string
   note?: string
+  /** Override the item's work type for this entry */
+  workTypeId?: number | null
 }
 
 export interface UpdateTimeEntryInput {
-  taskId?: number
+  /** null = no item (only when the entry has a category) */
+  taskId?: number | null
+  /** null = no category (only when the entry has an item) */
+  categoryId?: number | null
   startedAt?: string
   /** Can't be set to null (that would start a second running timer) */
   endedAt?: string
   note?: string
+  /** null = use the item's work type again */
+  workTypeId?: number | null
 }
 
 export interface TimeEntryFilter {
   /** Entries on this item and everything under it */
   underId?: number
-  /** Only entries on exactly this item */
+  /** Only entries on exactly this item (or on a category linked to it) */
   taskId?: number
+  /** Only entries of this time category */
+  categoryId?: number
   /** Local dates (YYYY-MM-DD), inclusive, by start time */
   from?: string
   to?: string
+  /** Only entries whose effective work type is this one (null = entries with no work type) */
+  workTypeId?: number | null
   limit?: number
 }
 
@@ -758,6 +819,8 @@ export interface TimeReportQuery {
   to: string
   /** Only this project (and its items); imported entries kept as imported are left out */
   projectId?: number | null
+  /** Only entries whose effective work type is this one (null = no work type; omit for all) */
+  workTypeId?: number | null
   groupBy?: TimeGroupBy
 }
 
@@ -793,6 +856,8 @@ export interface TimeReport {
   buckets: TimeBucket[]
   /** project › milestone › task … in tree order, then imported groups */
   rows: TimeReportRow[]
+  /** Per effective work type, most first ("No work type" = workTypeId null) */
+  byWorkType: WorkTypeTotal[]
 }
 
 /** Time tracked this week (Monday to today) — for the Today screen and Claude. */
@@ -803,16 +868,76 @@ export interface WeekTime {
   todaySeconds: number
   /** Per project (or Clockify project when kept as imported), most first */
   byProject: { projectId: number | null; title: string; seconds: number }[]
+  /** Per effective work type, most first */
+  byWorkType: WorkTypeTotal[]
+}
+
+// ---- Work types (Clockify-style tags for the kind of work) ----
+
+/** Seeded by migration 15; the list is editable afterwards. */
+export const DEFAULT_WORK_TYPES: readonly { name: string; color: string }[] = [
+  { name: 'Video editing', color: '#e5484d' },
+  { name: 'Website development', color: '#3e8ef7' },
+  { name: 'Game development', color: '#46a758' },
+  { name: 'Writing', color: '#f5a524' },
+  { name: 'Art/AI generation', color: '#a35bd6' },
+  { name: 'Admin', color: '#8b8d98' },
+  { name: 'Planning', color: '#12a594' }
+]
+
+/** Label for time with no work type anywhere up its tree. */
+export const NO_WORK_TYPE = 'No work type'
+
+export interface WorkType {
+  id: number
+  name: string
+  /** CSS colour (#rrggbb) for charts */
+  color: string
+  sortOrder: number
+}
+
+export interface WorkTypeRef {
+  id: number
+  name: string
+  color: string
+}
+
+export interface WorkTypeInput {
+  name?: string
+  color?: string
+}
+
+export interface WorkTypeTotal {
+  /** null = no work type */
+  workTypeId: number | null
+  name: string
+  color: string
+  seconds: number
+}
+
+/** Weekly timesheet: days (Monday–Sunday) × projects. */
+export interface Timesheet {
+  weekStart: string
+  /** Seven local dates, Monday first */
+  days: string[]
+  /** Most time first; imported/deleted time grouped like the reports ("Clockify: …", "(deleted item)") */
+  rows: { projectId: number | null; title: string; seconds: number[]; totalSeconds: number }[]
+  dayTotals: number[]
+  totalSeconds: number
 }
 
 /** One Clockify project found in an export, for the mapping screen. */
 export interface ClockifyProjectSummary {
+  /** Mapping key: categoryKey(client, name) */
+  key: string
   name: string
   client: string
   entryCount: number
   seconds: number
-  /** A Forge Desk project with the same title, if any */
+  /** The item its time category is already linked to, else a Forge Desk project with the same title */
   suggestedProjectId: number | null
+  /** The existing time category for this client › project (null = created by the import) */
+  categoryId: number | null
 }
 
 export interface ClockifyPreview {
@@ -829,8 +954,16 @@ export interface ClockifyPreview {
   alreadyImported: number
 }
 
-/** Clockify project name → Forge Desk project id, or null to keep it as imported. */
+/**
+ * categoryKey(client, project) → the Forge Desk item to link that Clockify project's category to
+ * (any timer level), or null to keep it unlinked. Keys left out keep the category's current link.
+ */
 export type ClockifyMapping = Record<string, number | null>
+
+/** Mapping / identity key of a client › project category (case-insensitive). */
+export function categoryKey(client: string, name: string): string {
+  return `${client.trim().toLowerCase()} › ${name.trim().toLowerCase()}`
+}
 
 export interface ClockifyImportResult {
   imported: number
@@ -839,6 +972,123 @@ export interface ClockifyImportResult {
   /** Matched to a milestone/task under the mapped project by the Clockify task name */
   matchedItems: number
   keptAsImported: number
+}
+
+// ---- Time categories (Clockify client › project) and lifetime totals (Forge #182) ----
+
+export const TIME_CATEGORY_SOURCES = ['clockify', 'manual'] as const
+export type TimeCategorySource = (typeof TIME_CATEGORY_SOURCES)[number]
+
+/** Longest client / category name. */
+export const TIME_CATEGORY_NAME_MAX = 120
+
+export interface TimeCategoryRef {
+  id: number
+  /** Clockify client (the umbrella: Big Picture, Together Forge, …); '' = none */
+  client: string
+  /** Clockify project (a piece of work, e.g. a video) */
+  name: string
+  /** Forge Desk item this category is linked to (its time rolls up there); null = unlinked */
+  taskId: number | null
+  source: TimeCategorySource
+  /** How reports show it when unlinked: "Clockify: <name>" for imported ones, else "client › name" */
+  label: string
+}
+
+export interface TimeCategory extends TimeCategoryRef {
+  entryCount: number
+  seconds: number
+  /** First / last entry start (ISO), null when it has no entries */
+  firstAt: string | null
+  lastAt: string | null
+  /** The linked item's title and path (project first, below the vision) */
+  linkedTitle: string | null
+  linkedPath: string[]
+  /** For unlinked categories: an item whose title matches the name (projects first), if any */
+  suggestedTaskId: number | null
+  createdAt: string
+}
+
+export interface TimeCategoryInput {
+  client?: string
+  name?: string
+  /** null = unlink */
+  taskId?: number | null
+}
+
+/** Start a timer like Clockify: a description plus an item, a category, or a client › project by name. */
+export interface TimerStartInput {
+  taskId?: number | null
+  categoryId?: number | null
+  /** With `project`: find or create that client › project category */
+  client?: string
+  project?: string
+  /** The description ("Reviewing new Forge Desk features") */
+  note?: string
+  workTypeId?: number | null
+}
+
+/** One item in the lifetime tree (vision › project › milestone). */
+export interface LifetimeNode {
+  taskId: number
+  title: string
+  level: Level
+  /** All time on this item and everything under it, ever */
+  seconds: number
+  entryCount: number
+  firstAt: string | null
+  /** Children with time, most first (visions: projects; projects: milestones; milestones: none) */
+  children: LifetimeNode[]
+  /** Per effective work type, most first */
+  byWorkType: WorkTypeTotal[]
+}
+
+export interface LifetimeClient {
+  /** '' = no client */
+  client: string
+  seconds: number
+  entryCount: number
+  projects: { categoryId: number; name: string; taskId: number | null; seconds: number; entryCount: number }[]
+}
+
+/** Lifetime totals: every vision › project › milestone and every Clockify client › project. */
+export interface LifetimeTime {
+  totalSeconds: number
+  entryCount: number
+  firstAt: string | null
+  visions: LifetimeNode[]
+  clients: LifetimeClient[]
+  /** Time on no item: unlinked categories and deleted items, by label */
+  unlinked: { title: string; seconds: number }[]
+  byWorkType: WorkTypeTotal[]
+}
+
+/** Hour marks that make a lifetime card "level up". */
+export const LIFETIME_MARKS_HOURS: readonly number[] = [1, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000]
+
+/** The last hour mark reached, the next one, and progress towards it (0..1). */
+export function lifetimeMark(seconds: number): { reached: number | null; next: number | null; progress: number } {
+  const hours = Math.max(0, seconds) / 3600
+  let reached: number | null = null
+  let next: number | null = null
+  for (const m of LIFETIME_MARKS_HOURS) {
+    if (hours >= m) reached = m
+    else {
+      next = m
+      break
+    }
+  }
+  if (next === null) return { reached, next, progress: 1 }
+  const base = reached ?? 0
+  return { reached, next, progress: Math.min(1, (hours - base) / (next - base)) }
+}
+
+/** "132h" for big totals (lifetime cards), "12.5h" from 10h, else formatDuration. */
+export function formatHours(seconds: number): string {
+  const h = Math.max(0, seconds) / 3600
+  if (h >= 100) return `${Math.round(h)}h`
+  if (h >= 10) return `${Math.round(h * 10) / 10}h`
+  return formatDuration(seconds)
 }
 
 /** "1h 05m", "25m", "40s" */

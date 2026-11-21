@@ -50,6 +50,7 @@ interface TaskRow {
   repo_path: string | null
   daily_minimum: number | null
   finish_by: string | null
+  work_type_id: number | null
   sort_order: number
   created_at: string
   updated_at: string
@@ -93,6 +94,7 @@ function toTask(r: TaskRow): Task {
     repoPath: r.repo_path ?? null,
     dailyMinimum: r.daily_minimum ?? null,
     finishBy: r.finish_by ?? null,
+    workTypeId: r.work_type_id ?? null,
     sortOrder: r.sort_order,
     createdAt: r.created_at,
     updatedAt: r.updated_at,
@@ -114,6 +116,8 @@ const PRIORITY_RANK: Record<Priority, number> = { urgent: 0, high: 1, medium: 2,
 export const QUEUE_STALE_SECONDS = 150
 /** While on a task the runner can't heartbeat (a subagent is working), so allow much longer. */
 export const QUEUE_STALE_RUNNING_SECONDS = 4 * 3600
+/** queue_state.stopped_reason when a session ends at its time limit (the only end that shuts down). */
+export const QUEUE_TIME_LIMIT_REASON = 'time limit reached'
 
 interface QueueRow {
   id: number
@@ -125,6 +129,9 @@ interface QueueRow {
   heartbeat_at: string | null
   stopped_reason: string | null
   blocked_streak: number
+  shutdown_when_done: number
+  shutdown_at: string | null
+  last_task_id: number | null
   updated_at: string | null
 }
 
@@ -240,7 +247,7 @@ export class TaskRepository {
     const { rootId, view = 'all', assignee } = opts
     const nodes = new Map<number, TaskNode>()
     for (const t of this.listTasks()) {
-      nodes.set(t.id, { ...t, children: [], progress: 0, leafCount: 0, leafDone: 0, trackedSeconds: 0 })
+      nodes.set(t.id, { ...t, children: [], progress: 0, leafCount: 0, leafDone: 0, trackedSeconds: 0, ownTrackedSeconds: 0 })
     }
     const roots: TaskNode[] = []
     for (const n of nodes.values()) {
@@ -400,7 +407,7 @@ export class TaskRepository {
       if (node.recurrence) return
       if (node !== goal) covered.add(node.id)
       if (node.children.length === 0) {
-        const { children: _c, progress: _p, leafCount: _l, leafDone: _d, isContext: _x, completions: _y, trackedSeconds: _s, ...task } = node
+        const { children: _c, progress: _p, leafCount: _l, leafDone: _d, isContext: _x, completions: _y, trackedSeconds: _s, ownTrackedSeconds: _o, ...task } = node
         leaves.push({ ...task, path })
         covered.add(node.id)
         return
@@ -443,7 +450,7 @@ export class TaskRepository {
       requiredPace = days > 0 ? Math.ceil((remaining + doneToday) / days) : null
     }
 
-    const { children: _c, progress: _p, leafCount: _l, leafDone: _d, isContext: _x, completions: _y, trackedSeconds: _s, ...goalTask } = goal
+    const { children: _c, progress: _p, leafCount: _l, leafDone: _d, isContext: _x, completions: _y, trackedSeconds: _s, ownTrackedSeconds: _o, ...goalTask } = goal
     return {
       goal: withPath(goalTask),
       dailyMinimum: n,
@@ -491,6 +498,7 @@ export class TaskRepository {
     const dailyMinimum = input.dailyMinimum ?? null
     const finishBy = input.finishBy || null
     validateGoal(level, dailyMinimum, finishBy)
+    const workTypeId = this.checkWorkType(level, input.workTypeId)
     let deadline = input.deadline ?? null
     if (recurrence && !deadline) deadline = firstOccurrence(recurrence, toLocalDateString())
 
@@ -502,9 +510,9 @@ export class TaskRepository {
       const result = this.db
         .prepare(
           `INSERT INTO tasks (parent_id, level, title, description, status, deadline, priority,
-                              recurrence, assignee, repo_path, daily_minimum, finish_by, sort_order,
-                              created_at, updated_at, completed_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+                              recurrence, assignee, repo_path, daily_minimum, finish_by, work_type_id,
+                              sort_order, created_at, updated_at, completed_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
         .run(
           parentId,
@@ -519,6 +527,7 @@ export class TaskRepository {
           repoPath,
           dailyMinimum,
           finishBy,
+          workTypeId,
           next.n,
           now,
           now,
@@ -587,6 +596,13 @@ export class TaskRepository {
         params.push(finishBy)
       }
     }
+    if (patch.workTypeId !== undefined) {
+      const workTypeId = this.checkWorkType(current.level, patch.workTypeId)
+      if (workTypeId !== current.workTypeId) {
+        sets.push('work_type_id = ?')
+        params.push(workTypeId)
+      }
+    }
     let deadline = patch.deadline !== undefined ? patch.deadline || null : current.deadline
     if (patch.recurrence !== undefined) {
       sets.push('recurrence = ?')
@@ -610,6 +626,7 @@ export class TaskRepository {
     return this.tx(() => {
       this.db.prepare(`UPDATE tasks SET ${sets.join(', ')} WHERE id = ?`).run(...params)
       if (reopening) this.reopenDoneAncestors(id, now)
+      if (patch.status === 'done') this.pruneUpNext()
       return this.requireTask(id)
     })
   }
@@ -646,6 +663,8 @@ export class TaskRepository {
              WHERE id IN sub AND status = 'done'`
           )
           .run(id, now)
+        // Up Next: this occurrence is done, so it leaves the list (the next item becomes Now).
+        this.db.prepare('DELETE FROM up_next WHERE task_id = ?').run(id)
         return this.requireTask(id)
       })
     }
@@ -668,6 +687,7 @@ export class TaskRepository {
           )
           .run(now, now, id)
       }
+      this.pruneUpNext()
     })
     return this.requireTask(id)
   }
@@ -725,7 +745,10 @@ export class TaskRepository {
       heartbeatAgeSeconds: age,
       alive: r.status !== 'stopped' && age !== null && age <= limit,
       stoppedReason: r.stopped_reason,
-      blockedStreak: r.blocked_streak
+      blockedStreak: r.blocked_streak,
+      shutdownWhenDone: r.shutdown_when_done === 1,
+      shutdownAt: r.shutdown_at,
+      lastTaskId: r.last_task_id
     }
   }
 
@@ -733,7 +756,7 @@ export class TaskRepository {
    * Start a queue session for `hours` (0 < hours <= QUEUE_MAX_HOURS = 16). Refuses if another runner is alive,
    * unless `force` (e.g. the previous session crashed but its heartbeat is still recent).
    */
-  queueStart(hours: number, opts: { force?: boolean; now?: Date } = {}): QueueStatus {
+  queueStart(hours: number, opts: { force?: boolean; shutdownWhenDone?: boolean; now?: Date } = {}): QueueStatus {
     if (!(hours > 0 && hours <= QUEUE_MAX_HOURS)) {
       throw new TaskError(`Queue hours must be more than 0 and at most ${QUEUE_MAX_HOURS}`)
     }
@@ -748,7 +771,8 @@ export class TaskRepository {
     const ends = new Date(now.getTime() + hours * 3_600_000).toISOString()
     this.updateQueue({
       status: 'idle', paused: 0, current_task_id: null, started_at: now.toISOString(), ends_at: ends,
-      heartbeat_at: now.toISOString(), stopped_reason: null, blocked_streak: 0
+      heartbeat_at: now.toISOString(), stopped_reason: null, blocked_streak: 0,
+      shutdown_when_done: opts.shutdownWhenDone ? 1 : 0, shutdown_at: null, last_task_id: null
     })
     return this.getQueueStatus(now)
   }
@@ -778,7 +802,9 @@ export class TaskRepository {
     const r = this.queueRow()
     const streak = task.status === 'blocked' ? r.blocked_streak + 1 : 0
     const status: QueueStatusValue = r.status === 'stopped' ? 'stopped' : r.paused ? 'paused' : 'idle'
-    this.updateQueue({ status, current_task_id: null, blocked_streak: streak, heartbeat_at: now.toISOString() })
+    this.updateQueue({
+      status, current_task_id: null, last_task_id: taskId, blocked_streak: streak, heartbeat_at: now.toISOString()
+    })
     return { taskStatus: task.status, queue: this.getQueueStatus(now) }
   }
 
@@ -797,6 +823,50 @@ export class TaskRepository {
     if (status === 'idle' && paused) status = 'paused'
     else if (status === 'paused' && !paused) status = 'idle'
     this.updateQueue({ paused: paused ? 1 : 0, status })
+    return this.getQueueStatus(now)
+  }
+
+  /**
+   * Switch "shut down the PC when done" on or off for the current session (MCP
+   * set_queue_shutdown_when_done, the app's queue badge). Only while a session is going: a stopped
+   * runner has nothing left to finish (start one with `/work-queue <hours> shutdown`), and once the
+   * shutdown is scheduled it can only be cancelled on the PC itself (`shutdown /a`).
+   */
+  setQueueShutdownWhenDone(on: boolean, now: Date = new Date()): QueueStatus {
+    const r = this.queueRow()
+    if (r.status === 'stopped') {
+      throw new TaskError(
+        'The work queue is stopped, so there is no run to finish. Start it with "/work-queue <hours> shutdown" in Claude Code.'
+      )
+    }
+    this.updateQueue({ shutdown_when_done: on ? 1 : 0 })
+    return this.getQueueStatus(now)
+  }
+
+  /**
+   * Should the runner schedule the shutdown now? Only when the switch is on, the session has
+   * stopped because its time limit was reached, no task is running, and it isn't scheduled yet.
+   * Stopping for any other reason (Matt, 3 blocked in a row, a denied permission) never shuts down.
+   */
+  queueShutdownDue(): boolean {
+    const r = this.queueRow()
+    return (
+      r.shutdown_when_done === 1 &&
+      r.status === 'stopped' &&
+      r.stopped_reason === QUEUE_TIME_LIMIT_REASON &&
+      r.current_task_id == null &&
+      r.shutdown_at == null
+    )
+  }
+
+  /**
+   * Record a scheduled shutdown at `at`: in the queue status, and as a note on the session's last
+   * task (`note` is its text; nothing is noted if the session handled no task).
+   */
+  queueShutdownScheduled(at: Date, note: string, now: Date = new Date()): QueueStatus {
+    const r = this.queueRow()
+    this.updateQueue({ shutdown_at: at.toISOString() })
+    if (r.last_task_id != null && this.getTask(r.last_task_id)) this.addNote(r.last_task_id, note, 'claude-code')
     return this.getQueueStatus(now)
   }
 
@@ -863,6 +933,19 @@ export class TaskRepository {
 
   // ---------- helpers ----------
 
+  /**
+   * Up Next auto-advance (Forge #176): done items leave the Up Next list, so the next one becomes
+   * Now. Called inside the completing transaction. List rules are in UpNextRepository.
+   */
+  private pruneUpNext(): void {
+    this.db.exec("DELETE FROM up_next WHERE task_id IN (SELECT id FROM tasks WHERE status = 'done')")
+    const ids = (this.db.prepare('SELECT task_id FROM up_next ORDER BY position, added_at').all() as { task_id: number }[]).map(
+      (r) => r.task_id
+    )
+    const upd = this.db.prepare('UPDATE up_next SET position = ? WHERE task_id = ?')
+    ids.forEach((tid, i) => upd.run(i, tid))
+  }
+
   private reopenDoneAncestors(id: number, now: string): void {
     this.db
       .prepare(
@@ -881,6 +964,16 @@ export class TaskRepository {
    * null to clear). Only projects have one, and two projects can't claim the same repo —
    * /next-task must resolve a repo to exactly one project.
    */
+  /** A work type id for an item: must exist; visions have none (null = inherit). */
+  private checkWorkType(level: Level, value: number | null | undefined): number | null {
+    if (value === undefined || value === null) return null
+    if (level === 'vision') throw new TaskError('A vision has no work type; set it on its projects')
+    if (!Number.isInteger(value) || !this.db.prepare('SELECT 1 FROM work_types WHERE id = ?').get(value)) {
+      throw new TaskError(`Work type ${value} not found`)
+    }
+    return value
+  }
+
   private checkRepoPath(level: Level, value: string | null | undefined, selfId?: number): string | null {
     const repoPath = value?.trim() || null
     if (repoPath === null) return null
@@ -930,7 +1023,8 @@ function prune(
 
 /** trackedSeconds = time logged on the item plus everything under it. */
 function computeTracked(n: TaskNode, own: Map<number, number>): number {
-  let sum = own.get(n.id) ?? 0
+  n.ownTrackedSeconds = own.get(n.id) ?? 0
+  let sum = n.ownTrackedSeconds
   for (const c of n.children) sum += computeTracked(c, own)
   n.trackedSeconds = sum
   return sum

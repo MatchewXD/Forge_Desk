@@ -22,6 +22,7 @@ const api: ForgeApi = {
   deleteTask: (id) => call(CHANNELS.deleteTask, id),
   dbPath: () => call(CHANNELS.dbPath),
   getQueueStatus: () => call(CHANNELS.getQueueStatus),
+  setQueueShutdownWhenDone: (on) => call(CHANNELS.setQueueShutdownWhenDone, on),
   getWebsiteConfig: () => call(CHANNELS.getWebsiteConfig),
   saveWebsiteConfig: (config) => call(CHANNELS.saveWebsiteConfig, config),
   getWebsiteTaskboard: (refresh) => call(CHANNELS.getWebsiteTaskboard, refresh),
@@ -59,6 +60,25 @@ const api: ForgeApi = {
   createCountdown: (input) => call(CHANNELS.createCountdown, input),
   updateCountdown: (id, patch) => call(CHANNELS.updateCountdown, id, patch),
   deleteCountdown: (id) => call(CHANNELS.deleteCountdown, id),
+  upNext: {
+    get: () => call(CHANNELS.upNextGet),
+    set: (ids) => call(CHANNELS.upNextSet, ids),
+    add: (id, position) => call(CHANNELS.upNextAdd, id, position),
+    remove: (id) => call(CHANNELS.upNextRemove, id),
+    suggestions: (today) => call(CHANNELS.upNextSuggestions, today)
+  },
+  now: {
+    get: () => call(CHANNELS.nowGet),
+    start: () => call(CHANNELS.nowStart),
+    complete: (cascade) => call(CHANNELS.nowComplete, cascade),
+    skip: () => call(CHANNELS.nowSkip),
+    back: () => call(CHANNELS.nowBack),
+    pause: () => call(CHANNELS.nowPause),
+    resume: () => call(CHANNELS.nowResume),
+    stop: () => call(CHANNELS.nowStop),
+    dismissSummary: () => call(CHANNELS.nowDismissSummary),
+    setAutoTimer: (on) => call(CHANNELS.nowSetAutoTimer, on)
+  },
   setWatchChannelMode: (channelId, mode) => call(CHANNELS.setWatchChannelMode, channelId, mode),
   getWatchSummarizer: () => call(CHANNELS.getWatchSummarizer),
   setAnthropicKey: (key) => call(CHANNELS.setAnthropicKey, key),
@@ -183,7 +203,34 @@ const api: ForgeApi = {
     week: (today) => call(CHANNELS.timeWeek, today),
     exportCsv: (query) => call(CHANNELS.timeExportCsv, query),
     pickClockifyFile: () => call(CHANNELS.timePickClockify),
-    importClockify: (mapping) => call(CHANNELS.timeImportClockify, mapping)
+    importClockify: (mapping) => call(CHANNELS.timeImportClockify, mapping),
+    timesheet: (date, workTypeId) => call(CHANNELS.timeTimesheet, date, workTypeId),
+    workTypes: () => call(CHANNELS.timeWorkTypes),
+    createWorkType: (input) => call(CHANNELS.timeCreateWorkType, input),
+    updateWorkType: (id, patch) => call(CHANNELS.timeUpdateWorkType, id, patch),
+    deleteWorkType: (id) => call(CHANNELS.timeDeleteWorkType, id),
+    moveWorkType: (id, index) => call(CHANNELS.timeMoveWorkType, id, index),
+    startFree: (input) => call(CHANNELS.timeStartFree, input),
+    categories: () => call(CHANNELS.timeCategories),
+    createCategory: (input) => call(CHANNELS.timeCreateCategory, input),
+    updateCategory: (id, patch) => call(CHANNELS.timeUpdateCategory, id, patch),
+    deleteCategory: (id) => call(CHANNELS.timeDeleteCategory, id),
+    lifetime: () => call(CHANNELS.timeLifetime),
+    clockifyKeyStatus: () => call(CHANNELS.timeClockifyKeyStatus),
+    setClockifyKey: (key) => call(CHANNELS.timeSetClockifyKey, key),
+    removeClockifyKey: () => call(CHANNELS.timeRemoveClockifyKey),
+    fetchClockifyApi: () => call(CHANNELS.timeFetchClockifyApi)
+  },
+  videos: {
+    list: (query) => call(CHANNELS.videosList, query),
+    add: (inputs, link) => call(CHANNELS.videosAdd, inputs, link),
+    update: (id, patch) => call(CHANNELS.videosUpdate, id, patch),
+    remove: (id) => call(CHANNELS.videosRemove, id),
+    history: (id) => call(CHANNELS.videosHistory, id),
+    refresh: (force) => call(CHANNELS.videosRefresh, force),
+    keyStatus: () => call(CHANNELS.videosKeyStatus),
+    setKey: (key) => call(CHANNELS.videosSetKey, key),
+    removeKey: () => call(CHANNELS.videosRemoveKey)
   }
 }
 

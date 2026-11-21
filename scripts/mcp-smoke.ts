@@ -10,7 +10,7 @@ import { join, resolve } from 'node:path'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { addDays, toLocalDateString } from '../src/shared/db/dates.ts'
-import { WatchRepository, openDatabase } from '../src/shared/db/index.ts'
+import { TaskRepository, VideoRepository, WatchRepository, openDatabase } from '../src/shared/db/index.ts'
 import { CalendarService } from '../src/shared/calendar/index.ts'
 import { DpapiCredentialStore } from '../src/shared/email/index.ts'
 import { startMockImap } from './imap-mock.ts'
@@ -103,16 +103,21 @@ try {
   assert.deepEqual(tools, [
     'add_idea',
     'add_note',
+    'add_to_up_next',
+    'complete_current',
     'complete_task',
     'create_task',
     'get_brief',
     'get_calendar_events',
     'get_countdowns',
     'get_email',
+    'get_lifetime_time',
     'get_queue_status',
     'get_task',
     'get_time_report',
     'get_today',
+    'get_up_next',
+    'get_video_stats',
     'get_watch_list',
     'get_website_taskboard',
     'get_weekly_recap',
@@ -120,16 +125,22 @@ try {
     'list_ideas',
     'list_notes',
     'list_tasks',
+    'list_time_categories',
+    'list_work_types',
     'mark_watched',
     'move_task',
+    'remove_from_up_next',
     'search_assets',
     'set_countdown',
     'set_queue_paused',
+    'set_queue_shutdown_when_done',
+    'set_up_next',
     'start_timer',
     'stop_timer',
     'update_asset',
     'update_idea',
-    'update_task'
+    'update_task',
+    'update_time_category'
   ])
 
   const today = toLocalDateString()
@@ -268,6 +279,23 @@ try {
   assert.equal(qs.paused, true)
   assert.equal(qs.status, 'stopped') // pausing can't start a stopped runner
   assert.equal((await call('set_queue_paused', { paused: false })).paused, false)
+  // "shut down when done": off by default, refused while stopped, switchable during a run
+  assert.deepEqual([qs.shutdownWhenDone, qs.shutdownAt], [false, null])
+  await assert.rejects(call('set_queue_shutdown_when_done', { on: true }), /work queue is stopped/)
+  {
+    const qdb = openDatabase(join(dir, 'test.db'))
+    new TaskRepository(qdb).queueStart(1) // what `queue.ts start` does
+    qdb.close()
+  }
+  qs = await call('set_queue_shutdown_when_done', { on: true })
+  assert.deepEqual([qs.status, qs.shutdownWhenDone, qs.shutdownAt], ['idle', true, null])
+  assert.equal((await call('get_queue_status')).shutdownWhenDone, true)
+  assert.equal((await call('set_queue_shutdown_when_done', { on: false })).shutdownWhenDone, false)
+  {
+    const qdb = openDatabase(join(dir, 'test.db'))
+    new TaskRepository(qdb).queueStop('stopped by the test')
+    qdb.close()
+  }
 
   // AI asset library
   let found2 = await call('search_assets', {})
@@ -407,6 +435,42 @@ try {
   await call('set_countdown', { id: cdown.id, delete: true })
   assert.deepEqual(await call('get_countdowns'), [])
 
+  // Up Next (Forge #176): get / set / add / remove, suggestions, auto-advance on complete_task
+  {
+    const a = await call('create_task', { title: 'UN a', parent_id: ms1.id })
+    const b = await call('create_task', { title: 'UN b', parent_id: ms1.id, status: 'in_progress' })
+    const c = await call('create_task', { title: 'UN c', parent_id: ms1.id })
+    assert.deepEqual(await call('get_up_next'), { now: null, next: null, remaining: 0, session: null, lastSessionSummary: null, autoTimer: true, items: [] })
+    let un = await call('set_up_next', { ids: [a.id, c.id] })
+    assert.deepEqual(un.items.map((i: any) => i.id), [a.id, c.id])
+    assert.equal(un.now.id, a.id)
+    assert.deepEqual(un.items[0].path, ['Vision', 'Project', 'M1'])
+    un = await call('add_to_up_next', { id: b.id, position: 0 })
+    assert.deepEqual(un.items.map((i: any) => i.id), [b.id, a.id, c.id])
+    un = await call('add_to_up_next', { id: b.id }) // already there: moves to the end
+    assert.deepEqual(un.items.map((i: any) => i.id), [a.id, c.id, b.id])
+    un = await call('remove_from_up_next', { id: c.id })
+    assert.deepEqual(un.items.map((i: any) => i.position), [0, 1])
+    await assert.rejects(call('set_up_next', { ids: [a.id, a.id] }), /twice/)
+    await assert.rejects(call('add_to_up_next', { id: 9999 }), /not found/)
+    const withSug = await call('get_up_next', { include_suggestions: true })
+    assert.ok(withSug.suggestions.every((s: any) => s.id !== a.id && s.id !== b.id), 'items already in the list are not suggested')
+    await call('complete_task', { id: a.id })
+    un = await call('get_up_next')
+    assert.equal(un.now.id, b.id, 'completing Now makes the next one Now')
+    await assert.rejects(call('add_to_up_next', { id: a.id }), /already done/)
+    // Now page (Forge #181): complete_current = Done → Next in one step
+    un = await call('set_up_next', { ids: [b.id, c.id] })
+    assert.deepEqual([un.now.id, un.next.id, un.remaining, un.session], [b.id, c.id, 2, null])
+    let cur = await call('complete_current')
+    assert.deepEqual([cur.completed.id, cur.completed.status], [b.id, 'done'])
+    assert.deepEqual([cur.now.id, cur.next, cur.remaining], [c.id, null, 1])
+    cur = await call('complete_current')
+    assert.deepEqual([cur.now, cur.remaining], [null, 0])
+    await assert.rejects(call('complete_current'), /Nothing is planned/)
+    await call('set_up_next', { ids: [] })
+  }
+
   // Idea Vault: add_idea lands in the Inbox, authored by this server's agent
   const idea = await call('add_idea', { title: 'Grappling hook', body: 'Swing **between** roofs', tags: ['Mechanic'] })
   assert.deepEqual([idea.inbox, idea.status, idea.addedBy, idea.tags], [true, 'raw', 'claude-code', ['mechanic']])
@@ -435,6 +499,7 @@ try {
     assert.equal(started.entry.note, 'from chat')
     assert.equal((await call('stop_timer', { peek: true })).running.entry.id, started.entry.id)
     await assert.rejects(call('start_timer', { task_id: vision.id }), /can't be tracked on a vision/)
+    await assert.rejects(call('start_timer', { note: 'only words' }), /Pick an item or a client\/project/)
     const stopped = await call('stop_timer')
     assert.equal(stopped.stopped.id, started.entry.id)
     assert.ok(stopped.stopped.endedAt)
@@ -456,6 +521,79 @@ try {
     assert.equal(recapTime.projects.length, 1)
     assert.equal(recapTime.projects[0].milestones[0].milestoneId, ms1.id)
     assert.equal(typeof recapTime.projects[0].milestones[0].seconds, 'number')
+
+    // Work types (Forge #178): the project's is the default, an item or a timer can override it
+    const { workTypes } = await call('list_work_types')
+    assert.equal(workTypes.length, 7)
+    const video = workTypes.find((w: any) => w.name === 'Video editing')
+    const web = workTypes.find((w: any) => w.name === 'Website development')
+    assert.equal((await call('update_task', { id: project.id, work_type_id: video.id })).workTypeId, video.id)
+    await assert.rejects(call('update_task', { id: vision.id, work_type_id: video.id }), /vision has no work type/)
+    await assert.rejects(call('update_task', { id: project.id, work_type_id: 9999 }), /Work type 9999 not found/)
+    const webTask = await call('create_task', { title: 'Site', parent_id: ms1.id, level: 'task', work_type_id: web.id })
+    assert.equal(webTask.workTypeId, web.id)
+    await call('start_timer', { task_id: timed.id, work_type_id: web.id })
+    await call('stop_timer')
+    const typed = await call('get_time_report', { include_entries: true })
+    assert.deepEqual(
+      typed.byWorkType.map((t: any) => [t.name, typeof t.duration]).sort(),
+      [['Video editing', 'string'], ['Website development', 'string']]
+    )
+    assert.equal(typed.entries.find((e: any) => e.id === started.entry.id).workType.name, 'Video editing')
+    // Free-text timer on a client › project (Forge #182), then link the category to an item.
+    const free = await call('start_timer', { client: 'Together Forge', project: 'Reviews', note: 'Reviewing new Forge Desk features' })
+    assert.equal(free.entry.category.label, 'Together Forge › Reviews')
+    assert.equal(free.entry.itemId, null)
+    await call('stop_timer')
+    const { categories } = await call('list_time_categories', { unlinked_only: true })
+    const reviews = categories.find((c: any) => c.name === 'Reviews')
+    assert.equal(reviews.entryCount, 1)
+    assert.equal(typeof reviews.duration, 'string')
+    const linkedCat = await call('update_time_category', { id: reviews.id, task_id: timed.id })
+    assert.equal(linkedCat.linkedTitle, 'Timed')
+    await assert.rejects(call('update_time_category', { id: reviews.id, task_id: vision.id }), /can't be tracked on a vision/)
+    assert.equal((await call('list_time_categories', { unlinked_only: true })).categories.length, 0)
+    const life = await call('get_lifetime_time')
+    assert.equal(typeof life.total, 'string')
+    assert.equal(life.clients[0].client, 'Together Forge')
+    assert.equal(life.visions[0].taskId, vision.id)
+    assert.equal(typeof life.visions[0].mark.progress, 'number')
+    assert.equal(life.visions[0].children[0].taskId, project.id)
+    const grouped = await call('get_time_report', { group_by: 'work_type' })
+    assert.equal(grouped.groupBy, 'work_type')
+    assert.equal(grouped.buckets, undefined)
+    assert.deepEqual(grouped.groups.map((g: any) => g.projects.map((p: any) => p.projectId)), [[project.id], [project.id]])
+    const onlyWeb = await call('get_time_report', { work_type_id: web.id, include_entries: true })
+    assert.equal(onlyWeb.entryCount, 1)
+    assert.equal(onlyWeb.entries[0].workType.id, web.id)
+    assert.equal((await call('get_time_report', { work_type_id: null })).entryCount, 0)
+
+    // Video Stats (Forge #180): the app stores videos + stats; the MCP tool reads them.
+    {
+      const app = openDatabase(join(dir, 'test.db'))
+      const vr = new VideoRepository(app)
+      const [video] = vr.add(['https://youtu.be/aaaaaaaaaa1'], { categoryId: reviews.id }).added
+      vr.applyStats({
+        videos: [{ videoId: 'aaaaaaaaaa1', title: 'Reviews video', channelId: 'UC1', channelTitle: 'MatchewXD Game Guides', thumbnailUrl: null, publishedAt: '2026-11-01T00:00:00.000Z', durationSeconds: 600, views: 5000, likes: 100, comments: 7 }],
+        missing: []
+      })
+      vr.update(video.id, { concept: 'Tier list' })
+      app.close()
+      const stats = await call('get_video_stats')
+      assert.equal(stats.videos.length, 1)
+      assert.equal(stats.videos[0].title, 'Reviews video')
+      assert.equal(stats.videos[0].concept, 'Tier list')
+      assert.equal(stats.videos[0].group, 'Together Forge', "the linked category's client")
+      assert.equal(stats.videos[0].categoryLabel, 'Together Forge › Reviews')
+      assert.equal(typeof stats.videos[0].hoursText, 'string')
+      assert.equal(typeof stats.summary.correlation, 'string')
+      assert.equal(stats.videos[0].history, undefined)
+      const one = await call('get_video_stats', { video_id: video.id })
+      assert.equal(one.history.length, 1)
+      assert.equal(one.history[0].views, 5000)
+      assert.equal((await call('get_video_stats', { group: 'Nobody' })).videos.length, 0)
+      await assert.rejects(call('get_video_stats', { video_id: 99999 }), /not found/)
+    }
   }
   // Summarize channels: summaries come with get_watch_list in short form (Read list = toRead).
   {

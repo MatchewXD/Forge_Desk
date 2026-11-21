@@ -10,7 +10,8 @@ export {
   TaskError,
   normalizeRepoPath,
   QUEUE_STALE_SECONDS,
-  QUEUE_STALE_RUNNING_SECONDS
+  QUEUE_STALE_RUNNING_SECONDS,
+  QUEUE_TIME_LIMIT_REASON
 } from './repository.ts'
 export { AssetRepository, defaultAssetRoots, normalizeTag } from './assets.ts'
 export { scanAssetRoots, readImageSize, pathKey } from './asset-scan.ts'
@@ -69,6 +70,10 @@ export {
   type WatchSecretStore
 } from './watch-secrets.ts'
 export * from './countdown.ts'
+export * from './up-next.ts'
+export { UpNextRepository } from './up-next-repository.ts'
+export * from './now.ts'
+export { NowRepository } from './now-repository.ts'
 export { CountdownRepository } from './countdown-repository.ts'
 export { IdeaRepository, parseImageDataUrl } from './ideas.ts'
 export { parseMarkdown, parseInline, markdownToPlain, type MdBlock, type MdInline } from './markdown.ts'
@@ -84,7 +89,7 @@ export {
   type FeedVideo,
   type ChannelFeed
 } from './watch-feed.ts'
-export { TimeRepository, TimeError, trackedSecondsByTask } from './time.ts'
+export { TimeRepository, TimeError, trackedSecondsByTask, totalsByWorkType, WORK_TYPE_NAME_MAX } from './time.ts'
 export {
   parseClockifyFile,
   parseClockifyRows,
@@ -95,3 +100,25 @@ export {
   type ClockifyEntry,
   type ClockifyParseResult
 } from './clockify.ts'
+export {
+  fetchClockifyHistory,
+  checkClockifyKey,
+  verifyClockifyKey,
+  ClockifyApiError,
+  CLOCKIFY_API_BASE,
+  CLOCKIFY_CREDENTIAL_TARGET,
+  type ClockifyApiResult
+} from './clockify-api.ts'
+export * from './video-model.ts'
+export { VideoRepository, VideoError, videoTitleScore } from './videos.ts'
+export {
+  fetchYouTubeStats,
+  verifyYouTubeKey,
+  checkYouTubeKey,
+  YouTubeApiError,
+  YOUTUBE_API_BASE,
+  YOUTUBE_CREDENTIAL_TARGET,
+  type YouTubeFetch,
+  type YouTubeStatsResult,
+  type YouTubeVideoData
+} from './youtube-api.ts'

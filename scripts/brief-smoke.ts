@@ -296,7 +296,17 @@ try {
         getStatuses: () => [{ title: 'Go Public', percent: 42, complete: false, daysLeft: 10, partsDone: 1, parts: [{}, {}, {}] }] as never
       },
       time: {
-        getWeekTime: () => ({ weekStart: day, today: day, totalSeconds: 5400, todaySeconds: 1800, byProject: [{ projectId: 1, title: 'Game', seconds: 5400 }] })
+        getWeekTime: () => ({
+          weekStart: day,
+          today: day,
+          totalSeconds: 5400,
+          todaySeconds: 1800,
+          byProject: [{ projectId: 1, title: 'Game', seconds: 5400 }],
+          byWorkType: [
+            { workTypeId: 3, name: 'Video editing', color: '#e5484d', seconds: 3600 },
+            { workTypeId: null, name: 'No work type', color: '#5b5d66', seconds: 1800 }
+          ]
+        })
       },
       ideas: {
         counts: () => ({ inbox: 2 }),
@@ -315,7 +325,7 @@ try {
     assert.equal(money.sensitive, true)
     assert.equal(money.summary, '$123.45 this week · 2 to sort')
     assert.equal(card(fb, 'countdown')!.summary, 'Go Public: 42% ready · 10 days left')
-    assert.equal(card(fb, 'time')!.summary, '1h 30m this week · 30m today')
+    assert.equal(card(fb, 'time')!.summary, '1h 30m this week · 30m today. Video editing 1h 00m, No work type 30m')
     const ideaCard = card(fb, 'ideas')!
     assert.equal(ideaCard.summary, '1 new · 2 in the Inbox')
     assert.deepEqual(ideaCard.lines.map((l) => l.text), ['New idea'])
@@ -337,7 +347,7 @@ try {
           throw new Error('db gone')
         }
       },
-      time: { getWeekTime: () => ({ weekStart: day, today: day, totalSeconds: 0, todaySeconds: 0, byProject: [] }) },
+      time: { getWeekTime: () => ({ weekStart: day, today: day, totalSeconds: 0, todaySeconds: 0, byProject: [], byWorkType: [] }) },
       ideas: { counts: () => ({ inbox: 0 }), search: () => ({ ideas: [] }) }
     })
     const qb = await quietAll.getBrief({ lastSeenAt: new Date(Date.now() - HOUR).toISOString() })

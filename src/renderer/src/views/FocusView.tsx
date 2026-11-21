@@ -88,6 +88,7 @@ export function FocusView(props: { onExit: () => void }): React.JSX.Element {
         <div className="focus-center">
           {timer.entry.path.length > 0 && <p className="focus-path">{timer.entry.path.join(' › ')}</p>}
           <h1 className="focus-title">{timer.entry.title}</h1>
+          {timer.entry.note && <p className="focus-path">{timer.entry.note}</p>}
           <div className="focus-clock" aria-live="off">
             {formatClock(elapsed)}
           </div>

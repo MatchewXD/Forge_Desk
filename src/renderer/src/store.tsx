@@ -14,6 +14,7 @@ import type {
   WatchList,
   WatchVideo,
   RunningTimer,
+  TimerStartInput,
   WeekTime
 } from '@shared/db/model.ts'
 import { addDays, toLocalDateString } from '@shared/db/dates.ts'
@@ -21,6 +22,8 @@ import type { EmailList } from '@shared/email/model.ts'
 import type { ReviewItem } from '@shared/review/model.ts'
 import type { CountdownStatus, CreateCountdownInput, UpdateCountdownInput } from '@shared/db/countdown.ts'
 import { formatDuration } from '@shared/db/model.ts'
+import type { UpNextItem } from '@shared/db/up-next.ts'
+import type { NowState } from '@shared/db/now.ts'
 import type { WatchSummarizerStatus } from '../../preload/api'
 import { loadPref, longDate, savePref } from './lib'
 
@@ -47,6 +50,8 @@ export interface ForgeData {
   version: number
   /** /work-queue runner status (null until first load) */
   queue: QueueStatus | null
+  /** Switch "shut down the PC when done" for the running /work-queue session */
+  setQueueShutdownWhenDone: (on: boolean) => Promise<void>
   /** Items in Review, newest first (Review & Merge page + sidebar badge) */
   review: ReviewItem[]
   listNotes: (taskId: number) => Promise<Note[]>
@@ -106,6 +111,8 @@ export interface ForgeData {
   weekTime: WeekTime | null
   /** Start a timer on an item (stops any other running timer) */
   startTimer: (taskId: number) => Promise<void>
+  /** Free-text timer: description + item, category or client › project (Forge #182); false on error */
+  startFreeTimer: (input: TimerStartInput) => Promise<boolean>
   stopTimer: () => Promise<void>
   /** Summary queue state (null until first load) */
   summarizer: WatchSummarizerStatus | null
@@ -117,7 +124,22 @@ export interface ForgeData {
   removeAnthropicKey: () => Promise<void>
   setWatchSummarySettings: (patch: { model?: string; monthlyCapUsd?: number }) => Promise<boolean>
   retryWatchSummary: (video: WatchVideo) => Promise<void>
+  /** Up Next (Forge #176): the ordered focus list, Now first ([] until first load) */
+  upNext: UpNextItem[]
+  /** Ids in Up Next, for the add/remove toggles on rows and cards */
+  upNextIds: ReadonlySet<number>
+  /** Add an item (0 = Now; default the end). Moves it if it's already there. */
+  addToUpNext: (task: { id: number; title: string }, position?: number) => Promise<void>
+  removeFromUpNext: (task: { id: number; title: string }) => Promise<void>
+  /** Replace the order (drag reorder, planning helper) */
+  setUpNext: (ids: number[]) => Promise<void>
+  /** The Now page (Forge #181): current card, session, undo, summary (null until first load) */
+  now: NowState | null
+  /** Run a Now-page action (Done → Next, Skip, Back, Get started, …) and refresh; false if it failed */
+  nowAction: (fn: (a: ForgeApiNow) => Promise<NowState>) => Promise<boolean>
 }
+
+type ForgeApiNow = typeof window.forge.now
 
 let noticeSeq = 0
 
@@ -137,6 +159,8 @@ export function useForgeData(): ForgeData {
   const [timer, setTimer] = useState<RunningTimer | null>(null)
   const [weekTime, setWeekTime] = useState<WeekTime | null>(null)
   const [summarizer, setSummarizer] = useState<WatchSummarizerStatus | null>(null)
+  const [upNext, setUpNextState] = useState<UpNextItem[]>([])
+  const [nowState, setNowState] = useState<NowState | null>(null)
   const [assigneeFilter, setAssigneeFilterState] = useState<AssigneeFilter>(() => {
     try {
       return (localStorage.getItem('forge:assigneeFilter') as AssigneeFilter | null) ?? 'all'
@@ -177,7 +201,10 @@ export function useForgeData(): ForgeData {
     const mine = ++seq.current
     try {
       const day = toLocalDateString()
-      const [t, c, d, q, w, m, r, cd, ic, tm, wk] = await Promise.all([
+      // now.get() goes first: it catches a running session up (and may move the timer) before the
+      // timer and the list are read.
+      const [nw, t, c, d, q, w, m, r, cd, ic, tm, wk, un] = await Promise.all([
+        api.now.get(),
         api.getTree({ view: 'active', assignee: assigneeFilter === 'all' ? undefined : assigneeFilter }),
         api.getTree({ view: 'completed' }),
         api.getToday(day),
@@ -188,7 +215,8 @@ export function useForgeData(): ForgeData {
         api.getCountdowns(day),
         api.ideas.counts(),
         api.time.running(),
-        api.time.week(day)
+        api.time.week(day),
+        api.upNext.get()
       ])
       if (mine !== seq.current) return // a newer refresh superseded this one
       setTree(t)
@@ -202,6 +230,8 @@ export function useForgeData(): ForgeData {
       setIdeaInbox(ic.inbox)
       setTimer(tm)
       setWeekTime(wk)
+      setUpNextState(un.items)
+      setNowState(nw)
       setLoaded(true)
       setVersion((v) => v + 1)
     } catch (e) {
@@ -369,13 +399,50 @@ export function useForgeData(): ForgeData {
     if (out) notify({ kind: 'info', text: `Stopped “${out.title}” · ${formatDuration(out.seconds)}` })
   }
 
+  const upNextIds = new Set(upNext.map((i) => i.id))
+
+  const removeFromUpNext = async (task: { id: number; title: string }): Promise<void> => {
+    const before = upNext.findIndex((i) => i.id === task.id)
+    const out = await run(() => api.upNext.remove(task.id))
+    if (out && before >= 0) {
+      notify({
+        kind: 'info',
+        text: `Removed “${task.title}” from Up Next`,
+        action: { label: 'Undo', run: () => void run(() => api.upNext.add(task.id, before)) }
+      })
+    }
+  }
+
   return {
     tree,
+    now: nowState,
+    nowAction: async (fn) => (await run(() => fn(api.now))) !== null,
+    upNext,
+    upNextIds,
+    addToUpNext: async (task, position) => {
+      const out = await run(() => api.upNext.add(task.id, position))
+      if (out) {
+        const at = out.items.findIndex((i) => i.id === task.id)
+        notify({ kind: 'info', text: at === 0 ? `“${task.title}” is Now` : `Added “${task.title}” to Up Next (#${at + 1})` })
+      }
+    },
+    removeFromUpNext,
+    setUpNext: async (ids) => {
+      // Show the new order right away (drag reorder); the refresh after the write confirms it.
+      const byId = new Map(upNext.map((i) => [i.id, i]))
+      if (ids.every((id) => byId.has(id))) setUpNextState(ids.map((id, position) => ({ ...byId.get(id)!, position })))
+      await run(() => api.upNext.set(ids))
+    },
     queue,
+    setQueueShutdownWhenDone: async (on) => {
+      const q = await run(() => api.setQueueShutdownWhenDone(on))
+      if (q) setQueue(q)
+    },
     review,
     timer,
     weekTime,
     startTimer: async (taskId) => void (await run(() => api.time.start(taskId))),
+    startFreeTimer: async (input) => (await run(() => api.time.startFree(input))) !== null,
     stopTimer,
     watch,
     email,

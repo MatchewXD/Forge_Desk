@@ -8,6 +8,8 @@ import type { DatabaseSync } from 'node:sqlite'
 import {
   AssetRepository,
   CountdownRepository,
+  UpNextRepository,
+  NowRepository,
   TaskRepository,
   WatchRepository,
   FileWatchSecrets,
@@ -20,12 +22,27 @@ import {
   type UpdateIdeaInput,
   TimeRepository,
   parseClockifyFile,
+  fetchClockifyHistory,
+  verifyClockifyKey,
+  checkClockifyKey,
+  CLOCKIFY_CREDENTIAL_TARGET,
   type ClockifyEntry,
+  type TimeCategoryInput,
+  type TimerStartInput,
   type ClockifyMapping,
   type TimeEntryFilter,
   type TimeEntryInput,
   type TimeReportQuery,
   type UpdateTimeEntryInput,
+  type WorkTypeInput,
+  VideoRepository,
+  fetchYouTubeStats,
+  verifyYouTubeKey,
+  checkYouTubeKey,
+  YOUTUBE_CREDENTIAL_TARGET,
+  type VideoRefreshResult,
+  type VideoStatsQuery,
+  type VideoUpdateInput,
   WatchSummarizer,
   WindowsCredentialStore,
   findYtDlp,
@@ -79,6 +96,8 @@ let repo: TaskRepository
 let watch: WatchRepository
 let calendars: CalendarService
 let countdowns: CountdownRepository
+let upNext: UpNextRepository
+let nowPage: NowRepository
 let ideas: IdeaRepository
 let time: TimeRepository
 /** Entries read by the last Clockify file pick, waiting for the mapping screen to finish. */
@@ -96,6 +115,11 @@ let summarizer: WatchSummarizer
 // The Anthropic API key lives in Windows Credential Manager; it's read once and kept only in this
 // process's memory (undefined = not read yet). It never goes to the renderer, the DB or a log.
 let keyStore: ApiKeyStore
+/** The Clockify API key (Forge #182): Windows Credential Manager only; read when an API import runs. */
+let clockifyKeys: ApiKeyStore
+/** Video Stats (Forge #180): the YouTube Data API key, Windows Credential Manager only. */
+let youtubeKeys: ApiKeyStore
+let videos: VideoRepository
 let apiKey: string | null | undefined
 let hasYtDlp = false
 
@@ -181,6 +205,32 @@ function scheduleEmailSync(): void {
   setInterval(() => {
     syncEmail().catch((err) => console.error('[email] sync failed:', err instanceof Error ? err.message : err))
   }, EMAIL_REFRESH_MINUTES * 60_000)
+}
+
+// ---- Video Stats (Forge #180): YouTube stats refresh, daily per video while the app is open ----
+let videoRefreshing: Promise<VideoRefreshResult> | null = null
+
+/** One refresh at a time. Without a saved key it does nothing. */
+function refreshVideoStats(force = false): Promise<VideoRefreshResult> {
+  videoRefreshing ??= (async (): Promise<VideoRefreshResult> => {
+    const key = await youtubeKeys.get()
+    if (!key) return { updated: 0, missing: [], error: 'Save a YouTube Data API key first', ran: false }
+    return videos.refresh((ids) => fetchYouTubeStats(key, ids), { force })
+  })().finally(() => {
+    videoRefreshing = null
+    mainWindow?.webContents.send(CHANNELS.dbChanged)
+  })
+  return videoRefreshing
+}
+
+function scheduleVideoRefresh(): void {
+  // Each video is re-fetched once its stats are a day old; checking hourly keeps that close.
+  const tick = (): void => {
+    if (!videos.dueForRefresh().length) return
+    refreshVideoStats().catch((err) => console.error('[videos] refresh failed:', err instanceof Error ? err.message : err))
+  }
+  setTimeout(tick, 20_000)
+  setInterval(tick, 60 * 60_000)
 }
 
 // ---- "A newer Forge Desk is ready" (Forge #175): installed version vs the checkout's base branch ----
@@ -306,6 +356,7 @@ function registerIpc(dbPath: string): void {
   handle(CHANNELS.deleteTask, (id: number) => repo.deleteTask(id))
   handle(CHANNELS.dbPath, () => dbPath)
   handle(CHANNELS.getQueueStatus, () => repo.getQueueStatus())
+  handle(CHANNELS.setQueueShutdownWhenDone, (on: boolean) => repo.setQueueShutdownWhenDone(on))
   // Website taskboard (read-only, from Supabase): the main process does the fetching and caching.
   handle(CHANNELS.getWebsiteConfig, () => website.getConfig())
   handle(CHANNELS.saveWebsiteConfig, (input: WebsiteConfig) => website.saveConfig(input))
@@ -329,6 +380,14 @@ function registerIpc(dbPath: string): void {
   handle(CHANNELS.timeDeleteEntry, (id: number) => time.deleteEntry(id))
   handle(CHANNELS.timeReport, (query: TimeReportQuery) => time.getReport(query))
   handle(CHANNELS.timeWeek, (today?: string) => time.getWeekTime(today))
+  handle(CHANNELS.timeTimesheet, (date: string, workTypeId?: number | null) =>
+    time.getTimesheet(date, { workTypeId: workTypeId === undefined ? undefined : workTypeId })
+  )
+  handle(CHANNELS.timeWorkTypes, () => time.listWorkTypes())
+  handle(CHANNELS.timeCreateWorkType, (input: WorkTypeInput) => time.createWorkType(input))
+  handle(CHANNELS.timeUpdateWorkType, (id: number, patch: WorkTypeInput) => time.updateWorkType(id, patch))
+  handle(CHANNELS.timeDeleteWorkType, (id: number) => time.deleteWorkType(id))
+  handle(CHANNELS.timeMoveWorkType, (id: number, index: number) => time.moveWorkType(id, index))
   handle(CHANNELS.timeExportCsv, async (query: TimeReportQuery) => {
     const csv = time.reportCsv(query)
     const res = await dialog.showSaveDialog(mainWindow!, {
@@ -355,11 +414,61 @@ function registerIpc(dbPath: string): void {
     pendingClockify = parsed.entries
     return time.previewClockify(basename(res.filePaths[0]), parsed.entries, parsed.warnings.slice(0, 20))
   })
+  handle(CHANNELS.timeStartFree, (input: TimerStartInput) => time.start(input))
+  handle(CHANNELS.timeCategories, () => time.listCategories())
+  handle(CHANNELS.timeCreateCategory, (input: { client?: string; name: string; taskId?: number | null }) => time.createCategory(input))
+  handle(CHANNELS.timeUpdateCategory, (id: number, patch: TimeCategoryInput) => time.updateCategory(id, patch))
+  handle(CHANNELS.timeDeleteCategory, (id: number) => time.deleteCategory(id))
+  handle(CHANNELS.timeLifetime, () => time.getLifetime())
+  handle(CHANNELS.timeClockifyKeyStatus, async () => ({ hasKey: (await clockifyKeys.get()) !== null }))
+  // The key only travels renderer -> main; it is verified, saved to Credential Manager, never sent back.
+  handle(CHANNELS.timeSetClockifyKey, async (raw: string) => {
+    const key = checkClockifyKey(raw)
+    const user = await verifyClockifyKey(key)
+    await clockifyKeys.set(key)
+    return { hasKey: true, user }
+  })
+  handle(CHANNELS.timeRemoveClockifyKey, async () => {
+    await clockifyKeys.delete()
+    return { hasKey: false }
+  })
+  handle(CHANNELS.timeFetchClockifyApi, async () => {
+    const key = await clockifyKeys.get()
+    if (!key) throw new Error('Save your Clockify API key first')
+    const res = await fetchClockifyHistory(key)
+    if (res.entries.length === 0) throw new Error(`No finished time entries found in Clockify. ${res.warnings.slice(0, 3).join('; ')}`)
+    pendingClockify = res.entries
+    return time.previewClockify(res.source, res.entries, res.warnings.slice(0, 20))
+  })
   handle(CHANNELS.timeImportClockify, (mapping: ClockifyMapping) => {
     if (!pendingClockify) throw new Error('Pick the Clockify file again')
     const result = time.importClockify(pendingClockify, mapping)
     pendingClockify = null
     return result
+  })
+  // Video Stats (Forge #180)
+  handle(CHANNELS.videosList, (query?: VideoStatsQuery) => videos.list(query))
+  handle(CHANNELS.videosAdd, (inputs: string[], link?: { categoryId?: number | null; taskId?: number | null }) => {
+    const res = videos.add(inputs, link)
+    if (res.added.length) void refreshVideoStats().catch(() => undefined)
+    return res
+  })
+  handle(CHANNELS.videosUpdate, (id: number, patch: VideoUpdateInput) => videos.update(id, patch))
+  handle(CHANNELS.videosRemove, (id: number) => videos.remove(id))
+  handle(CHANNELS.videosHistory, (id: number) => videos.history(id))
+  handle(CHANNELS.videosRefresh, (force?: boolean) => refreshVideoStats(!!force))
+  handle(CHANNELS.videosKeyStatus, async () => ({ hasKey: (await youtubeKeys.get()) !== null }))
+  // The key only travels renderer -> main; it is verified, saved to Credential Manager, never sent back.
+  handle(CHANNELS.videosSetKey, async (raw: string) => {
+    const key = checkYouTubeKey(raw)
+    await verifyYouTubeKey(key)
+    await youtubeKeys.set(key)
+    void refreshVideoStats().catch(() => undefined)
+    return { hasKey: true }
+  })
+  handle(CHANNELS.videosRemoveKey, async () => {
+    await youtubeKeys.delete()
+    return { hasKey: false }
   })
   // Idea Vault
   handle(CHANNELS.ideasSearch, (q?: IdeaQuery) => ideas.search(q))
@@ -382,6 +491,23 @@ function registerIpc(dbPath: string): void {
   handle(CHANNELS.createCountdown, (input: CreateCountdownInput) => countdowns.create(input))
   handle(CHANNELS.updateCountdown, (id: number, patch: UpdateCountdownInput) => countdowns.update(id, patch))
   handle(CHANNELS.deleteCountdown, (id: number) => countdowns.delete(id))
+  // Up Next (Forge #176): rules in UpNextRepository
+  handle(CHANNELS.upNextGet, () => upNext.get())
+  handle(CHANNELS.upNextSet, (ids: number[]) => upNext.set(ids))
+  handle(CHANNELS.upNextAdd, (id: number, position?: number) => upNext.add(id, position ?? undefined))
+  handle(CHANNELS.upNextRemove, (id: number) => upNext.remove(id))
+  handle(CHANNELS.upNextSuggestions, (today?: string) => upNext.suggestions(today))
+  // Now page (Forge #181): rules in NowRepository. get() first catches up with changes made elsewhere.
+  handle(CHANNELS.nowGet, () => nowPage.sync())
+  handle(CHANNELS.nowStart, () => nowPage.start())
+  handle(CHANNELS.nowComplete, (cascade?: boolean) => nowPage.completeCurrent({ cascade }).state)
+  handle(CHANNELS.nowSkip, () => nowPage.skip())
+  handle(CHANNELS.nowBack, () => nowPage.back())
+  handle(CHANNELS.nowPause, () => nowPage.pause())
+  handle(CHANNELS.nowResume, () => nowPage.resume())
+  handle(CHANNELS.nowStop, () => nowPage.stop())
+  handle(CHANNELS.nowDismissSummary, () => nowPage.dismissSummary())
+  handle(CHANNELS.nowSetAutoTimer, (on: boolean) => nowPage.setAutoTimer(on))
   // Brief ("Since you were last here"): cards built in src/shared/brief, last visit kept in app_settings.
   handle(CHANNELS.getBrief, (lastSeenAt?: string | null) => brief.getBrief({ lastSeenAt }))
   handle(CHANNELS.markBriefSeen, () => brief.markSeen())
@@ -570,8 +696,11 @@ app.whenReady().then(() => {
     enabled: app.isPackaged || process.env.FORGE_DESK_UPDATE_CHECK === '1'
   })
   countdowns = new CountdownRepository(db, repo)
+  upNext = new UpNextRepository(db)
+  nowPage = new NowRepository(db)
   ideas = new IdeaRepository(db)
   time = new TimeRepository(db)
+  videos = new VideoRepository(db)
   // The Brief reads every feature (each source optional; Money respects "Hide amounts" in the UI).
   brief = new BriefService(db, {
     tasks: repo,
@@ -585,6 +714,8 @@ app.whenReady().then(() => {
     ideas
   })
   keyStore = new WindowsCredentialStore()
+  clockifyKeys = new WindowsCredentialStore(CLOCKIFY_CREDENTIAL_TARGET, 'Clockify API key for the Forge Desk time import')
+  youtubeKeys = new WindowsCredentialStore(YOUTUBE_CREDENTIAL_TARGET, 'YouTube Data API key for Forge Desk Video Stats')
   summarizer = new WatchSummarizer({
     repo: watch,
     getClient: async () => {
@@ -610,6 +741,7 @@ app.whenReady().then(() => {
   scheduleEmailSync()
   scheduleMoneyRefresh()
   scheduleUpdateChecks()
+  scheduleVideoRefresh()
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow()

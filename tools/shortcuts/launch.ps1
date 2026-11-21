@@ -6,7 +6,8 @@
 .DESCRIPTION
   Weekend: opens the Claude desktop app and the installed Forge Desk app.
   Workday: the same, plus a Windows Terminal tab in -WorkDir running Claude Code with
-           Remote Control on, started with "/work-queue <Hours>".
+           Remote Control on, started with "/work-queue <Hours>" ("/work-queue <Hours> shutdown"
+           with -Shutdown: the PC shuts down when the run reaches its time limit; off by default).
   Anything that's already running is skipped: the Claude desktop app, Forge Desk, and the
   Claude Code session (skipped when `queue.ts status` says a /work-queue runner is alive).
 
@@ -23,6 +24,7 @@ param(
   [ValidateSet('acceptEdits', 'auto', 'bypassPermissions', 'manual', 'dontAsk', 'plan')]
   [string]$PermissionMode = 'acceptEdits',
   [string]$SessionName = 'Work queue',
+  [switch]$Shutdown,
   [switch]$DryRun
 )
 
@@ -72,6 +74,7 @@ function Start-WorkQueue {
   # wt: -w 0 = add a tab to the most recent Terminal window (or open one). Everything after -d
   # is the command line of the tab: claude --remote-control <name> --permission-mode <m> "<prompt>".
   $hoursText = $Hours.ToString([System.Globalization.CultureInfo]::InvariantCulture)
+  if ($Shutdown) { $hoursText += ' shutdown' }
   $wtArgs = @(
     '-w 0 new-tab --title "Forge work queue"',
     "-d `"$WorkDir`"",

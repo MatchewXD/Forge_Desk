@@ -37,6 +37,10 @@ import type {
   ClockifyImportResult,
   ClockifyMapping,
   ClockifyPreview,
+  LifetimeTime,
+  TimeCategory,
+  TimeCategoryInput,
+  TimerStartInput,
   RunningTimer,
   TimeEntryFilter,
   TimeEntryInput,
@@ -45,6 +49,9 @@ import type {
   TimeReportQuery,
   UpdateTimeEntryInput,
   WeekTime,
+  Timesheet,
+  WorkType,
+  WorkTypeInput,
   WatchSummaryStats
 } from '../shared/db/model.ts'
 import type { WeeklyRecap } from '../shared/db/recap.ts'
@@ -79,6 +86,15 @@ import type {
   ReviewItem
 } from '../shared/review/model.ts'
 import type { Brief } from '../shared/brief/model.ts'
+import type {
+  VideoAddResult,
+  VideoHistoryPoint,
+  VideoRefreshResult,
+  VideoStat,
+  VideoStatsList,
+  VideoStatsQuery,
+  VideoUpdateInput
+} from '../shared/db/video-model.ts'
 import type { UpdateBuildResult, UpdateStatus } from '../shared/update/model.ts'
 import type {
   Countdown,
@@ -86,6 +102,8 @@ import type {
   CreateCountdownInput,
   UpdateCountdownInput
 } from '../shared/db/countdown.ts'
+import type { UpNextList, UpNextSuggestion } from '../shared/db/up-next.ts'
+import type { NowState } from '../shared/db/now.ts'
 
 /** The summary queue's state (main process only; mirrors SummarizerProgress in watch-summarizer.ts). */
 export interface WatchSummarizerStatus {
@@ -120,6 +138,8 @@ export interface ForgeApi {
   deleteTask(id: number): Promise<void>
   dbPath(): Promise<string>
   getQueueStatus(): Promise<QueueStatus>
+  /** "Shut down the PC when done" for the running /work-queue session (refused while stopped) */
+  setQueueShutdownWhenDone(on: boolean): Promise<QueueStatus>
   /** Saved Supabase URL + public anon key for the website taskboard, or null */
   getWebsiteConfig(): Promise<WebsiteConfig | null>
   /** Validate and save it (rejects service-role / secret keys) */
@@ -166,6 +186,35 @@ export interface ForgeApi {
   createCountdown(input: CreateCountdownInput): Promise<Countdown>
   updateCountdown(id: number, patch: UpdateCountdownInput): Promise<Countdown>
   deleteCountdown(id: number): Promise<void>
+  /** Up Next (Forge #176): the ordered focus list, Now first */
+  upNext: {
+    get(): Promise<UpNextList>
+    /** Replace the list (drag reorder) */
+    set(ids: number[]): Promise<UpNextList>
+    /** Add at position (0 = Now; default the end); moves it if already there */
+    add(id: number, position?: number): Promise<UpNextList>
+    remove(id: number): Promise<UpNextList>
+    /** Planning helper candidates (never changes the list) */
+    suggestions(today?: string): Promise<UpNextSuggestion[]>
+  }
+  /** The Now page (Forge #181): rules in NowRepository */
+  now: {
+    /** The page's state (catches up with changes made elsewhere while a session runs) */
+    get(): Promise<NowState>
+    /** Get started: begin a work session */
+    start(): Promise<NowState>
+    /** Done → Next (cascade = also its open sub-items) */
+    complete(cascade?: boolean): Promise<NowState>
+    /** Skip for now: Now moves to the end of the list */
+    skip(): Promise<NowState>
+    /** Back: undo the last Done or Skip */
+    back(): Promise<NowState>
+    pause(): Promise<NowState>
+    resume(): Promise<NowState>
+    stop(): Promise<NowState>
+    dismissSummary(): Promise<NowState>
+    setAutoTimer(on: boolean): Promise<NowState>
+  }
   /** Watch (Watch List) or Summarize (Read list) */
   setWatchChannelMode(channelId: string, mode: WatchChannelMode): Promise<WatchChannel>
   /** Summary queue state + whether an API key is saved */
@@ -188,6 +237,7 @@ export interface ForgeApi {
   update: UpdateApi
   ideas: IdeasApi
   time: TimeApi
+  videos: VideosApi
 }
 
 /** Money (personal finances). Read-only towards the bank: SimpleFIN only ever fetches. */
@@ -305,6 +355,8 @@ export interface TimeApi {
   running(): Promise<RunningTimer | null>
   /** Start a timer on an item; stops any other running timer first */
   start(taskId: number): Promise<RunningTimer>
+  /** Free-text timer: description + item, category or client › project (Forge #182) */
+  startFree(input: TimerStartInput): Promise<RunningTimer>
   /** Stop the running timer (null if none was running) */
   stop(): Promise<TimeEntryWithPath | null>
   entries(filter?: TimeEntryFilter): Promise<TimeEntryWithPath[]>
@@ -319,6 +371,47 @@ export interface TimeApi {
   pickClockifyFile(): Promise<ClockifyPreview | null>
   /** Import the file read by pickClockifyFile with this project mapping */
   importClockify(mapping: ClockifyMapping): Promise<ClockifyImportResult>
+  /** Weekly timesheet (days × projects) for the week containing `date` */
+  timesheet(date: string, workTypeId?: number | null): Promise<Timesheet>
+  /** Work types (editable list), in list order */
+  workTypes(): Promise<WorkType[]>
+  createWorkType(input: WorkTypeInput): Promise<WorkType>
+  updateWorkType(id: number, patch: WorkTypeInput): Promise<WorkType>
+  /** Items and entries that used it go back to inheriting */
+  deleteWorkType(id: number): Promise<void>
+  moveWorkType(id: number, index: number): Promise<WorkType[]>
+  /** Time categories (Clockify client › project), with totals and links */
+  categories(): Promise<TimeCategory[]>
+  createCategory(input: { client?: string; name: string; taskId?: number | null }): Promise<TimeCategory>
+  /** Rename, or link to an item (null unlinks) */
+  updateCategory(id: number, patch: TimeCategoryInput): Promise<TimeCategory>
+  deleteCategory(id: number): Promise<void>
+  /** All-time totals per vision › project › milestone and per Clockify client › project */
+  lifetime(): Promise<LifetimeTime>
+  /** Whether a Clockify API key is saved (the key itself never comes back) */
+  clockifyKeyStatus(): Promise<{ hasKey: boolean }>
+  /** Verify and save the Clockify API key in Windows Credential Manager; resolves the Clockify user name */
+  setClockifyKey(key: string): Promise<{ hasKey: boolean; user: string }>
+  removeClockifyKey(): Promise<{ hasKey: boolean }>
+  /** Read the whole Clockify history over the API (saved key) for the mapping screen */
+  fetchClockifyApi(): Promise<ClockifyPreview>
+}
+
+/** Video Stats (Forge #180): time spent vs views per YouTube video. */
+export interface VideosApi {
+  list(query?: VideoStatsQuery): Promise<VideoStatsList>
+  /** Links or ids, one per line; stats are fetched right after (when a key is saved) */
+  add(inputs: string[], link?: { categoryId?: number | null; taskId?: number | null }): Promise<VideoAddResult>
+  update(id: number, patch: VideoUpdateInput): Promise<VideoStat>
+  remove(id: number): Promise<void>
+  history(id: number): Promise<VideoHistoryPoint[]>
+  /** Fetch stats now (force = every video, not only the ones older than a day) */
+  refresh(force?: boolean): Promise<VideoRefreshResult>
+  /** Whether a YouTube Data API key is saved (the key itself never comes back) */
+  keyStatus(): Promise<{ hasKey: boolean }>
+  /** Verify and save the key in Windows Credential Manager */
+  setKey(key: string): Promise<{ hasKey: boolean }>
+  removeKey(): Promise<{ hasKey: boolean }>
 }
 
 /** AI asset library. Files are shown via forge-asset://file/<id> and forge-asset://thumb/<id>. */
@@ -358,6 +451,7 @@ export const CHANNELS = {
   deleteTask: 'tasks:delete',
   dbPath: 'app:dbPath',
   getQueueStatus: 'queue:status',
+  setQueueShutdownWhenDone: 'queue:setShutdownWhenDone',
   getWebsiteConfig: 'website:getConfig',
   saveWebsiteConfig: 'website:saveConfig',
   getWebsiteTaskboard: 'website:getTaskboard',
@@ -376,6 +470,21 @@ export const CHANNELS = {
   createCountdown: 'countdowns:create',
   updateCountdown: 'countdowns:update',
   deleteCountdown: 'countdowns:delete',
+  upNextGet: 'upNext:get',
+  upNextSet: 'upNext:set',
+  upNextAdd: 'upNext:add',
+  upNextRemove: 'upNext:remove',
+  upNextSuggestions: 'upNext:suggestions',
+  nowGet: 'now:get',
+  nowStart: 'now:start',
+  nowComplete: 'now:complete',
+  nowSkip: 'now:skip',
+  nowBack: 'now:back',
+  nowPause: 'now:pause',
+  nowResume: 'now:resume',
+  nowStop: 'now:stop',
+  nowDismissSummary: 'now:dismissSummary',
+  nowSetAutoTimer: 'now:setAutoTimer',
   setWatchChannelMode: 'watch:setMode',
   getWatchSummarizer: 'watch:summarizer',
   setAnthropicKey: 'watch:setApiKey',
@@ -478,5 +587,30 @@ export const CHANNELS = {
   timeWeek: 'time:week',
   timeExportCsv: 'time:exportCsv',
   timePickClockify: 'time:pickClockify',
-  timeImportClockify: 'time:importClockify'
+  timeImportClockify: 'time:importClockify',
+  timeTimesheet: 'time:timesheet',
+  timeWorkTypes: 'time:workTypes',
+  timeCreateWorkType: 'time:createWorkType',
+  timeUpdateWorkType: 'time:updateWorkType',
+  timeDeleteWorkType: 'time:deleteWorkType',
+  timeMoveWorkType: 'time:moveWorkType',
+  timeStartFree: 'time:startFree',
+  timeCategories: 'time:categories',
+  timeCreateCategory: 'time:createCategory',
+  timeUpdateCategory: 'time:updateCategory',
+  timeDeleteCategory: 'time:deleteCategory',
+  timeLifetime: 'time:lifetime',
+  timeClockifyKeyStatus: 'time:clockifyKeyStatus',
+  timeSetClockifyKey: 'time:setClockifyKey',
+  timeRemoveClockifyKey: 'time:removeClockifyKey',
+  timeFetchClockifyApi: 'time:fetchClockifyApi',
+  videosList: 'videos:list',
+  videosAdd: 'videos:add',
+  videosUpdate: 'videos:update',
+  videosRemove: 'videos:remove',
+  videosHistory: 'videos:history',
+  videosRefresh: 'videos:refresh',
+  videosKeyStatus: 'videos:keyStatus',
+  videosSetKey: 'videos:setKey',
+  videosRemoveKey: 'videos:removeKey'
 } as const

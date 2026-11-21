@@ -19,13 +19,33 @@ import {
   SCHEMA_VERSION,
   WatchRepository,
   TimeRepository,
+  UpNextRepository,
+  NowRepository,
+  nowSummaryText,
+  sessionActiveSeconds,
   type TaskNode
 } from '../src/shared/db/index.ts'
 import { migrationSql } from '../src/shared/db/schema.ts'
 import { buildBoard, compareBoardCards, listBoardProjects } from '../src/shared/db/board.ts'
+import {
+  MAP_CARD_HEIGHT,
+  MAP_CARD_WIDTH,
+  MAP_MAX_ZOOM,
+  MAP_MIN_ZOOM,
+  branchBounds,
+  buildMap,
+  defaultMapCollapsed,
+  edgePath,
+  fitRect,
+  prepareMapTree,
+  visibleInRect,
+  worldRect,
+  zoomAt
+} from '../src/shared/db/map.ts'
 import { buildTimeline, startOfWeek, timelineEventRange, type TimelineEntry } from '../src/shared/db/timeline.ts'
 import type { CalendarEvent } from '../src/shared/db/model.ts'
 import { moreHasAlert, movePinned, parseNavPrefs, resolveNav, setPinned, type NavPageDef } from '../src/shared/db/nav.ts'
+import { buildUpNextSuggestions, expandedToMilestones, filterTree, upNextBranchIds } from '../src/shared/db/up-next.ts'
 import { recapDayLabel, recapToMarkdown, recapWeekLabel } from '../src/shared/db/recap.ts'
 
 const dir = mkdtempSync(join(tmpdir(), 'forge-desk-'))
@@ -482,14 +502,18 @@ try {
   // 6-14 by the integration branches (Forge #148, #170). A real DB may have been opened with any one of
   // those branches (its user_version, only that branch's schema); every shape must upgrade to the full
   // schema, keep its data, and run each seed at most once.
+  // Migrations 15-19 again came from parallel branches (Forge #188): #178 work types "15", #182 time
+  // categories "16" and #180 Video Stats "17" (a chain), #176 Up Next "15" (also in #177 and #181) and
+  // #183 queue shutdown "15". Renumbered 15 work types, 16 time categories, 17 Video Stats, 18 Up Next,
+  // 19 queue shutdown.
   {
-    assert.equal(SCHEMA_VERSION, 14)
+    assert.equal(SCHEMA_VERSION, 19)
     const tableExists = (d: DatabaseSync, name: string): boolean =>
       d.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name) !== undefined
     const columnExists = (d: DatabaseSync, table: string, col: string): boolean =>
       d.prepare('SELECT 1 FROM pragma_table_info(?) WHERE name = ?').get(table, col) !== undefined
     const base = [6, 7, 8] // claude/integration-2026-11-19 (#148), where every "migration 9" branch started
-    const variants: { name: string; version: number; apply: number[] }[] = [
+    const variants: { name: string; version: number; apply: number[]; clockify?: boolean }[] = [
       { name: 'v5 (main before the merges; the real DB)', version: 5, apply: [] },
       { name: 'v6 daily minimums (#142)', version: 6, apply: [6] },
       { name: 'v6 AI asset library (#63)', version: 6, apply: [7] },
@@ -501,12 +525,21 @@ try {
       { name: 'v9 Go Public countdown (#163)', version: 9, apply: [...base, 11] },
       { name: 'v9 Idea Vault (#164)', version: 9, apply: [...base, 12] },
       { name: 'v9 time tracking (#165)', version: 9, apply: [...base, 13] },
-      { name: 'v10 Watch List summaries (#166, on top of Patreon)', version: 10, apply: [...base, 10, 14] }
+      { name: 'v10 Watch List summaries (#166, on top of Patreon)', version: 10, apply: [...base, 10, 14] },
+      { name: 'v14 main before work types (#178)', version: 14, apply: [...base, 9, 10, 11, 12, 13, 14] },
+      { name: 'v15 work types (#178), with Clockify imports', version: 15, apply: [...base, 9, 10, 11, 12, 13, 14, 15], clockify: true },
+      { name: 'v16 time categories (#182)', version: 16, apply: [...base, 9, 10, 11, 12, 13, 14, 15, 16] },
+      { name: 'v17 Video Stats (#180)', version: 17, apply: [...base, 9, 10, 11, 12, 13, 14, 15, 16, 17] },
+      { name: 'v15 Up Next (#176, #177 Map, #181 Now)', version: 15, apply: [...base, 9, 10, 11, 12, 13, 14, 18] },
+      { name: 'v15 queue shutdown (#183)', version: 15, apply: [...base, 9, 10, 11, 12, 13, 14, 19] },
+      // Matt's real DB on Nov 20: opened by both the #176 and the #183 branch (both "migration 15")
+      { name: 'v15 Up Next + queue shutdown (the real DB)', version: 15, apply: [...base, 9, 10, 11, 12, 13, 14, 18, 19] }
     ]
     const tables = [
       'app_settings', 'asset_roots', 'assets', 'asset_tags', 'watch_channels', 'watch_videos',
       'email_messages', 'email_category_messages', 'email_categories', 'email_sync', 'countdowns',
-      'ideas', 'idea_tags', 'idea_images', 'time_entries', 'watch_summaries', 'watch_api_usage'
+      'ideas', 'idea_tags', 'idea_images', 'time_entries', 'watch_summaries', 'watch_api_usage', 'work_types',
+      'time_categories', 'video_stats', 'video_stats_history', 'up_next'
     ]
     for (const v of variants) {
       const p = join(dir, `variant-${v.version}-${v.apply.join('-')}.db`)
@@ -523,6 +556,17 @@ try {
         raw.exec("INSERT INTO time_entries (task_id, started_at, ended_at, created_at, updated_at) VALUES (2, '2026-11-19T10:00:00.000Z', '2026-11-19T11:00:00.000Z', 'x', 'x')")
       }
       if (v.apply.includes(14)) raw.exec("UPDATE watch_channels SET mode = 'summarize'")
+      if (v.apply.includes(18)) raw.exec("INSERT INTO up_next (task_id, position, added_at) VALUES (2, 0, 'x')")
+      if (v.apply.includes(19)) raw.exec('UPDATE queue_state SET last_task_id = 2')
+      if (v.clockify) {
+        // Two Clockify entries of one client › project: migration 16 gives them one category.
+        for (const h of ['12', '13']) {
+          raw.exec(
+            `INSERT INTO time_entries (task_id, started_at, ended_at, source, import_project, import_client, import_key, created_at, updated_at)
+             VALUES (NULL, '2026-11-18T${h}:00:00.000Z', '2026-11-18T${h}:30:00.000Z', 'clockify', 'Arc Raiders: DPS Guide', 'MatchewXD Game Guides', 'k${h}', 'x', 'x')`
+          )
+        }
+      }
       raw.close()
 
       for (let open = 0; open < 2; open++) {
@@ -534,6 +578,9 @@ try {
           assert.ok(columnExists(d, 'tasks', 'daily_minimum') && columnExists(d, 'tasks', 'finish_by'), v.name)
           assert.ok(columnExists(d, 'watch_channels', 'patreon_added_at') && columnExists(d, 'watch_videos', 'source'), v.name)
           assert.ok(columnExists(d, 'watch_channels', 'mode'), v.name)
+          assert.ok(columnExists(d, 'tasks', 'work_type_id') && columnExists(d, 'time_entries', 'work_type_id'), v.name)
+          assert.equal((d.prepare('SELECT count(*) AS n FROM work_types').get() as { n: number }).n, 7, `${v.name}: work types seeded once`)
+          assert.ok(columnExists(d, 'queue_state', 'shutdown_when_done') && columnExists(d, 'queue_state', 'last_task_id'), v.name)
           for (const t of tables) assert.ok(tableExists(d, t), `${v.name}: ${t}`)
           const task = d.prepare('SELECT title, daily_minimum FROM tasks WHERE id = 1').get() as {
             title: string
@@ -551,7 +598,25 @@ try {
           assert.deepEqual(cds.map((c) => [c.title, c.root_id]), v.apply.includes(11) ? [] : [['Go Public', 2]], `${v.name}: countdown seed`)
           assert.equal((d.prepare('SELECT count(*) AS n FROM email_sync').get() as { n: number }).n, 1, `${v.name}: email_sync row`)
           assert.equal((d.prepare('SELECT count(*) AS n FROM ideas').get() as { n: number }).n, v.apply.includes(12) ? 1 : 0, v.name)
-          assert.equal((d.prepare('SELECT count(*) AS n FROM time_entries').get() as { n: number }).n, v.apply.includes(13) ? 1 : 0, v.name)
+          assert.equal(
+            (d.prepare('SELECT count(*) AS n FROM time_entries').get() as { n: number }).n,
+            (v.apply.includes(13) ? 1 : 0) + (v.clockify ? 2 : 0),
+            v.name
+          )
+          assert.ok(columnExists(d, 'time_entries', 'category_id') && columnExists(d, 'time_entries', 'billable'), v.name)
+          assert.deepEqual(
+            (d.prepare('SELECT task_id FROM up_next').all() as { task_id: number }[]).map((x) => x.task_id),
+            v.apply.includes(18) ? [2] : [],
+            `${v.name}: Up Next kept`
+          )
+          const q = d.prepare('SELECT shutdown_when_done, last_task_id FROM queue_state').get() as { shutdown_when_done: number; last_task_id: number | null }
+          assert.deepEqual([q.shutdown_when_done, q.last_task_id], [0, v.apply.includes(19) ? 2 : null], `${v.name}: shutdown off after upgrade`)
+          if (v.clockify) {
+            const cats = d.prepare('SELECT id, client, name, source FROM time_categories').all() as { id: number; client: string; name: string; source: string }[]
+            assert.deepEqual(cats.map((c) => [c.client, c.name, c.source]), [['MatchewXD Game Guides', 'Arc Raiders: DPS Guide', 'clockify']], v.name)
+            const linked = d.prepare('SELECT count(*) AS n FROM time_entries WHERE category_id = ?').get(cats[0].id) as { n: number }
+            assert.equal(linked.n, 2, `${v.name}: Clockify entries get their category`)
+          }
           assert.equal(d.prepare('PRAGMA foreign_keys').get()!.foreign_keys, 1)
           assert.deepEqual(d.prepare('PRAGMA foreign_key_check').all(), [], v.name)
           // every feature's repository works on the upgraded DB
@@ -574,6 +639,18 @@ try {
     assert.ok(tableExists(d1, 'ideas') && tableExists(d1, 'idea_images'))
     assert.equal((d1.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, SCHEMA_VERSION)
     d1.close()
+
+    // 19 (Forge #183, its branch's 15): a DB at user_version 15 from another branch's migration 15 (no shutdown
+    // columns) still gets them; queue status reads them (off by default).
+    const p15 = join(dir, 'variant-15-other.db')
+    const d2 = openDatabase(p15)
+    d2.exec('ALTER TABLE queue_state DROP COLUMN last_task_id; ALTER TABLE queue_state DROP COLUMN shutdown_at; ALTER TABLE queue_state DROP COLUMN shutdown_when_done')
+    d2.close()
+    const d3 = openDatabase(p15)
+    assert.ok(columnExists(d3, 'queue_state', 'shutdown_when_done') && columnExists(d3, 'queue_state', 'shutdown_at'))
+    const qs15 = new TaskRepository(d3).getQueueStatus()
+    assert.deepEqual([qs15.shutdownWhenDone, qs15.shutdownAt, qs15.lastTaskId], [false, null, null])
+    d3.close()
   }
 
   // Kanban board grouping (src/shared/db/board.ts) over a real active tree
@@ -801,6 +878,14 @@ try {
       pinned: ['tasks', 'completed', 'board', 'review'],
       more: ['today', 'money']
     })
+    // A new default-pinned page marked `top` goes to the top of saved prefs instead (the Now page)
+    assert.deepEqual(resolveNav([{ id: 'now', pinned: true, top: true }, ...grown], saved).pinned, [
+      'now',
+      'tasks',
+      'completed',
+      'board',
+      'review'
+    ])
     // Once seen (saved again), a default-pinned page the user unpins stays unpinned
     const unpinnedReview = setPinned(grown, saved, 'review', false)
     assert.deepEqual(resolveNav(grown, unpinnedReview).pinned, ['tasks', 'completed', 'board'])
@@ -916,7 +1001,7 @@ try {
       assert.ok(md.includes('## Game\n\n### Prototype (finished)\n\n- Movement\n- Jump › Coyote time\n- Jump\n'))
       assert.ok(md.includes('- Sketch (recurring)'))
       assert.equal(recapToMarkdown(r.getWeeklyRecap('2026-10-20', T)), '# Week of 19–25 Oct 2026\n\nNothing completed this week.\n')
-      assert.deepEqual(w.time, { totalSeconds: 0, entryCount: 0, projects: [] }) // no time tracked yet
+      assert.deepEqual(w.time, { totalSeconds: 0, entryCount: 0, projects: [], byWorkType: [] }) // no time tracked yet
       assert.ok(!md.includes('## Time tracked'))
 
       // Tracked time: total, per project, per milestone (micro-task time counts for its milestone,
@@ -966,10 +1051,432 @@ try {
         recapToMarkdown(r.getWeeklyRecap('2026-11-02', T, now)),
         '# Week of 2–8 Nov 2026\n\nNothing completed this week.\n\n## Time tracked\n\n**10m** in total.\n\n- **Tools**: 10m\n  - Old: 10m\n'
       )
+
+      // Work types (Forge #178): the project's is the default, a milestone overrides it, and an
+      // entry can override both. Without any, time is "No work type" and the Markdown has no line.
+      assert.deepEqual(wt.byWorkType.map((t) => [t.name, t.seconds / 60]), [['No work type', 230]])
+      const types = new Map(time.listWorkTypes().map((t) => [t.name, t.id]))
+      r.updateTask(game.id, { workTypeId: types.get('Game development')! })
+      r.updateTask(art.id, { workTypeId: types.get('Art/AI generation')! })
+      const toolsEntry = time.listEntries({ taskId: prev.id, from: '2026-11-20', to: '2026-11-20' })[0]
+      time.updateEntry(toolsEntry.id, { workTypeId: types.get('Writing')! }, now)
+      const wt2 = r.getWeeklyRecap(undefined, T, now).time
+      assert.deepEqual(
+        wt2.byWorkType.map((t) => [t.name, t.seconds / 60]),
+        [['Game development', 105], ['No work type', 60], ['Art/AI generation', 45], ['Writing', 20]]
+      )
+      assert.ok(
+        recapToMarkdown(r.getWeeklyRecap(undefined, T, now)).includes(
+          '**3h 50m** in total.\n\nBy work type: Game development 1h 45m, No work type 1h 00m, Art/AI generation 45m, Writing 20m.\n\n- **Game**'
+        )
+      )
     } finally {
       rdb.close()
     }
   }
+  // Up Next (Forge #176): list rules, auto-advance, suggestions, Tasks-page helpers
+  {
+    const udb = openDatabase(join(dir, 'upnext.db'))
+    try {
+      const r = new TaskRepository(udb)
+      const u = new UpNextRepository(udb)
+      const v = r.createTask({ title: 'V' })
+      const p = r.createTask({ parentId: v.id, title: 'P', status: 'in_progress' })
+      const m = r.createTask({ parentId: p.id, title: 'M' })
+      const m2 = r.createTask({ parentId: p.id, title: 'M2' })
+      const a = r.createTask({ parentId: m.id, title: 'A' })
+      const b = r.createTask({ parentId: m.id, title: 'B' })
+      const c = r.createTask({ parentId: m.id, title: 'C' })
+      const ids = (): number[] => u.get().items.map((i) => i.id)
+
+      assert.deepEqual(u.get(), { items: [] })
+      u.add(a.id)
+      u.add(b.id)
+      u.add(p.id, 0) // any level, at Now
+      assert.deepEqual(ids(), [p.id, a.id, b.id])
+      assert.deepEqual(u.get().items[1].path, ['V', 'P', 'M'])
+      assert.deepEqual(u.get().items.map((i) => i.position), [0, 1, 2])
+      u.add(b.id, 1) // already there: moves
+      assert.deepEqual(ids(), [p.id, b.id, a.id])
+      u.add(c.id, 99) // past the end = the end
+      assert.deepEqual(ids(), [p.id, b.id, a.id, c.id])
+      const addedAt = u.get().items.find((i) => i.id === a.id)!.addedAt
+      u.set([a.id, c.id, b.id, p.id])
+      assert.deepEqual(ids(), [a.id, c.id, b.id, p.id])
+      assert.equal(u.get().items[0].addedAt, addedAt, 'reordering keeps added_at')
+      assert.throws(() => u.set([a.id, a.id]), /twice/)
+      assert.throws(() => u.add(9999), /not found/)
+      assert.throws(() => u.add(a.id, -1), /Position/)
+      assert.deepEqual(ids(), [a.id, c.id, b.id, p.id], 'a refused write changes nothing')
+      u.remove(c.id)
+      u.remove(c.id) // no-op
+      assert.deepEqual(u.get().items.map((i) => [i.id, i.position]), [[a.id, 0], [b.id, 1], [p.id, 2]])
+      assert.equal(u.has(a.id), true)
+
+      // Auto-advance: completing Now removes it; the next one becomes Now
+      r.completeTask(a.id)
+      assert.deepEqual(ids(), [b.id, p.id])
+      assert.equal(u.has(a.id), false)
+      assert.throws(() => u.add(a.id), /already done/)
+      // Reopening doesn't put it back (Matt decides)
+      r.reopenTask(a.id)
+      assert.deepEqual(ids(), [b.id, p.id])
+      // Via updateTask status done too
+      r.updateTask(b.id, { status: 'done' })
+      assert.deepEqual(ids(), [p.id])
+      // Cascade: completing a parent removes its sub-items from the list
+      u.set([c.id, p.id])
+      r.completeTask(m.id, { cascade: true })
+      assert.deepEqual(ids(), [p.id])
+      // Recurring: completing the occurrence takes it off the list (it rolls forward, stays open)
+      const rec = r.createTask({ parentId: m2.id, title: 'Daily', recurrence: 'daily' })
+      u.set([rec.id, p.id])
+      r.completeTask(rec.id)
+      assert.equal(r.getTask(rec.id)!.status, 'todo')
+      assert.deepEqual(ids(), [p.id])
+      // Deleting an item drops it
+      const gone = r.createTask({ parentId: m2.id, title: 'Gone' })
+      u.add(gone.id, 0)
+      r.deleteTask(gone.id)
+      assert.deepEqual(ids(), [p.id])
+      assert.deepEqual(u.get().items.map((i) => i.position), [0])
+      u.set([])
+
+      // Suggestions: in progress (not visions/projects, not Claude Code's), overdue, due today, today's
+      // minimum, due soon (<= 3 days), Claude Code review; deduped, minus Up Next and done items
+      const T = today
+      const ms = r.createTask({ parentId: p.id, title: 'Goal', dailyMinimum: 1 })
+      const g1 = r.createTask({ parentId: ms.id, title: 'G1' })
+      r.createTask({ parentId: ms.id, title: 'G2' })
+      const ip = r.createTask({ parentId: m2.id, title: 'Doing', status: 'in_progress', deadline: addDays(T, -1) })
+      const ccIp = r.createTask({ parentId: m2.id, title: 'CC doing', status: 'in_progress', assignee: 'claude-code' })
+      const late = r.createTask({ parentId: m2.id, title: 'Late', deadline: addDays(T, -2) })
+      const dueT = r.createTask({ parentId: m2.id, title: 'Due today', deadline: T })
+      const soon = r.createTask({ parentId: m2.id, title: 'Soon', deadline: addDays(T, 3) })
+      r.createTask({ parentId: m2.id, title: 'Later', deadline: addDays(T, 4) })
+      r.createTask({ parentId: m2.id, title: 'Review me', status: 'review', assignee: 'claude-code' })
+      r.createTask({ parentId: m2.id, title: 'Mine in review', status: 'review' })
+      const sug = u.suggestions(T)
+      assert.deepEqual(
+        sug.map((s) => [s.task.title, s.reasons]),
+        [
+          ['Doing', ['in_progress', 'overdue']],
+          ['Late', ['overdue']],
+          ['Due today', ['due_today']],
+          ['G1', ['todays_goal']],
+          ['Daily', ['due_soon']], // logged today, next due tomorrow
+          ['Soon', ['due_soon']],
+          ['Review me', ['review']]
+        ]
+      )
+      assert.ok(!sug.some((s) => s.task.id === ccIp.id || s.task.id === p.id))
+      assert.deepEqual(sug.find((s) => s.task.id === g1.id)!.task.path, ['V', 'P', 'Goal'])
+      u.add(late.id)
+      assert.ok(!u.suggestions(T).some((s) => s.task.id === late.id), 'already in Up Next')
+      // The pure builder directly: excluded and done items are skipped
+      const pure = buildUpNextSuggestions(
+        [{ ...ip, path: [] }],
+        { today: T, goals: [], overdue: [], dueToday: [{ ...dueT, path: [], status: 'done' }], upcoming: [{ ...soon, path: [] }] },
+        new Set([soon.id])
+      )
+      assert.deepEqual(pure.map((s) => s.task.id), [ip.id])
+
+      // Tasks page helpers
+      const tree = r.getTree({ view: 'active' })
+      const keep = upNextBranchIds(tree, [late.id])
+      assert.ok(keep.has(v.id) && keep.has(p.id) && keep.has(m2.id) && keep.has(late.id))
+      assert.ok(!keep.has(ms.id) && !keep.has(dueT.id))
+      assert.ok(upNextBranchIds(tree, [ms.id]).has(g1.id), 'a kept item brings its whole subtree')
+      const filtered = filterTree(tree, keep)
+      assert.deepEqual(filtered[0].children[0].children.map((n) => n.title), ['M2'])
+      assert.deepEqual(filtered[0].children[0].children[0].children.map((n) => n.title), ['Late'])
+      assert.equal(upNextBranchIds(tree, [123456]).size, 0)
+      assert.deepEqual([...expandedToMilestones(tree)].sort((x, y) => x - y), [v.id, p.id])
+    } finally {
+      udb.close()
+    }
+  }
+
+  // ---- Map page model (Forge #177) ----
+  {
+    const mdb = openDatabase(join(dir, 'map.db'))
+    try {
+      const r = new TaskRepository(mdb)
+      const v = r.createTask({ title: 'V' })
+      const pA = r.createTask({ parentId: v.id, title: 'A' })
+      const pB = r.createTask({ parentId: v.id, title: 'B' })
+      const m1 = r.createTask({ parentId: pA.id, title: 'M1' })
+      const m2 = r.createTask({ parentId: pA.id, title: 'M2' })
+      const t1 = r.createTask({ parentId: m1.id, title: 'T1' })
+      const t2 = r.createTask({ parentId: m1.id, title: 'T2' })
+      const t3 = r.createTask({ parentId: m2.id, title: 'T3' })
+      const mB = r.createTask({ parentId: pB.id, title: 'MB' })
+      const doneT = r.createTask({ parentId: mB.id, title: 'Done T' })
+      r.completeTask(doneT.id)
+      const v2 = r.createTask({ title: 'V2' })
+
+      const active = r.getTree({ view: 'active' })
+      const all = r.getTree({ view: 'all' })
+      const ids = (m: { nodes: { id: number }[] }): number[] => m.nodes.map((x) => x.id)
+
+      // Top-down: every item once, parents before children, one edge per child
+      const down = buildMap(active, { layout: 'down' })
+      assert.deepEqual(ids(down), [v.id, pA.id, m1.id, t1.id, t2.id, m2.id, t3.id, pB.id, mB.id, v2.id])
+      assert.equal(down.edges.length, down.nodes.length - 2) // two roots
+      const n = (id: number) => down.byId.get(id)!
+      // Depth runs down, siblings side by side, parents centred over their children
+      assert.equal(n(v.id).y, 0)
+      assert.ok(n(pA.id).y > n(v.id).y && n(m1.id).y > n(pA.id).y)
+      assert.equal(n(t1.id).y, n(t2.id).y)
+      assert.ok(n(t2.id).x >= n(t1.id).x + MAP_CARD_WIDTH, 'siblings do not overlap')
+      assert.equal(n(m1.id).x, (n(t1.id).x + n(t2.id).x) / 2)
+      assert.ok(n(v2.id).x > n(t3.id).x, 'second root placed after the first')
+      for (const a of down.nodes) {
+        for (const b of down.nodes) {
+          if (a.id >= b.id) continue
+          const apart = a.x + a.width <= b.x || b.x + b.width <= a.x || a.y + a.height <= b.y || b.y + b.height <= a.y
+          assert.ok(apart, `cards ${a.node.title} and ${b.node.title} overlap`)
+        }
+      }
+      const e1 = down.edges.find((e) => e.to === t1.id)!
+      assert.equal(e1.from, m1.id)
+      assert.equal(e1.y1, n(m1.id).y + MAP_CARD_HEIGHT)
+      assert.equal(e1.y2, n(t1.id).y)
+      assert.ok(edgePath(e1, 'down').startsWith(`M${e1.x1},${e1.y1} C`))
+      assert.equal(n(m1.id).childCount, 2)
+      assert.equal(n(t1.id).childCount, 0)
+
+      // Mind map: depth runs right, siblings stacked
+      const right = buildMap(active, { layout: 'right' })
+      const rn = (id: number) => right.byId.get(id)!
+      assert.equal(rn(t1.id).x, rn(t2.id).x)
+      assert.ok(rn(t2.id).y >= rn(t1.id).y + MAP_CARD_HEIGHT)
+      assert.ok(rn(m1.id).x > rn(pA.id).x)
+      assert.equal(right.edges.find((e) => e.to === t1.id)!.x1, rn(m1.id).x + MAP_CARD_WIDTH)
+
+      // Done items: hidden by default, shown faded with showDone
+      assert.ok(!buildMap(all).byId.has(doneT.id))
+      const withDone = buildMap(all, { showDone: true })
+      assert.ok(withDone.byId.get(doneT.id)!.faded)
+      assert.ok(!withDone.byId.get(mB.id)!.faded)
+      // A done item with open items under it stays so the hierarchy holds
+      r.updateTask(m2.id, { status: 'done' })
+      const keepCtx = prepareMapTree(r.getTree({ view: 'all' }))
+      const m2Node = keepCtx[0].children[0].children.find((c) => c.id === m2.id)
+      assert.ok(m2Node && m2Node.status === 'done' && m2Node.children.length === 1)
+      r.updateTask(m2.id, { status: 'todo' })
+
+      // Project filter keeps the vision as the root
+      const onlyB = buildMap(active, { projectId: pB.id })
+      assert.deepEqual(ids(onlyB), [v.id, pB.id, mB.id])
+      assert.equal(buildMap(active, { projectId: 999999 }).nodes.length, 0)
+
+      // Collapse: children hidden, count shown, Up Next items inside counted
+      const folded = buildMap(active, { collapsed: new Set([pA.id]), upNext: [t2.id, mB.id] })
+      assert.ok(!folded.byId.has(m1.id) && !folded.byId.has(t1.id))
+      assert.equal(folded.byId.get(pA.id)!.collapsed, true)
+      assert.equal(folded.byId.get(pA.id)!.hiddenCount, 5)
+      assert.equal(folded.byId.get(pA.id)!.upNextInside, 1)
+      assert.equal(folded.byId.get(mB.id)!.upNext, 1)
+      assert.equal(buildMap(active, { collapsed: new Set([t1.id]) }).byId.get(t1.id)!.collapsed, false) // a leaf can't fold
+      assert.deepEqual([...defaultMapCollapsed(active)].sort((a, b) => a - b), [m1.id, m2.id].sort((a, b) => a - b))
+
+      // Up Next: markers by position; "Up Next only" dims everything off the path
+      const un = buildMap(active, { upNext: [t2.id, mB.id], upNextOnly: true })
+      assert.equal(un.byId.get(t2.id)!.upNext, 0)
+      assert.equal(un.byId.get(t1.id)!.upNext, null)
+      for (const id of [v.id, pA.id, m1.id, t2.id, pB.id, mB.id]) assert.equal(un.byId.get(id)!.dim, false)
+      for (const id of [t1.id, m2.id, t3.id, v2.id]) assert.equal(un.byId.get(id)!.dim, true)
+      assert.ok(un.edges.find((e) => e.to === t1.id)!.dim)
+      assert.ok(!buildMap(active, { upNext: [t2.id] }).nodes.some((x) => x.dim))
+
+      // Branch bounds cover the branch and nothing beside it
+      const bb = branchBounds(down, m1.id)!
+      assert.equal(bb.x, n(t1.id).x)
+      assert.equal(bb.width, n(t2.id).x + MAP_CARD_WIDTH - n(t1.id).x)
+      assert.equal(bb.y, n(m1.id).y)
+      assert.equal(branchBounds(down, 424242), null)
+
+      // Viewport maths
+      const fit = fitRect({ x: 0, y: 0, width: 1000, height: 500 }, 600, 400, 50)
+      assert.equal(fit.zoom, 0.5)
+      assert.equal(fit.x, 50)
+      assert.equal(fit.y, (400 - 250) / 2)
+      assert.equal(fitRect({ x: 0, y: 0, width: 10, height: 10 }, 800, 600).zoom, 1.2) // capped
+      assert.deepEqual(zoomAt({ x: 0, y: 0, zoom: 1 }, 2, 100, 100), { x: -100, y: -100, zoom: 2 }) // cursor point stays put
+      assert.equal(zoomAt({ x: 0, y: 0, zoom: 1 }, 1000, 0, 0).zoom, MAP_MAX_ZOOM)
+      assert.equal(zoomAt({ x: 0, y: 0, zoom: 1 }, 0.0001, 0, 0).zoom, MAP_MIN_ZOOM)
+      assert.deepEqual(worldRect({ x: -100, y: -50, zoom: 2 }, 400, 200), { x: 50, y: 25, width: 200, height: 100 })
+
+      // Only visible cards/edges are returned (virtualization)
+      const vis = visibleInRect(down, { x: n(t1.id).x + 10, y: n(t1.id).y - 5, width: MAP_CARD_WIDTH - 20, height: 20 })
+      assert.deepEqual(vis.nodes.map((x) => x.id), [t1.id])
+      assert.ok(vis.edges.some((e) => e.to === t1.id))
+      assert.equal(visibleInRect(down, { x: -1e6, y: -1e6, width: 10, height: 10 }).nodes.length, 0)
+      assert.equal(visibleInRect(down, down.bounds).nodes.length, down.nodes.length)
+
+      // Hundreds of items lay out quickly, and only a screenful is drawn
+      const big = r.createTask({ title: 'Big' })
+      const bp = r.createTask({ parentId: big.id, title: 'Big project' })
+      for (let i = 0; i < 20; i++) {
+        const bm = r.createTask({ parentId: bp.id, title: `BM${i}` })
+        for (let j = 0; j < 25; j++) r.createTask({ parentId: bm.id, title: `BT${i}.${j}` })
+      }
+      const bigTree = r.getTree({ view: 'active' })
+      const started = performance.now()
+      const bigMap = buildMap(bigTree, { layout: 'right' })
+      const took = performance.now() - started
+      assert.ok(bigMap.nodes.length > 500)
+      assert.ok(took < 500, `layout of ${bigMap.nodes.length} items took ${took.toFixed(0)} ms`)
+      const screen = visibleInRect(bigMap, worldRect({ x: 0, y: 0, zoom: 1 }, 1600, 900))
+      assert.ok(screen.nodes.length < 60, 'only what fits on screen is drawn')
+    } finally {
+      mdb.close()
+    }
+  }
+
+  // Now page (Forge #181): Done → Next, Skip, Back, sessions, the timer following Now, summaries
+  {
+    const ndb = openDatabase(join(dir, 'now.db'))
+    try {
+      const r = new TaskRepository(ndb)
+      const u = new UpNextRepository(ndb)
+      const n = new NowRepository(ndb)
+      const tm = new TimeRepository(ndb)
+      const v = r.createTask({ title: 'V' })
+      const p = r.createTask({ parentId: v.id, title: 'P' })
+      const m = r.createTask({ parentId: p.id, title: 'M' })
+      const a = r.createTask({ parentId: m.id, title: 'A' })
+      const b = r.createTask({ parentId: m.id, title: 'B' })
+      const c = r.createTask({ parentId: m.id, title: 'C' })
+      const t0 = Date.now() - 3 * 3600_000
+      const at = (min: number): Date => new Date(t0 + min * 60_000)
+      const runningId = (): number | null => tm.getRunning()?.entry.taskId ?? null
+
+      // Empty: nothing is Now; the actions explain why
+      let s = n.state()
+      assert.deepEqual([s.current, s.next, s.remaining, s.session, s.autoTimer, s.undo, s.summary], [null, null, 0, null, true, null, null])
+      assert.throws(() => n.completeCurrent(), /Nothing is planned/)
+      assert.throws(() => n.start(), /Nothing is planned/)
+      assert.throws(() => n.pause(), /No session/)
+      assert.throws(() => n.back(), /Nothing to undo/)
+
+      // Plan mode (no session): Done → Next works but starts no timer
+      u.set([a.id, b.id, c.id])
+      s = n.state()
+      assert.deepEqual([s.current?.id, s.next?.id, s.remaining], [a.id, b.id, 3])
+      assert.deepEqual(s.current?.path, ['V', 'P', 'M'])
+      let res = n.completeCurrent({}, at(0))
+      assert.equal(res.completed.status, 'done')
+      assert.deepEqual([res.state.current?.id, res.state.next?.id, res.state.undo], [b.id, c.id, { kind: 'done', id: a.id, title: 'A' }])
+      assert.equal(runningId(), null, 'no timer without a session')
+      // Back reopens it and makes it Now again
+      s = n.back(at(1))
+      assert.equal(r.getTask(a.id)!.status, 'todo')
+      assert.deepEqual([s.current?.id, s.remaining, s.undo], [a.id, 3, null])
+      // Skip moves Now to the end; Back moves it back
+      s = n.skip(at(2))
+      assert.deepEqual(u.get().items.map((i) => i.id), [b.id, c.id, a.id])
+      assert.equal(s.undo?.kind, 'skip')
+      s = n.back(at(3))
+      assert.deepEqual(u.get().items.map((i) => i.id), [a.id, b.id, c.id])
+
+      // Work session: Get started starts Now's timer; Done stops it and starts the next one's
+      s = n.start(at(10))
+      assert.equal(s.session?.paused, false)
+      assert.equal(runningId(), a.id)
+      assert.throws(() => n.start(), /already running/)
+      res = n.completeCurrent({}, at(30))
+      assert.equal(runningId(), b.id, 'the next item timer starts')
+      assert.deepEqual(res.state.session?.done.map((d) => d.title), ['A'])
+      const aEntries = tm.listEntries({ taskId: a.id })
+      assert.equal(aEntries.length, 1)
+      assert.equal(aEntries[0].endedAt, at(30).toISOString(), 'Done stopped its timer')
+      // Pause stops the timer and keeps the place; resume starts it again; paused time doesn't count
+      s = n.pause(at(40))
+      assert.deepEqual([s.session?.paused, runningId(), s.current?.id], [true, null, b.id])
+      assert.equal(s.session?.activeSeconds, 30 * 60)
+      s = n.resume(at(60))
+      assert.deepEqual([s.session?.paused, runningId()], [false, b.id])
+      // Skip in a session: the timer follows the new Now
+      s = n.skip(at(65))
+      assert.deepEqual([s.current?.id, runningId()], [c.id, c.id])
+      // Back after Skip: b is Now again with the timer
+      s = n.back(at(66))
+      assert.deepEqual([s.current?.id, runningId()], [b.id, b.id])
+      // Back after Done in a session: reopens, takes it off the done list, timer on it
+      n.completeCurrent({}, at(70))
+      s = n.back(at(71))
+      assert.deepEqual([s.current?.id, runningId(), s.session?.done.length, r.getTask(b.id)!.status], [b.id, b.id, 1, 'todo'])
+
+      // Changes made elsewhere: the tree's checkbox completes Now -> sync counts it and moves the timer
+      r.completeTask(b.id)
+      s = n.sync(at(80))
+      assert.deepEqual([s.current?.id, runningId()], [c.id, c.id])
+      assert.deepEqual(s.session?.done.map((d) => d.title), ['A', 'B'])
+      assert.equal(n.sync(at(81)).session?.done.length, 2, 'sync is idempotent')
+      // A timer Matt started on something else is left alone when Now changes elsewhere
+      const d = r.createTask({ parentId: m.id, title: 'D' })
+      tm.startTimer(p.id, { now: at(82) })
+      u.set([d.id, c.id])
+      n.sync(at(83))
+      assert.equal(runningId(), p.id)
+      tm.startTimer(d.id, { now: at(84) })
+
+      // Auto-timer off: no timer starts on the next one
+      n.setAutoTimer(false)
+      assert.equal(n.state().autoTimer, false)
+      n.completeCurrent({}, at(90)) // d done
+      assert.equal(runningId(), null, 'Done stopped it and nothing started')
+      n.setAutoTimer(true)
+
+      // The list runs out -> session ends with a summary; Back right after reopens it into the session
+      s = n.completeCurrent({}, at(100)).state // c done
+      assert.equal(s.session, null)
+      assert.equal(s.summary?.reason, 'finished')
+      assert.deepEqual(s.summary?.done.map((x) => x.title), ['A', 'B', 'D', 'C'])
+      assert.equal(s.summary?.seconds, (100 - 10 - 20) * 60, 'active time leaves out the pause')
+      assert.equal(nowSummaryText(s.summary!), 'You finished 4 tasks in 1h 10m')
+      assert.equal(runningId(), null)
+      s = n.back(at(105))
+      assert.deepEqual([s.summary, s.current?.id, s.session?.done.length, runningId()], [null, c.id, 3, c.id])
+      assert.equal(s.session?.activeSeconds, 70 * 60, 'the gap after it ended counts as a pause')
+      // Stop session: unfinished items stay in Up Next, summary kept until dismissed
+      s = n.stop(at(120))
+      assert.deepEqual([s.session, s.summary?.reason, s.current?.id, runningId()], [null, 'stopped', c.id, null])
+      s = n.dismissSummary()
+      assert.equal(s.summary, null)
+      assert.throws(() => n.stop(), /No session/)
+
+      // Skip with nothing after it is refused; a recurring Now leaves the list (it stays open)
+      assert.throws(() => n.skip(), /nothing to skip to/)
+      const rec = r.createTask({ parentId: m.id, title: 'Daily', recurrence: 'daily' })
+      u.set([rec.id, c.id])
+      res = n.completeCurrent()
+      assert.deepEqual([res.completed.status, res.state.current?.id], ['todo', c.id])
+      s = n.back()
+      assert.equal(s.current?.id, rec.id, 'Back puts a recurring item back as Now')
+
+      // Visions can be Now but can't be timed
+      u.set([v.id])
+      n.start(at(130))
+      assert.equal(runningId(), null)
+      n.stop(at(131))
+
+      // The pure helpers
+      assert.equal(
+        sessionActiveSeconds(
+          { startedAt: at(0).toISOString(), pausedAt: at(50).toISOString(), pausedSeconds: 600, currentId: null, done: [] },
+          at(70).toISOString()
+        ),
+        40 * 60
+      )
+      assert.equal(nowSummaryText({ done: [], seconds: 59 }), 'You finished no tasks in 59s')
+    } finally {
+      ndb.close()
+    }
+  }
+
   console.log('db-smoke: all checks passed')
 } finally {
   rmSync(dir, { recursive: true, force: true })

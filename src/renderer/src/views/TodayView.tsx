@@ -6,6 +6,7 @@ import { useForge } from '../store'
 import { eventTimeLabel, eventsOn, longDate } from '../lib'
 import { CountdownCard } from '../components/CountdownCard'
 import { TimerButton } from '../components/Timer'
+import { UpNextCard, UpNextToggle } from '../components/UpNext'
 import { formatDuration } from '@shared/db/model.ts'
 import { AssigneeTag, CheckButton, DeadlineChip, LevelTag, PriorityDot, RecurrenceTag } from '../components/Badges'
 
@@ -15,6 +16,7 @@ export function TodayView(props: {
   onOpenMoney?: () => void
   onOpenSettings: () => void
   onOpenCountdown: () => void
+  onOpenUpNext: () => void
 }): React.JSX.Element {
   const { today: view, tree, events, calendars, countdowns, weekTime } = useForge()
   if (!view) return <div className="view" />
@@ -58,6 +60,7 @@ export function TodayView(props: {
         </header>
 
         <div className="today-scroll">
+          <UpNextCard today={view.today} onOpenTask={props.onOpenTask} onOpenPage={props.onOpenUpNext} />
           <CalendarSection
             today={view.today}
             events={events}
@@ -274,6 +277,7 @@ function TodayRow(props: { task: TaskWithPath; today: string; onOpen: (id: numbe
         </div>
         {t.path.length > 0 && <div className="today-path">{t.path.join(' › ')}</div>}
       </div>
+      <UpNextToggle task={t} />
       <TimerButton task={t} />
       <RecurrenceTag recurrence={t.recurrence} />
       <LevelTag level={t.level} />
@@ -341,6 +345,7 @@ function GoalRow(props: { item: GoalItem; onOpen: (id: number) => void }): React
         </div>
         {t.path.length > 0 && <div className="today-path">{t.path.join(' › ')}</div>}
       </div>
+      {!done && <UpNextToggle task={t} />}
       {!done && <TimerButton task={t} />}
       <LevelTag level={t.level} />
     </div>

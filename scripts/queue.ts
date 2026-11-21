@@ -2,7 +2,9 @@
 // The Claude Code session (see tools/claude-code/work-queue.md) calls it between tasks; every
 // command prints ONE line of JSON on stdout and exits 0 (1 + {"error"} on a bad call).
 //
-//   node scripts/queue.ts start --hours 4 [--force]   begin a session (default 4h, max 16)
+//   node scripts/queue.ts start --hours 4 [--shutdown] [--force]
+//                                                      begin a session (default 4h, max 16);
+//                                                      --shutdown = shut the PC down when it's done
 //   node scripts/queue.ts wait  [--max-seconds 540]    block until a task is ready, time is up, or
 //                                                      max-seconds passes (fits Claude Code's 10-min
 //                                                      Bash limit); polls + heartbeats every 30s
@@ -13,10 +15,24 @@
 //
 // `npm run queue:wait` = `node scripts/queue.ts wait`. Uses the same DB as the app
 // (FORGE_DESK_DB to override). FORGE_DESK_QUEUE_POLL_SECONDS overrides the poll interval (tests).
+//
+// "Shut down when done": when a session with the switch on stops at its time limit (never mid-task),
+// `wait`/`done` run `shutdown /s /t 300 /c "Forge Desk work queue finished"` (cancel: `shutdown /a`)
+// and print `shutdownAt`. FORGE_DESK_SHUTDOWN_CMD (a JSON array, e.g. ["node","stub.js"]) replaces
+// the `shutdown` program, with the same arguments appended; the tests use it so nothing shuts down.
 import { execFileSync } from 'node:child_process'
 import { existsSync, readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
-import { TaskRepository, TaskError, normalizeRepoPath, openDatabase, type QueuePick } from '../src/shared/db/index.ts'
+import {
+  QUEUE_SHUTDOWN_DELAY_SECONDS,
+  QUEUE_TIME_LIMIT_REASON,
+  TaskRepository,
+  TaskError,
+  formatQueueTime,
+  normalizeRepoPath,
+  openDatabase,
+  type QueuePick
+} from '../src/shared/db/index.ts'
 
 const MAX_BLOCKED_IN_A_ROW = 3
 const args = process.argv.slice(2)
@@ -57,6 +73,31 @@ function repoProblem(pick: QueuePick, sessionDir: string): { reason: string; roo
   return null
 }
 
+/**
+ * If the session just ended at its time limit with "shut down when done" on (and no task running),
+ * schedule the Windows shutdown and record it. Returns the fields to add to the printed JSON.
+ */
+function shutdownIfDue(): { shutdownAt?: string; shutdownError?: string } {
+  if (!repo.queueShutdownDue()) return {}
+  const override = process.env.FORGE_DESK_SHUTDOWN_CMD
+  const [program, ...pre] = override ? (JSON.parse(override) as string[]) : ['shutdown']
+  const args = [...pre, '/s', '/t', String(QUEUE_SHUTDOWN_DELAY_SECONDS), '/c', 'Forge Desk work queue finished']
+  const at = new Date(Date.now() + QUEUE_SHUTDOWN_DELAY_SECONDS * 1000)
+  try {
+    execFileSync(program, args, { stdio: ['ignore', 'pipe', 'pipe'] })
+  } catch (err) {
+    const e = err as { stderr?: Buffer; message?: string }
+    return { shutdownError: `couldn't schedule the shutdown: ${(e.stderr?.toString().trim() || e.message) ?? 'unknown error'}` }
+  }
+  const time = formatQueueTime(at.toISOString(), 'en-US')
+  repo.queueShutdownScheduled(
+    at,
+    `Work queue finished (time limit reached). Shutting down this PC at ${time}, as asked ("shut down when done"). ` +
+      'To cancel, run `shutdown /a` within 5 minutes.'
+  )
+  return { shutdownAt: at.toISOString() }
+}
+
 function blockPick(pick: QueuePick, reason: string): number {
   repo.queueBegin(pick.task.id)
   repo.addNote(pick.task.id, `Blocked by /work-queue: ${reason}. Nothing was started. Fix that, then set this back to todo.`, 'claude-code')
@@ -71,10 +112,10 @@ async function wait(): Promise<void> {
   const skipped: { taskId: number; title: string; reason: string }[] = []
   for (;;) {
     const q = repo.queueHeartbeat()
-    if (q.status === 'stopped') return print({ event: 'stopped', reason: q.stoppedReason, skipped })
+    if (q.status === 'stopped') return print({ event: 'stopped', reason: q.stoppedReason, skipped, ...shutdownIfDue() })
     if (q.endsAt && Date.now() >= Date.parse(q.endsAt)) {
-      repo.queueStop('time limit reached')
-      return print({ event: 'stopped', reason: 'time limit reached', skipped })
+      repo.queueStop(QUEUE_TIME_LIMIT_REASON)
+      return print({ event: 'stopped', reason: QUEUE_TIME_LIMIT_REASON, skipped, ...shutdownIfDue() })
     }
     if (!q.paused) {
       const pick = repo.nextQueueTask()
@@ -115,8 +156,9 @@ try {
   switch (cmd) {
     case 'start': {
       const hours = Number(flag('hours') ?? 4)
-      const q = repo.queueStart(hours, { force: args.includes('--force') })
-      print({ event: 'started', endsAt: q.endsAt, hours })
+      const shutdownWhenDone = args.includes('--shutdown')
+      const q = repo.queueStart(hours, { force: args.includes('--force'), shutdownWhenDone })
+      print({ event: 'started', endsAt: q.endsAt, hours, shutdownWhenDone })
       break
     }
     case 'wait':
@@ -143,9 +185,11 @@ try {
       let reason: string | null = null
       if (queue.status === 'stopped') [next, reason] = ['stop', queue.stoppedReason]
       else if (queue.blockedStreak >= MAX_BLOCKED_IN_A_ROW) [next, reason] = ['stop', `${MAX_BLOCKED_IN_A_ROW} tasks in a row ended blocked`]
-      else if (queue.endsAt && Date.now() >= Date.parse(queue.endsAt)) [next, reason] = ['stop', 'time limit reached']
+      else if (queue.endsAt && Date.now() >= Date.parse(queue.endsAt)) [next, reason] = ['stop', QUEUE_TIME_LIMIT_REASON]
       if (next === 'stop' && queue.status !== 'stopped') repo.queueStop(reason!)
-      print({ event: 'done', taskId: id, taskStatus, blockedStreak: queue.blockedStreak, next, reason })
+      // The task has finished (queueEnd cleared it), so a time-limit stop may shut the PC down now.
+      const shutdown = next === 'stop' ? shutdownIfDue() : {}
+      print({ event: 'done', taskId: id, taskStatus, blockedStreak: queue.blockedStreak, next, reason, ...shutdown })
       break
     }
     case 'stop': {
@@ -162,7 +206,7 @@ try {
       process.stdout.write(readFileSync(resolve(import.meta.dirname, '../tools/claude-code/next-task.md'), 'utf8'))
       break
     default:
-      throw new TaskError('usage: queue start|wait|done <id>|stop [reason]|status|brief')
+      throw new TaskError('usage: queue start [--hours N] [--shutdown] [--force]|wait|done <id>|stop [reason]|status|brief')
   }
 } catch (err) {
   print({ error: err instanceof Error ? err.message : String(err) })

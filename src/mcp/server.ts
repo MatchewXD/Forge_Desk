@@ -26,8 +26,17 @@ import {
   TaskRepository,
   TIME_GROUPS,
   TimeRepository,
+  type TimeGroupBy,
+  VideoRepository,
+  describeCorrelation,
+  UpNextRepository,
+  NowRepository,
+  nowSummaryText,
   WatchRepository,
   formatDuration,
+  formatHours,
+  lifetimeMark,
+  type LifetimeNode,
   addDays,
   defaultDbPath,
   recapToMarkdown,
@@ -56,6 +65,9 @@ const email = new EmailService(db, { credentials: new DpapiCredentialStore() })
 const countdowns = new CountdownRepository(db, repo)
 const ideas = new IdeaRepository(db)
 const time = new TimeRepository(db)
+const videos = new VideoRepository(db)
+const upNext = new UpNextRepository(db)
+const nowPage = new NowRepository(db)
 // get_brief shows the same cards as the app, except Money: only when Matt turned on "Let Claude read
 // money summaries" (checked on every call, like get_money_summary).
 let briefMoney: MoneyService | null = null
@@ -127,6 +139,15 @@ const dailyMinimum = z
 const finishBy = date
   .nullable()
   .describe('Milestones/tasks only: target date for finishing a daily-minimum goal (null clears it)')
+const workTypeId = z
+  .number()
+  .int()
+  .positive()
+  .nullable()
+  .describe(
+    "Kind of work for time reports (id from list_work_types). Not on visions. A project's work type is the " +
+      'default for everything under it; milestones/tasks can override. null = inherit from the parent'
+  )
 
 const HIERARCHY =
   'Hierarchy (strict, one level per step): vision > project > milestone > task > microtask. ' +
@@ -217,7 +238,8 @@ server.registerTool(
       assignee: assignee.optional().describe("Default 'me'"),
       repo_path: repoPath.optional(),
       daily_minimum: dailyMinimum.optional(),
-      finish_by: finishBy.optional()
+      finish_by: finishBy.optional(),
+      work_type_id: workTypeId.optional()
     }
   },
   (a) =>
@@ -234,7 +256,8 @@ server.registerTool(
         assignee: a.assignee,
         repoPath: a.repo_path,
         dailyMinimum: a.daily_minimum,
-        finishBy: a.finish_by
+        finishBy: a.finish_by,
+        workTypeId: a.work_type_id
       })
     )
 )
@@ -260,12 +283,19 @@ server.registerTool(
       assignee: assignee.optional(),
       repo_path: repoPath.optional(),
       daily_minimum: dailyMinimum.optional(),
-      finish_by: finishBy.optional()
+      finish_by: finishBy.optional(),
+      work_type_id: workTypeId.optional()
     }
   },
-  ({ id, repo_path, daily_minimum, finish_by, ...patch }) =>
+  ({ id, repo_path, daily_minimum, finish_by, work_type_id, ...patch }) =>
     run(() =>
-      repo.updateTask(id, { ...patch, repoPath: repo_path, dailyMinimum: daily_minimum, finishBy: finish_by })
+      repo.updateTask(id, {
+        ...patch,
+        repoPath: repo_path,
+        dailyMinimum: daily_minimum,
+        finishBy: finish_by,
+        workTypeId: work_type_id
+      })
     )
 )
 
@@ -354,6 +384,23 @@ server.registerTool(
     annotations: { idempotentHint: true }
   },
   (a) => run(() => repo.setQueuePaused(a.paused))
+)
+
+server.registerTool(
+  'set_queue_shutdown_when_done',
+  {
+    title: 'Shut down the PC when the work queue is done',
+    description:
+      'Switch "shut down the PC when done" on (on=true) or off for the current /work-queue run. When the ' +
+      'run reaches its time limit and no task is running, the runner schedules a Windows shutdown with a ' +
+      '5-minute warning (Matt can cancel it with `shutdown /a`); it never shuts down mid-task, and never ' +
+      'when the run stops for another reason (stopped by Matt, 3 blocked in a row). get_queue_status shows ' +
+      'shutdownWhenDone and, once scheduled, shutdownAt. Fails if the queue is stopped (start it with ' +
+      '"/work-queue <hours> shutdown" in Claude Code).',
+    inputSchema: { on: z.boolean() },
+    annotations: { idempotentHint: true }
+  },
+  (a) => run(() => repo.setQueueShutdownWhenDone(a.on))
 )
 
 server.registerTool(
@@ -781,6 +828,167 @@ server.registerTool(
     })
 )
 
+// ---- Up Next (Forge #176) ----
+const upNextItem = (t: ReturnType<typeof upNext.get>['items'][number]) => ({
+  id: t.id,
+  title: t.title,
+  level: t.level,
+  status: t.status,
+  priority: t.priority,
+  deadline: t.deadline,
+  path: t.path,
+  description: t.description
+})
+/** The Now page's session (Forge #181), or null in plan mode, plus the last summary while it is shown. */
+const nowSessionView = (): object => {
+  const s = nowPage.state()
+  return {
+    session: s.session
+      ? {
+          startedAt: s.session.startedAt,
+          paused: s.session.paused,
+          activeSeconds: s.session.activeSeconds,
+          active: formatDuration(s.session.activeSeconds),
+          doneCount: s.session.done.length,
+          done: s.session.done.map((d) => d.title)
+        }
+      : null,
+    lastSessionSummary: s.summary ? { ...s.summary, text: nowSummaryText(s.summary) } : null,
+    autoTimer: s.autoTimer
+  }
+}
+const upNextView = (): object => {
+  const { items } = upNext.get()
+  return {
+    now: items[0] ? upNextItem(items[0]) : null,
+    next: items[1] ? upNextItem(items[1]) : null,
+    remaining: items.length,
+    ...nowSessionView(),
+    items: items.map((t) => ({
+      position: t.position,
+      id: t.id,
+      title: t.title,
+      level: t.level,
+      status: t.status,
+      priority: t.priority,
+      deadline: t.deadline,
+      assignee: t.assignee,
+      path: t.path,
+      addedAt: t.addedAt
+    }))
+  }
+}
+
+server.registerTool(
+  'get_up_next',
+  {
+    title: 'Get Up Next',
+    description:
+      "Matt's Up Next list: a short, ordered list of items he picked to work on next. `now` (= items[0]) is the " +
+      'current task shown on the Now page, `next` the one after it, and `session` the running work session ' +
+      '(null when none: Matt is planning). When Matt says he is done with the current task, use complete_current. ' +
+      'Completing an item removes it, so the next one becomes Now. With include_suggestions: true, also returns ' +
+      'planning candidates (in progress, overdue, due today, today’s daily-minimum items, due soon, Claude Code ' +
+      'items waiting in review) that are not in the list yet, each with its reasons. Suggestions are only ' +
+      'suggestions: agree on the list with Matt before setting it.',
+    inputSchema: {
+      include_suggestions: z.boolean().optional().describe('Also return planning candidates (default false)')
+    },
+    annotations: { readOnlyHint: true }
+  },
+  (a) =>
+    run(() => ({
+      ...upNextView(),
+      ...(a.include_suggestions
+        ? {
+            suggestions: upNext.suggestions().map((s) => ({
+              id: s.task.id,
+              title: s.task.title,
+              level: s.task.level,
+              status: s.task.status,
+              deadline: s.task.deadline,
+              path: s.task.path,
+              reasons: s.reasons
+            }))
+          }
+        : {})
+    }))
+)
+
+server.registerTool(
+  'set_up_next',
+  {
+    title: 'Set Up Next',
+    description:
+      'Replace the whole Up Next list with these item ids, in order (the first is Now). Any level; done items ' +
+      'and duplicates are refused. An empty list clears it. Returns the new list.',
+    inputSchema: { ids: z.array(id).describe('Item ids in order, Now first') },
+    annotations: { idempotentHint: true }
+  },
+  (a) =>
+    run(() => {
+      upNext.set(a.ids)
+      return upNextView()
+    })
+)
+
+server.registerTool(
+  'add_to_up_next',
+  {
+    title: 'Add to Up Next',
+    description:
+      'Add an item to Up Next at a position (0 = Now; default: the end). If it is already in the list it moves ' +
+      'there. Done items are refused. Returns the new list.',
+    inputSchema: {
+      id: id.describe('Item id'),
+      position: z.number().int().min(0).optional().describe('0-based position, 0 = Now (default: the end)')
+    },
+    annotations: { idempotentHint: true }
+  },
+  (a) =>
+    run(() => {
+      upNext.add(a.id, a.position)
+      return upNextView()
+    })
+)
+
+server.registerTool(
+  'remove_from_up_next',
+  {
+    title: 'Remove from Up Next',
+    description: 'Take an item off the Up Next list (the item itself is not changed). Returns the new list.',
+    inputSchema: { id: id.describe('Item id') },
+    annotations: { idempotentHint: true }
+  },
+  (a) =>
+    run(() => {
+      upNext.remove(a.id)
+      return upNextView()
+    })
+)
+
+server.registerTool(
+  'complete_current',
+  {
+    title: 'Complete current (Done → Next)',
+    description:
+      "Matt finished the current task (Now, the first item of Up Next): mark it done, stop its timer, and return " +
+      "the new Now. Same as the big Done → Next button on the Now page: in a running session the next item's " +
+      'timer starts (if auto-timer is on) and the session ends with a summary when the list runs out. Use this ' +
+      "to answer \"I'm done, what's next?\" in one step. Refused when Up Next is empty. cascade: also complete " +
+      'its open sub-items.',
+    inputSchema: {
+      cascade: z.boolean().optional().describe('Also mark its open sub-items done (default false)')
+    }
+  },
+  (a) =>
+    run(() => {
+      nowPage.sync()
+      const { completed } = nowPage.completeCurrent({ cascade: a.cascade })
+      return { completed: { id: completed.id, title: completed.title, status: completed.status, deadline: completed.deadline }, ...upNextView() }
+    })
+)
+
 // ---- Idea Vault ----
 const ideaStatus = z
   .enum(IDEA_STATUSES)
@@ -896,15 +1104,33 @@ server.registerTool(
   {
     title: 'Start timer',
     description:
-      "Start the user's time-tracking timer on an item (project, milestone, task or micro-task; not a vision). " +
-      'Only one timer runs at a time: a running timer on another item is stopped first (its time is kept). ' +
-      'Starting the item that is already running changes nothing. The timer shows in the Forge Desk sidebar.',
+      "Start the user's time-tracking timer, like Clockify: a free-text description (note) plus an item " +
+      '(task_id: project, milestone, task or micro-task; not a vision), a time category (category_id, see ' +
+      'list_time_categories), or a Clockify-style client + project by name (found or created; e.g. client ' +
+      '"Together Forge", project "Reviews"). Give at least one of task_id / category_id / project. Only one ' +
+      'timer runs at a time: a running timer is stopped first (its time is kept). Starting the same item and ' +
+      'category again changes nothing unless a different note is given (that starts a new entry). The timer ' +
+      'shows in the Forge Desk sidebar.',
     inputSchema: {
-      task_id: id,
-      note: z.string().optional().describe('Optional note on the time entry')
+      task_id: id.optional().describe('The item to track time on'),
+      category_id: id.optional().describe('A time category (client › project) from list_time_categories'),
+      client: z.string().optional().describe('With project: the Clockify-style client (umbrella), e.g. "Big Picture"'),
+      project: z.string().optional().describe('A Clockify-style project name; the category is created if new'),
+      note: z.string().optional().describe('Description of the work ("Reviewing new Forge Desk features")'),
+      work_type_id: id.optional().describe("Work type for this entry only (default: the item's, see list_work_types)")
     }
   },
-  (a) => run(() => time.startTimer(a.task_id, { note: a.note }))
+  (a) =>
+    run(() =>
+      time.start({
+        taskId: a.task_id,
+        categoryId: a.category_id,
+        client: a.client,
+        project: a.project,
+        note: a.note,
+        workTypeId: a.work_type_id
+      })
+    )
 )
 
 server.registerTool(
@@ -936,12 +1162,16 @@ server.registerTool(
       'per day/week/month buckets, and per project › milestone › task rows (seconds include sub-items; ' +
       'ownSeconds is time logged on the item itself). Imported Clockify time that was kept as imported shows as ' +
       '"Clockify: <project>" rows. Defaults: this week (Monday to today), grouped by day. Also returns the ' +
-      'running timer and, with include_entries, the individual entries.',
+      'running timer and, with include_entries, the individual entries. `byWorkType` = time per work type ' +
+      "(Video editing, Website development, …: an entry's own work type, else its item's, else the nearest " +
+      "ancestor's; \"No work type\" when none). group_by=work_type returns the per-work-type totals as `groups`, " +
+      'each split per project, instead of day buckets. work_type_id filters to one work type (null = none).',
     inputSchema: {
       from: date.optional().describe('First day (YYYY-MM-DD); default Monday of this week'),
       to: date.optional().describe('Last day (YYYY-MM-DD); default today'),
       project_id: id.optional().describe('Only this project'),
-      group_by: z.enum(TIME_GROUPS).optional(),
+      work_type_id: id.nullable().optional().describe('Only this work type (null = time with no work type)'),
+      group_by: z.enum([...TIME_GROUPS, 'work_type']).optional(),
       include_entries: z.boolean().optional().describe('Also list the entries (newest first, max 200)')
     },
     annotations: { readOnlyHint: true }
@@ -952,18 +1182,183 @@ server.registerTool(
       const dow = new Date().getDay()
       const from = a.from ?? addDays(today, -((dow + 6) % 7))
       const to = a.to ?? today
-      const report = time.getReport({ from, to, projectId: a.project_id ?? null, groupBy: a.group_by })
+      const byType = a.group_by === 'work_type'
+      const query = {
+        from,
+        to,
+        projectId: a.project_id ?? null,
+        workTypeId: a.work_type_id,
+        groupBy: byType ? undefined : (a.group_by as TimeGroupBy | undefined)
+      }
+      const report = time.getReport(query)
+      const list = time.listEntries({ from, to, underId: a.project_id, workTypeId: a.work_type_id })
       const entries = a.include_entries
-        ? time
-            .listEntries({ from, to, underId: a.project_id, limit: 200 })
-            .map(({ importClient: _c, importTask: _t, ...e }) => e)
+        ? list.slice(0, 200).map(({ importClient: _c, importTask: _t, ...e }) => e)
+        : undefined
+      const byWorkType = report.byWorkType.map((t) => ({ ...t, duration: formatDuration(t.seconds) }))
+      const groups = byType
+        ? byWorkType.map((t) => {
+            const perProject = new Map<string, { projectId: number | null; title: string; seconds: number }>()
+            for (const e of list) {
+              if ((e.workType?.id ?? null) !== t.workTypeId) continue
+              const title = e.projectId !== null ? e.path[0] ?? e.title : e.title
+              const key = e.projectId !== null ? `p${e.projectId}` : title
+              const p = perProject.get(key) ?? { projectId: e.projectId, title, seconds: 0 }
+              p.seconds += e.seconds
+              perProject.set(key, p)
+            }
+            const projects = [...perProject.values()]
+              .sort((x, y) => y.seconds - x.seconds)
+              .map((p) => ({ ...p, duration: formatDuration(p.seconds) }))
+            return { ...t, projects }
+          })
         : undefined
       return {
         ...report,
+        groupBy: byType ? 'work_type' : report.groupBy,
+        buckets: byType ? undefined : report.buckets,
+        groups,
         total: formatDuration(report.totalSeconds),
         rows: report.rows.map((r) => ({ ...r, duration: formatDuration(r.seconds) })),
+        byWorkType,
         running: time.getRunning(),
         entries
+      }
+    })
+)
+
+server.registerTool(
+  'list_work_types',
+  {
+    title: 'List work types',
+    description:
+      'The editable list of work types (kinds of work, like Clockify tags: Video editing, Website development, ' +
+      "Game development, …) with their ids. Set one on an item with update_task work_type_id (a project's work " +
+      'type is the default for everything under it; milestones/tasks can override), or per timer with ' +
+      'start_timer work_type_id. The list itself is edited in the app (Time › Work types).',
+    inputSchema: {},
+    annotations: { readOnlyHint: true }
+  },
+  () => run(() => ({ workTypes: time.listWorkTypes() }))
+)
+
+server.registerTool(
+  'list_time_categories',
+  {
+    title: 'List time categories',
+    description:
+      'Time categories: Clockify client › project pairs from the Clockify import (source "clockify") and ones ' +
+      'typed into a free-text timer ("manual"), with their entry count, total seconds, first/last entry and the ' +
+      'Forge Desk item each is linked to (taskId; null = unlinked, its time shows under its own label). A linked ' +
+      "category's time rolls up to that item and its parents. suggestedTaskId = an item with the same title.",
+    inputSchema: {
+      unlinked_only: z.boolean().optional().describe('Only categories not linked to an item')
+    },
+    annotations: { readOnlyHint: true }
+  },
+  (a) =>
+    run(() => {
+      const list = time.listCategories().filter((c) => !a.unlinked_only || c.taskId === null)
+      return { categories: list.map((c) => ({ ...c, duration: formatDuration(c.seconds) })) }
+    })
+)
+
+server.registerTool(
+  'update_time_category',
+  {
+    title: 'Update time category',
+    description:
+      'Link a time category (Clockify client › project) to a Forge Desk item so its time rolls up there ' +
+      '(task_id: project, milestone, task or micro-task; null unlinks), or rename its client / project. ' +
+      'No board tasks are created.',
+    inputSchema: {
+      id,
+      task_id: id.nullable().optional().describe('Item to link to (null = unlink)'),
+      client: z.string().optional(),
+      name: z.string().optional().describe('Project name')
+    }
+  },
+  (a) => run(() => time.updateCategory(a.id, { taskId: a.task_id, client: a.client, name: a.name }))
+)
+
+server.registerTool(
+  'get_lifetime_time',
+  {
+    title: 'Get lifetime time totals',
+    description:
+      'All time ever tracked (including the imported Clockify history): per vision › project › milestone ' +
+      '(time on an item or on a category linked to it), per Clockify client › project, time on no item, and ' +
+      'per work type. Each total has a "duration" and "hours" text, and visions/projects carry their last ' +
+      'reached hour mark (1, 5, 10, 25, 50, 100, 250, 500, 1000 … h) and the next one.',
+    inputSchema: {},
+    annotations: { readOnlyHint: true }
+  },
+  () =>
+    run(() => {
+      const life = time.getLifetime()
+      const node = (n: LifetimeNode): unknown => ({
+        ...n,
+        hours: formatHours(n.seconds),
+        mark: lifetimeMark(n.seconds),
+        children: n.children.map(node)
+      })
+      return {
+        ...life,
+        total: formatHours(life.totalSeconds),
+        visions: life.visions.map(node),
+        clients: life.clients.map((c) => ({
+          ...c,
+          hours: formatHours(c.seconds),
+          projects: c.projects.map((p) => ({ ...p, hours: formatHours(p.seconds) }))
+        }))
+      }
+    })
+)
+
+server.registerTool(
+  'get_video_stats',
+  {
+    title: 'Get video stats (time spent vs views)',
+    description:
+      "Matt's YouTube videos with the time spent on each (from the linked time category / item, incl. the " +
+      'imported Clockify history) and their public stats (views, likes, comments, duration, publish date; ' +
+      'refreshed daily by the app from the YouTube Data API): hours, views per hour, likes per 1k views, days ' +
+      'since publish, notes (concept, thumbnail idea), and a summary with the log-scale correlation of hours ' +
+      'vs views. Read-only; reads what the app last stored. Use it to analyse whether time, concept or both ' +
+      'drive views.',
+    inputSchema: {
+      group: z.string().optional().describe('Only this channel / client (e.g. "MatchewXD Game Guides", "Together Forge")'),
+      video_id: z.number().int().positive().optional().describe('One video (Forge Desk id) with its daily history'),
+      include_history: z.boolean().optional().describe("Add each video's daily view/like/comment snapshots (default false)")
+    },
+    annotations: { readOnlyHint: true }
+  },
+  ({ group, video_id, include_history }) =>
+    run(() => {
+      const shape = (v: ReturnType<typeof videos.list>['videos'][number]): Record<string, unknown> => ({
+        ...v,
+        hours: Math.round((v.trackedSeconds / 3600) * 100) / 100,
+        hoursText: formatHours(v.trackedSeconds),
+        viewsPerHour: v.viewsPerHour === null ? null : Math.round(v.viewsPerHour * 10) / 10,
+        likesPer1k: v.likesPer1k === null ? null : Math.round(v.likesPer1k * 10) / 10,
+        ...(include_history || video_id ? { history: videos.history(v.id) } : {})
+      })
+      if (video_id) {
+        const v = videos.get(video_id)
+        if (!v) throw new Error(`Video ${video_id} not found`)
+        return shape(v)
+      }
+      const list = videos.list({ group })
+      return {
+        groups: list.groups,
+        lastRefreshAt: list.lastRefreshAt,
+        lastRefreshError: list.lastRefreshError,
+        summary: {
+          ...list.summary,
+          totalHours: Math.round((list.summary.totalSeconds / 3600) * 10) / 10,
+          correlation: describeCorrelation(list.summary.logCorrelation)
+        },
+        videos: list.videos.map(shape)
       }
     })
 )
