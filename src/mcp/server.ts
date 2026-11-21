@@ -33,6 +33,10 @@ import {
   NowRepository,
   nowSummaryText,
   WatchRepository,
+  WATCH_CHANNEL_MODES,
+  WindowsCredentialStore,
+  DEFAULT_CREDENTIAL_TARGET,
+  type FetchLike,
   formatDuration,
   formatHours,
   lifetimeMark,
@@ -60,6 +64,24 @@ const repo = new TaskRepository(db)
 const assets = new AssetRepository(db)
 const website = new WebsiteTaskboardService()
 const watch = new WatchRepository(db)
+// Watch List channels added from chat are resolved the same way the app does (resolveChannel in
+// watch-feed.ts, global fetch). FORGE_DESK_YOUTUBE_ORIGIN (tests only) sends those requests to a
+// local fake YouTube instead.
+const youtubeOrigin = process.env.FORGE_DESK_YOUTUBE_ORIGIN?.replace(/\/+$/, '')
+const youtubeFetch: FetchLike | undefined = youtubeOrigin
+  ? (url, init) => globalThis.fetch(url.replace(/^https:\/\/www\.youtube\.com/, youtubeOrigin), init)
+  : undefined
+// Only "is the Anthropic API key there?" is ever asked: the key itself never reaches this process.
+// FORGE_DESK_CRED_PREFIX (tests) points at a throwaway credential name instead of the app's.
+const credPrefix = process.env.FORGE_DESK_CRED_PREFIX
+const anthropicKeyStore = new WindowsCredentialStore(credPrefix ? `${credPrefix}/AnthropicApiKey` : DEFAULT_CREDENTIAL_TARGET)
+async function hasAnthropicKey(): Promise<boolean | null> {
+  try {
+    return await anthropicKeyStore.has()
+  } catch {
+    return null // couldn't check (e.g. not on Windows)
+  }
+}
 const calendars = new CalendarService()
 const email = new EmailService(db, { credentials: new DpapiCredentialStore() })
 const countdowns = new CountdownRepository(db, repo)
@@ -583,7 +605,10 @@ server.registerTool(
       'toRead (the Read list), each with summary { status: done | pending | failed, tldr, keyPoints, ' +
       'moments (timestamped links, only with include_descriptions), durationSeconds }. Relay the tldr and key ' +
       "points when the user asks what's new. A video with no captions stays in unwatched with summary.status " +
-      "'no_transcript'. mark_watched marks Read list items read. summaries = model, monthly cap and spending.",
+      "'no_transcript'. mark_watched marks Read list items read. summaries = model, monthly cap and spending, " +
+      'plus hasApiKey (is the Anthropic API key saved in Windows Credential Manager: true / false, null = ' +
+      "couldn't check) and canRun (key saved and the monthly cap not reached). When hasApiKey is false, " +
+      'Summarize channels wait: tell the user to add the key in the app (Watch List > Summaries).',
     inputSchema: {
       include_descriptions: z
         .boolean()
@@ -593,8 +618,9 @@ server.registerTool(
     annotations: { readOnlyHint: true }
   },
   (a) =>
-    run(() => {
+    run(async () => {
       const list = watch.getWatchList()
+      const hasApiKey = await hasAnthropicKey()
       const full = a.include_descriptions !== false
       type Video = (typeof list.unwatched)[number]
       // Short form of a summary: what Claude needs to relay it, not the queue's internals.
@@ -613,6 +639,7 @@ server.registerTool(
       }
       return {
         ...list,
+        summaries: { ...list.summaries, hasApiKey, canRun: hasApiKey === true && !list.summaries.capReached },
         unwatched: list.unwatched.map(shape),
         toRead: list.toRead.map(shape),
         recentlyWatched: list.recentlyWatched.map(shape),
@@ -638,6 +665,95 @@ server.registerTool(
   },
   (a) =>
     run(() => (a.unwatched ? a.video_ids.map((v) => watch.markUnwatched(v)) : watch.markWatched(a.video_ids)))
+)
+
+const watchMode = z
+  .enum(WATCH_CHANNEL_MODES)
+  .describe("'watch' = new videos go on the Watch List; 'summarize' = each new video gets a Claude summary on the Read list")
+const channelId = z.string().min(1).describe('The channel id (UC…) from get_watch_list channels[].channelId')
+/** A channel as Claude needs it to confirm the change to the user. */
+const channelOut = (c: ReturnType<WatchRepository['listChannels']>[number]) => ({
+  channelId: c.channelId,
+  title: c.title,
+  url: c.url,
+  mode: c.mode,
+  hideShorts: c.hideShorts,
+  addedAt: c.addedAt
+})
+
+server.registerTool(
+  'add_watch_channel',
+  {
+    title: 'Follow a YouTube channel on the Watch List',
+    description:
+      'Follow a YouTube channel, like Add channel on the Watch List page. Accepts a channel URL, an @handle or a ' +
+      'channel id (UC…); handles and URLs are looked up on YouTube the same way the app does. Returns the ' +
+      "channel's title: tell the user and check it's the channel he meant (e.g. the main channel, not a clips " +
+      'channel). The channel starts empty: only videos published from now on appear. Following a channel that ' +
+      'is already on the list is refused and nothing changes (use update_watch_channel to change it). The app ' +
+      'checks new channels on its next feed check (every 45 min while open).',
+    inputSchema: {
+      url_or_handle: z.string().min(1).describe('Channel URL, @handle or channel id (UC…)'),
+      mode: watchMode.optional().describe("Default 'watch'. 'summarize' = Claude summaries on the Read list (needs the API key)"),
+      hide_shorts: z.boolean().optional().describe('Hide Shorts from this channel (default true)')
+    }
+  },
+  (a) =>
+    run(async () => {
+      const c = await watch.addChannelFromInput(a.url_or_handle, {
+        hideShorts: a.hide_shorts ?? true,
+        mode: a.mode,
+        fetch: youtubeFetch
+      })
+      return { added: true, channel: channelOut(c) }
+    })
+)
+
+server.registerTool(
+  'update_watch_channel',
+  {
+    title: 'Change a Watch List channel',
+    description:
+      "Change a followed channel's mode (watch / summarize) and/or Hide Shorts. Switching to summarize queues " +
+      "summaries for the channel's unwatched videos (the app works through them while open, needs the " +
+      'Anthropic API key; see get_watch_list summaries.hasApiKey); switching back to watch puts them on the ' +
+      'Watch List again.',
+    inputSchema: {
+      channel_id: channelId,
+      mode: watchMode.optional(),
+      hide_shorts: z.boolean().optional()
+    },
+    annotations: { idempotentHint: true }
+  },
+  (a) =>
+    run(() => {
+      if (a.mode === undefined && a.hide_shorts === undefined) throw new Error('Nothing to change: pass mode and/or hide_shorts')
+      let c = watch.getChannel(a.channel_id)
+      if (!c) throw new Error(`Not following channel ${a.channel_id}`)
+      if (a.hide_shorts !== undefined) c = watch.setHideShorts(a.channel_id, a.hide_shorts)
+      if (a.mode !== undefined) c = watch.setChannelMode(a.channel_id, a.mode)
+      return channelOut(c)
+    })
+)
+
+server.registerTool(
+  'remove_watch_channel',
+  {
+    title: 'Stop following a Watch List channel',
+    description:
+      'Stop following a channel. Its unwatched videos and pending summaries leave the lists; videos already ' +
+      'watched or read stay in the history (recentlyWatched / recentlyRead). Adding it again later starts ' +
+      'empty from then.',
+    inputSchema: { channel_id: channelId },
+    annotations: { destructiveHint: true }
+  },
+  (a) =>
+    run(() => {
+      const c = watch.getChannel(a.channel_id)
+      if (!c) throw new Error(`Not following channel ${a.channel_id}`)
+      watch.removeChannel(a.channel_id)
+      return { removed: true, channelId: c.channelId, title: c.title }
+    })
 )
 
 server.registerTool(

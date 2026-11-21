@@ -505,9 +505,9 @@ try {
   // Migrations 15-19 again came from parallel branches (Forge #188): #178 work types "15", #182 time
   // categories "16" and #180 Video Stats "17" (a chain), #176 Up Next "15" (also in #177 and #181) and
   // #183 queue shutdown "15". Renumbered 15 work types, 16 time categories, 17 Video Stats, 18 Up Next,
-  // 19 queue shutdown.
+  // 19 queue shutdown. 20 (Forge #199) = watch_channels.removed_at (soft remove keeps watched history).
   {
-    assert.equal(SCHEMA_VERSION, 19)
+    assert.equal(SCHEMA_VERSION, 20)
     const tableExists = (d: DatabaseSync, name: string): boolean =>
       d.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name) !== undefined
     const columnExists = (d: DatabaseSync, table: string, col: string): boolean =>
@@ -604,6 +604,7 @@ try {
             v.name
           )
           assert.ok(columnExists(d, 'time_entries', 'category_id') && columnExists(d, 'time_entries', 'billable'), v.name)
+          assert.ok(columnExists(d, 'watch_channels', 'removed_at'), `${v.name}: migration 20`)
           assert.deepEqual(
             (d.prepare('SELECT task_id FROM up_next').all() as { task_id: number }[]).map((x) => x.task_id),
             v.apply.includes(18) ? [2] : [],

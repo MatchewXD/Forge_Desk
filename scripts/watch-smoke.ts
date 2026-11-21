@@ -260,10 +260,30 @@ try {
   assert.equal(recent.length, WATCH_RECENT_LIMIT)
   assert.equal(recent[0].videoId, many.at(-1)!.id) // most recently watched first
 
-  // Removing a channel takes its videos with it.
+  // Removing a channel (Forge #199) drops its unwatched / seen videos but keeps the watched history.
+  assert.equal(watch.getVideo('oShort')!.status, 'unwatched')
   watch.removeChannel(OTHER)
   assert.equal(watch.getVideo('oShort'), null)
+  assert.ok(!watch.listChannels().some((c) => c.channelId === OTHER))
+  assert.equal(watch.getWatchList().recentlyWatched.length, WATCH_RECENT_LIMIT) // still listed
+  assert.equal(watch.getVideo(many.at(-1)!.id)!.status, 'watched')
+  assert.equal(watch.getVideo(many.at(-1)!.id)!.channelTitle, 'Other')
+  assert.throws(() => watch.markUnwatched(many.at(-1)!.id), /no longer followed/)
   assert.throws(() => watch.removeChannel(OTHER), /Not following/)
+  assert.throws(() => watch.setChannelMode(OTHER, 'summarize'), /Not following/)
+  // Following it again (here in Summarize mode) starts empty from then; the history stays watched.
+  feeds.set(OTHER, feedXml(OTHER, 'Other', [{ id: 'oOld', title: 'Already out', published: after(60) }, ...many]))
+  const again = await watch.addChannelFromInput(OTHER, { fetch: fakeFetch, now: new Date(after(80)), mode: 'summarize' })
+  assert.deepEqual([again.mode, again.hideShorts, again.addedAt, again.lastCheckedAt !== null], ['summarize', true, after(80), true])
+  assert.equal(watch.getVideo('oOld')!.status, 'seen')
+  assert.equal(watch.getVideo(many[0].id)!.status, 'watched')
+  assert.equal(watch.getChannel(OTHER)!.unwatchedCount, 0) // nothing old comes back
+  await assert.rejects(
+    watch.addChannelFromInput(OTHER, { fetch: fakeFetch }),
+    /^WatchError: Already following Other \(Summarize mode\), so nothing was changed$/
+  )
+  watch.removeChannel(OTHER)
+  assert.throws(() => watch.addChannel({ channelId: OTHER, title: 'x', url: 'x', mode: 'loud' as never }), /Unknown mode/)
   assert.throws(() => watch.addChannel({ channelId: 'bad', title: 'x', url: 'x' }), /Invalid YouTube channel id/)
 
   db.close()
