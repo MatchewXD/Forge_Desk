@@ -1179,6 +1179,12 @@ export const DEFAULT_SUMMARY_MODEL = 'claude-haiku-5-5'
 export const DEFAULT_SUMMARY_CAP_USD = 5
 /** A summary is tried this many times (with growing waits) before it's marked failed. */
 export const WATCH_SUMMARY_MAX_ATTEMPTS = 6
+/**
+ * After this many tries where YouTube wouldn't give the transcript (empty, blocked, unreadable), the
+ * video is marked no_transcript so it moves back to the Watch List instead of waiting on the Read
+ * list forever (Forge #213). Below WATCH_SUMMARY_MAX_ATTEMPTS, so a transcript problem never ends as "failed".
+ */
+export const WATCH_TRANSCRIPT_MAX_ATTEMPTS = 5
 
 /** USD cost of one API call, from the model's list prices. Unknown models are priced like Opus. */
 export function summaryCost(modelId: string, inputTokens: number, outputTokens: number): number {

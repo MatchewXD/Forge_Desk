@@ -11,6 +11,7 @@ import {
   MemoryKeyStore,
   SummaryApiError,
   WATCH_SUMMARY_MAX_ATTEMPTS,
+  WATCH_TRANSCRIPT_MAX_ATTEMPTS,
   WatchRepository,
   WatchSummarizer,
   WindowsCredentialStore,
@@ -405,15 +406,19 @@ try {
     now = new Date(H(300))
     add({ id: 'eeeeeeeeeee', title: 'Flaky captions', published: H(290), cues: cues(10), captionsDown: true })
     await repo.checkFeeds({ fetch: yt.fetch, now, ytdlp })
-    for (let i = 1; i <= WATCH_SUMMARY_MAX_ATTEMPTS; i++) {
+    // A transcript YouTube keeps refusing: retried with growing waits, then (Forge #213) marked
+    // no_transcript so it shows on the Watch List instead of waiting on the Read list forever.
+    for (let i = 1; i <= WATCH_TRANSCRIPT_MAX_ATTEMPTS; i++) {
       await summarizer.run()
       const e = repo.getVideo('eeeeeeeeeee')!.summary!
       assert.equal(e.attempts, i)
       assert.match(e.lastError!, /YouTube answered 429/)
-      assert.equal(e.status, i < WATCH_SUMMARY_MAX_ATTEMPTS ? 'pending' : 'failed')
+      assert.equal(e.status, i < WATCH_TRANSCRIPT_MAX_ATTEMPTS ? 'pending' : 'no_transcript')
       if (e.nextAttemptAt) now = new Date(e.nextAttemptAt)
     }
-    assert.equal(repo.getWatchList().toRead.find((v) => v.videoId === 'eeeeeeeeeee')!.summary!.status, 'failed')
+    assert.ok(WATCH_TRANSCRIPT_MAX_ATTEMPTS < WATCH_SUMMARY_MAX_ATTEMPTS)
+    assert.match(repo.getVideo('eeeeeeeeeee')!.summary!.lastError!, /Gave up on the transcript after 5 tries/)
+    assert.ok(repo.getWatchList().unwatched.some((v) => v.videoId === 'eeeeeeeeeee'))
     yt.all.get('eeeeeeeeeee')!.captionsDown = false
     repo.retrySummary('eeeeeeeeeee')
     await summarizer.run()
