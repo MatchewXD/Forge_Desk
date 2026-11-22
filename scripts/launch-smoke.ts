@@ -62,7 +62,13 @@ try {
   assert.ok(result.pages.length >= 10, `only ${result.pages.length} pages opened`)
   assert.deepEqual(problems, [], 'console errors or a visible window during the test launch')
   assert.equal(result.ok, true)
+  // Forge #224: the Tasks page opens with only the visions showing, with fresh prefs and with a
+  // remembered assignee filter + saved expand state (how Matt's installed app looked).
+  const starts = result.tasksStart ?? []
+  assert.deepEqual(starts.map((t) => t.scenario), ['fresh', 'saved-filter'], 'Tasks start check did not run')
+  for (const t of starts) assert.equal(t.deeperRows, 0, `Tasks page opened expanded (${t.scenario})`)
   console.log(`launch-smoke: ${result.pages.length} pages opened invisibly with no console errors (${existsSync(realDb) ? 'copy of the real DB' : 'fresh DB'})`)
+  console.log(`launch-smoke: Tasks page starts collapsed: ${starts.map((t) => `${t.scenario} ${t.visionRows} vision rows, ${t.deeperRows} below`).join('; ')}`)
 } finally {
   rmSync(dir, { recursive: true, force: true, maxRetries: 3 })
 }

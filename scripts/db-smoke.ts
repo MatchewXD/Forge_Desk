@@ -53,6 +53,7 @@ import {
   filterTree,
   initialTasksExpanded,
   shouldAutoExpandFirstRun,
+  shouldExpandForFilterChange,
   upNextBranchIds
 } from '../src/shared/db/up-next.ts'
 import { recapDayLabel, recapToMarkdown, recapWeekLabel } from '../src/shared/db/recap.ts'
@@ -1246,6 +1247,12 @@ try {
       assert.equal(shouldAutoExpandFirstRun(true, 0), false, 'starts collapsed: no first-run auto-expand')
       assert.equal(shouldAutoExpandFirstRun(false, 0), true)
       assert.equal(shouldAutoExpandFirstRun(false, 2), false)
+      // Forge #224: a remembered assignee filter must not expand the tree on start / on mount.
+      assert.equal(shouldExpandForFilterChange('me', 'me'), false, 'remembered filter on mount: no expand')
+      assert.equal(shouldExpandForFilterChange('all', 'all'), false)
+      assert.equal(shouldExpandForFilterChange('all', 'me'), true, 'picking a filter opens the matches')
+      assert.equal(shouldExpandForFilterChange('me', 'claude-code'), true)
+      assert.equal(shouldExpandForFilterChange('me', 'all'), false, 'back to Everyone: no expand')
     } finally {
       udb.close()
     }

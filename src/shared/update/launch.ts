@@ -54,4 +54,44 @@ export interface TestLaunchResult {
   errors: string[]
   everVisible: boolean
   everFocused: boolean
+  /**
+   * Forge #224: the Tasks page right after a start, per scenario of saved prefs (fresh, and Matt's
+   * real ones: a remembered assignee filter + a saved expand state). With "starts collapsed" on
+   * (default) only vision rows may show: `deeperRows` must be 0.
+   */
+  tasksStart?: TasksStartCheck[]
 }
+
+export interface TasksStartCheck {
+  scenario: string
+  visionRows: number
+  deeperRows: number
+}
+
+/**
+ * Forge #224: localStorage prefs to start the Tasks-page check with (`forge:` keys, JSON values;
+ * null removes the key). "saved-filter" is how Matt's installed app looked: a remembered "Me"
+ * filter, which used to expand every branch on start.
+ */
+export const TASKS_START_SCENARIOS: { scenario: string; prefs: Record<string, unknown> }[] = [
+  { scenario: 'fresh', prefs: { assigneeFilter: null, expanded: null, tasksStartCollapsed: null, tasksFocus: null } },
+  { scenario: 'saved-filter', prefs: { assigneeFilter: 'me', expanded: [1, 2, 3, 4, 5], tasksStartCollapsed: null, tasksFocus: null } }
+]
+
+/** The renderer script that sets one scenario's prefs (the assignee filter is stored as a raw string). */
+export function tasksStartPrefsScript(prefs: Record<string, unknown>): string {
+  const lines = Object.entries(prefs).map(([k, v]) => {
+    const key = JSON.stringify(`forge:${k}`)
+    if (v === null) return `localStorage.removeItem(${key});`
+    const raw = k === 'assigneeFilter' ? String(v) : JSON.stringify(v)
+    return `localStorage.setItem(${key}, ${JSON.stringify(raw)});`
+  })
+  return `${lines.join('\n')}\ntrue`
+}
+
+/** Renderer script: count the Tasks tree's vision rows and deeper rows (add rows are not items). */
+export const TASKS_ROWS_SCRIPT = `(() => {
+  const rows = [...document.querySelectorAll('.tasks-view .tree-row:not(.add-row)')]
+  const visionRows = rows.filter((r) => r.classList.contains('depth-0')).length
+  return { visionRows, deeperRows: rows.length - visionRows }
+})()`

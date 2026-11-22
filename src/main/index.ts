@@ -119,8 +119,12 @@ import {
   type MergePolicy
 } from '../shared/review/index.ts'
 import {
+  TASKS_ROWS_SCRIPT,
+  TASKS_START_SCENARIOS,
   TEST_LAUNCH_RESULT_PREFIX,
   isTestLaunch,
+  tasksStartPrefsScript,
+  type TasksStartCheck,
   showWhenReady,
   windowModeOptions,
   type TestLaunchPage,
@@ -1107,6 +1111,27 @@ async function runTestLaunch(win: BrowserWindow): Promise<void> {
   try {
     await new Promise<void>((r) => (win.webContents.isLoading() ? win.webContents.once('did-finish-load', () => r()) : r()))
     await sleep(2_000)
+    // Forge #224: the Tasks page must open with only the visions showing, also with saved prefs
+    // (a remembered assignee filter used to expand every branch on start). Each scenario sets its
+    // prefs, reloads (= an app start) and opens Tasks. The last reload restores fresh prefs.
+    const reload = (): Promise<void> =>
+      new Promise<void>((r) => {
+        win.webContents.once('did-finish-load', () => r())
+        win.webContents.reload()
+      })
+    result.tasksStart = []
+    for (const s of [...TASKS_START_SCENARIOS, TASKS_START_SCENARIOS[0]]) {
+      await win.webContents.executeJavaScript(tasksStartPrefsScript(s.prefs))
+      await reload()
+      await sleep(2_000)
+      if (result.tasksStart.length === TASKS_START_SCENARIOS.length) break
+      await win.webContents.executeJavaScript(`window.__forgeTest.go('tasks')`)
+      await sleep(1_500)
+      const rows = (await win.webContents.executeJavaScript(TASKS_ROWS_SCRIPT)) as Omit<TasksStartCheck, 'scenario'>
+      result.tasksStart.push({ scenario: s.scenario, ...rows })
+      if (rows.deeperRows > 0)
+        result.errors.push(`Tasks page opened expanded (${s.scenario}): ${rows.deeperRows} rows below the visions`)
+    }
     const pages = (await win.webContents.executeJavaScript('window.__forgeTest ? window.__forgeTest.pages : null')) as string[] | null
     if (!pages?.length) result.errors.push('the renderer exposed no pages (window.__forgeTest missing)')
     for (const page of pages ?? []) {

@@ -141,6 +141,17 @@ export function shouldAutoExpandFirstRun(startCollapsed: boolean, expandedCount:
 }
 
 /**
+ * Forge #224: should the Tasks tree open every filtered branch? Only when the user actually picks a
+ * different assignee filter while the Tasks page is open. The filter is remembered across restarts
+ * (`forge:assigneeFilter`), so `previous` is the filter the page mounted with: a remembered "Me" /
+ * "Claude" filter on start (or on coming back to the page) must not expand anything, or "starts
+ * collapsed" (#208) is undone straight away.
+ */
+export function shouldExpandForFilterChange(previous: string, next: string): boolean {
+  return next !== 'all' && previous !== next
+}
+
+/**
  * "Collapse all to milestones":the expanded set that opens visions and projects (so milestones are
  * visible) and closes everything below.
  */
