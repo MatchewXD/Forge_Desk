@@ -7,7 +7,7 @@
 // FORGE_DESK_SHUTDOWN_CMD is set for every runner call, so the real `shutdown` never runs).
 import assert from 'node:assert/strict'
 import { execFile, execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { promisify } from 'node:util'
@@ -317,7 +317,7 @@ try {
   fresh.close()
 
   // The default shortcuts never turn it on (Forge #188): `npm run install:shortcuts` passes no
-  // -Shutdown, the Workday shortcut it writes has none, and launch.ps1 without -Shutdown runs a
+  // -Shutdown, the Forge Start shortcut it writes has none, and launch.ps1 without -Shutdown runs a
   // plain "/work-queue 16". Only an explicit -Shutdown adds it.
   const pkg = JSON.parse(readFileSync(resolve(import.meta.dirname, '..', 'package.json'), 'utf8'))
   assert.doesNotMatch(pkg.scripts['install:shortcuts'], /shutdown/i)
@@ -331,19 +331,35 @@ try {
     const lnkArgs = (desktop: string): string =>
       execFileSync(
         'powershell.exe',
-        ['-NoProfile', '-Command', `(New-Object -ComObject WScript.Shell).CreateShortcut('${join(desktop, 'Forge Workday.lnk')}').Arguments`],
+        ['-NoProfile', '-Command', `(New-Object -ComObject WScript.Shell).CreateShortcut('${join(desktop, 'Forge Start.lnk')}').Arguments`],
         { encoding: 'utf8' }
       ).trim()
     const deskDefault = join(root, 'desktop-default')
     const deskShutdown = join(root, 'desktop-shutdown')
     mkdirSync(deskDefault)
     mkdirSync(deskShutdown)
+    // Forge #218: one "Forge Start" shortcut replaces Forge Workday / Forge Weekend. Installing
+    // removes exactly those two old .lnk files and leaves everything else on the desktop alone.
+    for (const f of ['Forge Workday.lnk', 'Forge Weekend.lnk', 'Forge Weekend old.lnk', 'notes.txt']) {
+      writeFileSync(join(deskDefault, f), '')
+    }
     ps('install-shortcuts.ps1', '-Desktop', deskDefault)
     ps('install-shortcuts.ps1', '-Desktop', deskShutdown, '-Shutdown')
-    const workdayDefault = lnkArgs(deskDefault)
-    assert.match(workdayDefault, /-Mode Workday -Hours 16 /)
-    assert.doesNotMatch(workdayDefault, /shutdown/i, 'the default Workday shortcut has no -Shutdown')
+    assert.deepEqual(readdirSync(deskDefault).sort(), ['Forge Start.lnk', 'Forge Weekend old.lnk', 'notes.txt'])
+    assert.deepEqual(readdirSync(deskShutdown), ['Forge Start.lnk'])
+    const startDefault = lnkArgs(deskDefault)
+    assert.match(startDefault, /launch\.ps1" -Hours 16 /)
+    assert.doesNotMatch(startDefault, /-Mode/, 'Forge Start needs no -Mode')
+    assert.doesNotMatch(startDefault, /shutdown/i, 'the default Forge Start shortcut has no -Shutdown')
     assert.match(lnkArgs(deskShutdown), / -Shutdown$/)
+    const lnkIcon = execFileSync(
+      'powershell.exe',
+      ['-NoProfile', '-Command', `(New-Object -ComObject WScript.Shell).CreateShortcut('${join(deskDefault, 'Forge Start.lnk')}').IconLocation`],
+      { encoding: 'utf8' }
+    ).trim()
+    assert.match(lnkIcon, /\\start\.ico,0$/)
+    assert.ok(existsSync(join(shortcuts, 'start.ico')), 'start.ico exists')
+    assert.ok(!existsSync(join(shortcuts, 'workday.ico')) && !existsSync(join(shortcuts, 'weekend.ico')), 'old icons removed')
 
     // launch.ps1 -DryRun with stub claude / wt on PATH (nothing is started; queue status reads the temp DB)
     const bin = join(root, 'bin')
@@ -355,7 +371,7 @@ try {
       try {
         return execFileSync(
           'powershell.exe',
-          ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', join(shortcuts, 'launch.ps1'), '-Mode', 'Workday', '-WorkDir', session, '-DryRun', ...a],
+          ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', join(shortcuts, 'launch.ps1'), '-WorkDir', session, '-DryRun', ...a],
           { encoding: 'utf8', env: launchEnv }
         )
       } catch (err) {
@@ -367,6 +383,9 @@ try {
     assert.match(runDefault, /would run: wt\.exe .*"\/work-queue 16"/)
     assert.doesNotMatch(runDefault, /shutdown/i)
     assert.match(dry('-Shutdown'), /would run: wt\.exe .*"\/work-queue 16 shutdown"/)
+    // Old shortcuts' -Mode Workday / -Mode Weekend still work, and both start the queue now (#218).
+    assert.match(dry('-Mode', 'Workday'), /would run: wt\.exe .*"\/work-queue 16"/)
+    assert.match(dry('-Mode', 'Weekend'), /would run: wt\.exe .*"\/work-queue 16"/)
 
     // Forge #217: finding Forge Desk. A Start-menu entry listed as "Electron" with our AppID is
     // found by AppID; else by name; else "Forge Desk.exe" from the registered install folder
@@ -383,7 +402,7 @@ try {
       try {
         return execFileSync(
           'powershell.exe',
-          ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', join(shortcuts, 'launch.ps1'), '-Mode', 'Weekend', '-DryRun'],
+          ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', join(shortcuts, 'launch.ps1'), '-WorkDir', session, '-DryRun'],
           {
             encoding: 'utf8',
             stdio: ['ignore', 'pipe', 'pipe'],

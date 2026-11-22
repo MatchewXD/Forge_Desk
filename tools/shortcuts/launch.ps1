@@ -1,26 +1,28 @@
 <#
 .SYNOPSIS
-  Forge Desk "Workday" / "Weekend" launcher (run by the desktop shortcuts that
-  install-shortcuts.ps1 creates).
+  Forge Desk "Forge Start" launcher (run by the desktop shortcut that install-shortcuts.ps1
+  creates).
 
 .DESCRIPTION
-  Weekend: opens the Claude desktop app and the installed Forge Desk app.
-  Workday: the same, plus a Windows Terminal tab in -WorkDir running Claude Code with
-           Remote Control on, started with "/work-queue <Hours>" ("/work-queue <Hours> shutdown"
-           with -Shutdown: the PC shuts down when the run reaches its time limit; off by default).
+  Opens the Claude desktop app and the installed Forge Desk app, then a Windows Terminal tab in
+  -WorkDir running Claude Code with Remote Control on, started with "/work-queue <Hours>"
+  ("/work-queue <Hours> shutdown" with -Shutdown: the PC shuts down when the run reaches its time
+  limit; off by default).
   Forge Desk is found by its Start-menu AppID (com.forgedesk.app), then by name, then as
   "Forge Desk.exe" in the install folder from the registry or %LOCALAPPDATA%\Programs\Forge Desk.
   Anything that's already running is skipped: the Claude desktop app, Forge Desk, and the
   Claude Code session (skipped when `queue.ts status` says a /work-queue runner is alive).
+  -Mode is optional and only kept so old "Forge Workday" / "Forge Weekend" shortcuts still work:
+  every mode does the same (Forge #218: one shortcut, the queue always starts).
 
 .EXAMPLE
-  powershell -NoProfile -ExecutionPolicy Bypass -File launch.ps1 -Mode Workday -Hours 6
+  powershell -NoProfile -ExecutionPolicy Bypass -File launch.ps1 -Hours 6
 .EXAMPLE
-  powershell -NoProfile -ExecutionPolicy Bypass -File launch.ps1 -Mode Workday -DryRun
+  powershell -NoProfile -ExecutionPolicy Bypass -File launch.ps1 -DryRun
   Prints what it would launch and launches nothing.
 #>
 param(
-  [Parameter(Mandatory = $true)][ValidateSet('Workday', 'Weekend')][string]$Mode,
+  [ValidateSet('Start', 'Workday', 'Weekend')][string]$Mode = 'Start',
   [ValidateRange(1, 16)][double]$Hours = 16,
   [string]$WorkDir = 'E:\Coding',
   [ValidateSet('acceptEdits', 'auto', 'bypassPermissions', 'manual', 'dontAsk', 'plan')]
@@ -34,7 +36,7 @@ $ErrorActionPreference = 'Stop'
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 $problems = New-Object System.Collections.Generic.List[string]
 
-function Write-Step([string]$msg) { Write-Host "[forge $Mode] $msg" }
+function Write-Step([string]$msg) { Write-Host "[forge start] $msg" }
 
 # Test seams (scripts/queue-smoke.ts only): FORGE_DESK_TEST_START_APPS = JSON file with
 # [{ Name, AppID }] instead of Get-StartApps; FORGE_DESK_TEST_REG_ROOT = registry path used
@@ -166,18 +168,18 @@ function Start-WorkQueue {
 try {
   Start-StartApp 'Claude desktop app' 'Claude' $claudeDesktopRunning
   Start-StartApp 'Forge Desk' 'Forge Desk' $forgeDeskRunning 'com.forgedesk.app' { Find-ForgeDeskExe }
-  if ($Mode -eq 'Workday') { Start-WorkQueue }
+  Start-WorkQueue
 } catch {
   $problems.Add($_.Exception.Message)
 }
 
 if ($problems.Count -gt 0) {
-  $text = "Forge $Mode shortcut:`n`n" + ($problems -join "`n")
+  $text = "Forge Start shortcut:`n`n" + ($problems -join "`n")
   Write-Warning $text
   if (-not $DryRun) {
     # The shortcut runs with a minimized window, so show problems in a message box.
     Add-Type -AssemblyName System.Windows.Forms
-    [void][System.Windows.Forms.MessageBox]::Show($text, "Forge $Mode", 'OK', 'Warning')
+    [void][System.Windows.Forms.MessageBox]::Show($text, "Forge Start", 'OK', 'Warning')
   }
   exit 1
 }
