@@ -28,6 +28,13 @@
 // `wait`/`done` run `shutdown /s /t 300 /c "Forge Desk work queue finished"` (cancel: `shutdown /a`)
 // and print `shutdownAt`. FORGE_DESK_SHUTDOWN_CMD (a JSON array, e.g. ["node","stub.js"]) replaces
 // the `shutdown` program, with the same arguments appended; the tests use it so nothing shuts down.
+//
+// "Out of work" notices (Forge #219): `wait` shows one desktop notification ("Queue empty - Claude Code
+// needs more work") when the queue goes idle with nothing to hand out, and `wait`/`done`/`stop` show
+// one ("Queue stopped: <reason>") when the session stops. Once per transition (queueNoticeDue), not on
+// every poll; a paused queue or a running auto-merge is not "out of work". Shown through
+// ~/.claude/notify.ps1; FORGE_DESK_NOTIFY_CMD (JSON array, message appended; "off" = none) replaces it
+// (see scripts/notify.ts). The JSON gets `notified: <message>` when one was shown.
 import { execFileSync, spawn } from 'node:child_process'
 import { existsSync, mkdirSync, openSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -44,6 +51,7 @@ import {
   type QueuePick
 } from '../src/shared/db/index.ts'
 import { AutoMergePipeline, AutoMergeStore, ReviewService } from '../src/shared/review/index.ts'
+import { QUEUE_EMPTY_MESSAGE, notify, queueStoppedMessage } from './notify.ts'
 
 const MAX_BLOCKED_IN_A_ROW = 3
 const args = process.argv.slice(2)
@@ -155,6 +163,19 @@ function shutdownIfDue(): { shutdownAt?: string; shutdownError?: string } {
   return { shutdownAt: at.toISOString() }
 }
 
+/** Show the "queue stopped" notice once per session. Returns the fields to add to the printed JSON. */
+function stoppedNotice(reason: string | null): { notified?: string } {
+  if (!repo.queueNoticeDue('stopped')) return {}
+  const message = queueStoppedMessage(reason)
+  return notify(message) ? { notified: message } : {}
+}
+
+/** Show the "queue empty" notice once per idle stretch (until the next task is picked up). */
+function idleNotice(): { notified?: string } {
+  if (!repo.queueNoticeDue('idle')) return {}
+  return notify(QUEUE_EMPTY_MESSAGE) ? { notified: QUEUE_EMPTY_MESSAGE } : {}
+}
+
 function blockPick(pick: QueuePick, reason: string): number {
   repo.queueBegin(pick.task.id)
   repo.addNote(pick.task.id, `Blocked by /work-queue: ${reason}. Nothing was started. Fix that, then set this back to todo.`, 'claude-code')
@@ -167,12 +188,15 @@ async function wait(): Promise<void> {
   const pollSeconds = Number(flag('poll') ?? process.env.FORGE_DESK_QUEUE_POLL_SECONDS ?? 30)
   const started = Date.now()
   const skipped: { taskId: number; title: string; reason: string }[] = []
+  const notice: { notified?: string } = {}
   for (;;) {
     const q = repo.queueHeartbeat()
-    if (q.status === 'stopped') return print({ event: 'stopped', reason: q.stoppedReason, skipped, ...shutdownIfDue() })
+    if (q.status === 'stopped') {
+      return print({ event: 'stopped', reason: q.stoppedReason, skipped, ...shutdownIfDue(), ...stoppedNotice(q.stoppedReason) })
+    }
     if (q.endsAt && Date.now() >= Date.parse(q.endsAt)) {
       repo.queueStop(QUEUE_TIME_LIMIT_REASON)
-      return print({ event: 'stopped', reason: QUEUE_TIME_LIMIT_REASON, skipped, ...shutdownIfDue() })
+      return print({ event: 'stopped', reason: QUEUE_TIME_LIMIT_REASON, skipped, ...shutdownIfDue(), ...stoppedNotice(QUEUE_TIME_LIMIT_REASON) })
     }
     // One at a time: while an auto-merge runs, the next task waits for the freshly merged main.
     const merging = autoMerge.running()
@@ -186,7 +210,7 @@ async function wait(): Promise<void> {
           if (streak >= MAX_BLOCKED_IN_A_ROW) {
             const reason = `${MAX_BLOCKED_IN_A_ROW} tasks in a row ended blocked`
             repo.queueStop(reason)
-            return print({ event: 'stopped', reason, skipped })
+            return print({ event: 'stopped', reason, skipped, ...stoppedNotice(reason) })
           }
           continue // look for the next task right away
         }
@@ -204,12 +228,15 @@ async function wait(): Promise<void> {
         })
       }
     }
+    // Nothing to hand out (not paused, no auto-merge running): Claude Code is out of work.
+    if (!q.paused && !merging) Object.assign(notice, idleNotice())
     if ((Date.now() - started) / 1000 + pollSeconds > maxSeconds) {
       return print({
         event: 'keep-waiting',
         status: q.paused ? 'paused' : merging ? `auto-merging #${merging.taskId}` : 'idle',
         endsAt: q.endsAt,
-        skipped
+        skipped,
+        ...notice
       })
     }
     await sleep(pollSeconds * 1000)
@@ -256,12 +283,13 @@ try {
       // unless an auto-merge is still running in the background (it checks when it finishes).
       const shutdown = next === 'stop' && !am.background ? shutdownIfDue() : {}
       const finalStatus = repo.getTask(id)?.status ?? taskStatus
-      print({ event: 'done', taskId: id, taskStatus: finalStatus, blockedStreak: queue.blockedStreak, next, reason, autoMerge: am.autoMerge, ...shutdown })
+      const notice = next === 'stop' ? stoppedNotice(reason) : {}
+      print({ event: 'done', taskId: id, taskStatus: finalStatus, blockedStreak: queue.blockedStreak, next, reason, autoMerge: am.autoMerge, ...shutdown, ...notice })
       break
     }
     case 'stop': {
       const q = repo.queueStop(args.slice(1).join(' ') || 'stopped by the session')
-      print({ event: 'stopped', reason: q.stoppedReason })
+      print({ event: 'stopped', reason: q.stoppedReason, ...stoppedNotice(q.stoppedReason) })
       break
     }
     case 'status':
