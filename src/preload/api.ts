@@ -78,9 +78,14 @@ import type {
   RuleMatch,
   SortGroup,
   SortUndo,
+  Subscription,
+  SubscriptionAlert,
+  SubscriptionInput,
+  SubscriptionsOverview,
   TransactionPage,
   TransactionQuery,
-  UpdateAccountInput
+  UpdateAccountInput,
+  UpdateSubscriptionInput
 } from '../shared/money/model.ts'
 import type {
   CommandRun,
@@ -378,6 +383,20 @@ export interface MoneyApi {
   setAiAccess(on: boolean): Promise<boolean>
   /** Delete the money file and its key (when the key is lost) */
   reset(): Promise<void>
+  /** Subscriptions & recurring payments (Forge #212): list, suggestions, totals, alerts */
+  subscriptions(): Promise<SubscriptionsOverview>
+  /** Today screen alerts (never creates the money file) */
+  subscriptionAlerts(): Promise<SubscriptionAlert[]>
+  addSubscription(input: SubscriptionInput): Promise<Subscription>
+  updateSubscription(id: number, patch: UpdateSubscriptionInput): Promise<Subscription>
+  deleteSubscription(id: number): Promise<void>
+  /** Store a suggested recurring charge as a subscription (with optional edits) */
+  confirmSuggestion(key: string, overrides?: Partial<SubscriptionInput>): Promise<Subscription>
+  /** "Not a subscription": remembered, never suggested again */
+  dismissSuggestion(key: string): Promise<void>
+  restoreSuggestion(key: string): Promise<void>
+  /** "Got it" on an upcoming / price / stopped alert */
+  ackSubscriptionAlert(id: string): Promise<void>
   onChange(cb: () => void): () => void
 }
 
@@ -699,6 +718,15 @@ export const CHANNELS = {
   moneyImportCsv: 'money:importCsv',
   moneySetAiAccess: 'money:setAiAccess',
   moneyReset: 'money:reset',
+  moneySubscriptions: 'money:subscriptions',
+  moneySubscriptionAlerts: 'money:subscriptionAlerts',
+  moneyAddSubscription: 'money:addSubscription',
+  moneyUpdateSubscription: 'money:updateSubscription',
+  moneyDeleteSubscription: 'money:deleteSubscription',
+  moneyConfirmSuggestion: 'money:confirmSuggestion',
+  moneyDismissSuggestion: 'money:dismissSuggestion',
+  moneyRestoreSuggestion: 'money:restoreSuggestion',
+  moneyAckSubscriptionAlert: 'money:ackSubscriptionAlert',
   moneyChanged: 'money:changed',
   reviewList: 'review:list',
   reviewStatus: 'review:status',

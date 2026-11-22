@@ -100,8 +100,10 @@ import {
   type RuleMatch,
   type CategoryKind,
   type SortUndo,
+  type SubscriptionInput,
   type TransactionQuery,
-  type UpdateAccountInput
+  type UpdateAccountInput,
+  type UpdateSubscriptionInput
 } from '../shared/money/index.ts'
 import {
   AutoMergePipeline,
@@ -526,6 +528,18 @@ function registerMoneyIpc(): void {
   handle(CHANNELS.moneySpending, async (month?: string) => (await repo()).monthlySpending(month))
   handle(CHANNELS.moneySortGroups, async () => (await repo()).sortGroups())
   handle(CHANNELS.moneyRules, async () => (await repo()).listRules())
+  // Subscriptions & recurring payments (Forge #212). Nothing here can cancel or pay anything.
+  handle(CHANNELS.moneySubscriptions, () => money.subscriptions())
+  handle(CHANNELS.moneySubscriptionAlerts, () => money.subscriptionAlerts())
+  moneyWrite(CHANNELS.moneyAddSubscription, async (input: SubscriptionInput) => (await repo()).addSubscription(input))
+  moneyWrite(CHANNELS.moneyUpdateSubscription, async (id: number, patch: UpdateSubscriptionInput) => (await repo()).updateSubscription(id, patch))
+  moneyWrite(CHANNELS.moneyDeleteSubscription, async (id: number) => (await repo()).deleteSubscription(id))
+  moneyWrite(CHANNELS.moneyConfirmSuggestion, async (key: string, overrides?: Partial<SubscriptionInput>) =>
+    (await repo()).confirmSuggestion(key, overrides)
+  )
+  moneyWrite(CHANNELS.moneyDismissSuggestion, async (key: string) => (await repo()).dismissSuggestion(key))
+  moneyWrite(CHANNELS.moneyRestoreSuggestion, async (key: string) => (await repo()).restoreSuggestion(key))
+  moneyWrite(CHANNELS.moneyAckSubscriptionAlert, async (id: string) => (await repo()).ackSubscriptionAlert(id))
   moneyWrite(CHANNELS.moneySetCategory, async (id: string, categoryId: number | null, learn?: boolean) =>
     (await repo()).setTransactionCategory(id, categoryId, { learn })
   )

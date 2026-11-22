@@ -14,7 +14,7 @@ import { WatchView } from './views/WatchView'
 import { SettingsView } from './views/SettingsView'
 import { EmailView } from './views/EmailView'
 import { MoneyView } from './views/MoneyView'
-import { useMoneyCheck } from './money'
+import { useMoneyCheck, useSubscriptionAlerts } from './money'
 import { ReviewView } from './views/ReviewView'
 import { BriefView } from './views/BriefView'
 import { RecapView } from './views/RecapView'
@@ -37,6 +37,7 @@ export type ExpandedUpdate = Set<number> | ((prev: Set<number>) => Set<number>)
 export default function App(): React.JSX.Element {
   const forge = useForgeData()
   const moneyCheck = useMoneyCheck()
+  const subscriptionAlerts = useSubscriptionAlerts()
   // The Brief is the landing page: the app always opens on it.
   const [view, setView] = useState<View>('brief')
   // Forge #208: with "Tasks page starts collapsed" on (default), every start shows only the visions;
@@ -183,6 +184,7 @@ export default function App(): React.JSX.Element {
               onOpenTask={openTask}
               onOpenSettings={() => navigate('settings')}
               moneyCheck={moneyCheck}
+              subscriptionAlerts={subscriptionAlerts}
               onOpenMoney={() => navigate('money')}
               onOpenCountdown={() => navigate('countdown')}
               onOpenUpNext={() => navigate('upnext')}

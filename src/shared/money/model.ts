@@ -344,3 +344,226 @@ export function parseAmountToCents(input: string): number {
   const cents = Number(whole || '0') * 100 + Number((frac + '00').slice(0, 2)) + (frac.length > 2 && Number(frac[2]) >= 5 ? 1 : 0)
   return neg ? -cents : cents
 }
+
+// ---------- subscriptions & recurring payments (Forge #212) ----------
+
+export const SUB_FREQUENCIES = ['weekly', 'biweekly', 'monthly', 'quarterly', 'yearly'] as const
+export type SubFrequency = (typeof SUB_FREQUENCIES)[number]
+
+export const SUB_FREQUENCY_LABEL: Record<SubFrequency, string> = {
+  weekly: 'Weekly',
+  biweekly: 'Every 2 weeks',
+  monthly: 'Monthly',
+  quarterly: 'Every 3 months',
+  yearly: 'Yearly'
+}
+
+/** Suggested subscription categories (free text is allowed too). */
+export const SUBSCRIPTION_CATEGORIES = ['Entertainment', 'Software', 'Bills', 'Loans', 'Business tools', 'Health', 'Other'] as const
+
+/** "Charge coming up" alerts: a charge from today to this many days ahead. */
+export const UPCOMING_ALERT_DAYS = 3
+
+/** Where a subscription came from: typed in, confirmed from a suggestion, or a loan account. */
+export type SubscriptionOrigin = 'manual' | 'detected' | 'loan'
+
+export interface SubscriptionCharge {
+  date: string
+  amountCents: number
+  description: string
+}
+
+export interface Subscription {
+  /** 'sub:<id>' for stored ones, 'loan:<accountId>' for loan payments */
+  key: string
+  /** Stored subscription id (null for a loan) */
+  id: number | null
+  origin: SubscriptionOrigin
+  name: string
+  /** What one charge costs (positive): the last bank charge when linked, else the entered amount */
+  amountCents: number
+  frequency: SubFrequency
+  /** Next expected charge (local date), null if unknown */
+  nextDate: string | null
+  accountId: number | null
+  /** Money account name, else the typed label (e.g. "Visa card"), else null */
+  accountName: string | null
+  accountLabel: string | null
+  category: string
+  status: 'active' | 'cancelled'
+  wantCancel: boolean
+  cancelUrl: string | null
+  cancelNote: string | null
+  notes: string | null
+  /** Normalized merchant whose bank charges belong to this subscription (null = never linked) */
+  merchant: string | null
+  /** Bank charges found for it, newest first (at most 12) */
+  charges: SubscriptionCharge[]
+  /** Per-month and per-year cost (yearly ÷ 12, weekly × 52 ÷ 12), cents (may be fractional) */
+  monthlyCents: number
+  yearlyCents: number
+  /** Left out of the totals (a deferred loan) */
+  excluded: boolean
+  excludedReason: string | null
+  /** The expected charge is well overdue: maybe cancelled */
+  stopped: boolean
+  cancelledAt: string | null
+  createdAt: string | null
+}
+
+export interface SubscriptionSuggestion {
+  /** Stable key (merchant|frequency[#n]); dismissals are remembered by it */
+  key: string
+  name: string
+  merchant: string
+  frequency: SubFrequency
+  /** Latest charge (positive) */
+  amountCents: number
+  previousAmountCents: number | null
+  firstDate: string
+  lastDate: string
+  nextDate: string
+  count: number
+  accountId: number
+  accountName: string
+  category: string
+  charges: SubscriptionCharge[]
+}
+
+export type SubscriptionAlertKind = 'upcoming' | 'price' | 'stopped' | 'new'
+
+export interface SubscriptionAlert {
+  /** Stable id (kind + what + date), used to remember "Got it" */
+  id: string
+  kind: SubscriptionAlertKind
+  /** Subscription key ('sub:…' / 'loan:…') or the suggestion key for 'new' */
+  targetKey: string
+  name: string
+  text: string
+  date: string | null
+  amountCents: number
+  previousAmountCents: number | null
+}
+
+export interface SubscriptionGroup {
+  name: string
+  count: number
+  monthlyCents: number
+}
+
+export interface SubscriptionTotals {
+  count: number
+  monthlyCents: number
+  yearlyCents: number
+  /** Average monthly income (Income categories, last 3 full months), null when there is none */
+  monthlyIncomeCents: number | null
+  /** monthlyCents / monthlyIncomeCents, null without income data */
+  shareOfIncome: number | null
+}
+
+export interface SubscriptionsOverview {
+  today: string
+  active: Subscription[]
+  cancelled: Subscription[]
+  suggestions: SubscriptionSuggestion[]
+  alerts: SubscriptionAlert[]
+  totals: SubscriptionTotals
+  byCategory: SubscriptionGroup[]
+  byAccount: SubscriptionGroup[]
+  dismissed: { key: string; name: string; dismissedAt: string }[]
+}
+
+export interface SubscriptionInput {
+  name: string
+  /** One charge, positive cents */
+  amountCents: number
+  frequency: SubFrequency
+  nextDate?: string | null
+  accountId?: number | null
+  /** Free text when the card/account isn't in Money (e.g. "Visa card") */
+  accountLabel?: string | null
+  category?: string | null
+  notes?: string | null
+  cancelUrl?: string | null
+  cancelNote?: string | null
+  /** Bank merchant to match charges on; default derived from the name */
+  merchant?: string | null
+}
+
+export interface UpdateSubscriptionInput extends Partial<SubscriptionInput> {
+  wantCancel?: boolean
+  status?: 'active' | 'cancelled'
+}
+
+/** Cost per month of one charge at this frequency (cents, unrounded): yearly ÷ 12, weekly × 52 ÷ 12. */
+export function monthlyCost(amountCents: number, frequency: SubFrequency): number {
+  switch (frequency) {
+    case 'weekly':
+      return (amountCents * 52) / 12
+    case 'biweekly':
+      return (amountCents * 26) / 12
+    case 'monthly':
+      return amountCents
+    case 'quarterly':
+      return amountCents / 3
+    case 'yearly':
+      return amountCents / 12
+  }
+}
+
+/** Cost per year of one charge at this frequency (cents). */
+export function yearlyCost(amountCents: number, frequency: SubFrequency): number {
+  return monthlyCost(amountCents, frequency) * 12
+}
+
+const US_STATES = new Set(
+  'AL AK AZ AR CA CO CT DE FL GA HI ID IL IN IA KS KY LA ME MD MA MI MN MS MO MT NE NV NH NJ NM NY NC ND OH OK OR PA RI SC SD TN TX UT VT VA WA WV WI WY DC'.split(' ')
+)
+const MERCHANT_NOISE = new Set(
+  'WWW COM NET ORG INC LLC LTD CORP USA US THE HTTPS HTTP BILL BILLING ONLINE PMT PAYMENT PAYMENTS AUTOPAY RECURRING DEBIT PURCHASE ACH WEB PPD HELP'.split(' ')
+)
+/** First words too generic to name a merchant on their own ("APPLE BILL", "GOOGLE YOUTUBE"). */
+const GENERIC_FIRST = new Set('CITY STATE BANK GOOGLE APPLE PAYPAL AMAZON AMZN MY ONE FIRST CHECK TRANSFER'.split(' '))
+
+/**
+ * The merchant behind a bank description, for recurring-charge detection. On top of
+ * normalizeSource() it drops web domains, "INC"/"BILL"-style noise and a trailing state, then keeps
+ * the first word (two when the first is short or generic): "NETFLIX.COM 866-579-7172 CA" and
+ * "NETFLIX.COM LOS GATOS CA" are both "NETFLIX".
+ */
+export function merchantKey(description: string, payee?: string | null): string {
+  // "PRIME*AB12C": split at the star first, so the reference number doesn't take the name with it.
+  const base = normalizeSource(description.replace(/\*/g, '* '), payee?.replace(/\*/g, '* '))
+  const s = base
+    .replace(/^WWW\./, '')
+    .replace(/\.(COM|NET|ORG|IO|TV|CO|APP|US)\b/g, ' ')
+    .replace(/[*/\\.,'&]+/g, ' ')
+  const tokens = s.split(/\s+/).filter((t) => t && /[A-Z]/.test(t) && !/\d/.test(t) && !MERCHANT_NOISE.has(t))
+  if (tokens.length > 1 && US_STATES.has(tokens[tokens.length - 1])) tokens.pop()
+  if (!tokens.length) return base
+  if (tokens.length > 1 && (tokens[0].length <= 3 || GENERIC_FIRST.has(tokens[0]))) return `${tokens[0]} ${tokens[1]}`
+  return tokens[0]
+}
+
+/** "NETFLIX" -> "Netflix", "GOOGLE YOUTUBE" -> "Google Youtube", "PSE PUGET" -> "PSE Puget" */
+export function merchantName(key: string): string {
+  return key
+    .toLowerCase()
+    .split(' ')
+    .map((w) => (w.length <= 3 && !/[aeiouy]/.test(w) ? w.toUpperCase() : w.charAt(0).toUpperCase() + w.slice(1)))
+    .join(' ')
+}
+
+/** Only http(s) cancel links are kept (they open in the default browser). "netflix.com/cancel" gets https://. */
+export function cleanCancelUrl(url: string | null | undefined): string | null {
+  const s = url?.trim()
+  if (!s) return null
+  const withScheme = /^[a-z][a-z0-9+.-]*:/i.test(s) ? s : `https://${s}`
+  try {
+    const u = new URL(withScheme)
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return null
+    return u.toString()
+  } catch {
+    return null
+  }
+}

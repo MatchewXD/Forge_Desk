@@ -10,7 +10,9 @@ import {
   type MoneyCheck,
   type MoneyOverview,
   type MoneyStatus,
-  type RefreshResult
+  type RefreshResult,
+  type SubscriptionAlert,
+  type SubscriptionsOverview
 } from './model.ts'
 import { MoneyError, MoneyRepository } from './repository.ts'
 import { SECRET_ACCESS_URL, SECRET_DATA_KEY, WindowsCredentialStore, type SecretStore } from './secrets.ts'
@@ -165,6 +167,21 @@ export class MoneyService {
       return { ...repo.moneyCheck(), lastRefreshAt: repo.getMeta('lastRefreshAt'), lastError: repo.getMeta('lastError') }
     } catch {
       return empty
+    }
+  }
+
+  /** Subscriptions tab (Forge #212). */
+  async subscriptions(): Promise<SubscriptionsOverview> {
+    return (await this.open()).subscriptionsOverview()
+  }
+
+  /** Today screen subscription alerts. Never creates the money file: [] if there's none. */
+  async subscriptionAlerts(): Promise<SubscriptionAlert[]> {
+    if (!this.repo && !this.hasData()) return []
+    try {
+      return (await this.open()).subscriptionAlerts()
+    } catch {
+      return []
     }
   }
 

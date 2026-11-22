@@ -1,9 +1,11 @@
+import { useState } from 'react'
 import type { CalendarEvent, GoalItem, GoalStatus, TaskWithPath } from '@shared/db/model.ts'
 import { addDays } from '@shared/db/dates.ts'
-import type { MoneyCheck } from '@shared/money/model.ts'
+import type { MoneyCheck, SubscriptionAlert } from '@shared/money/model.ts'
 import { Amount, useHideAmounts } from '../money'
+import { SubscriptionAlertRow } from './MoneySubscriptions'
 import { useForge } from '../store'
-import { eventTimeLabel, eventsOn, longDate } from '../lib'
+import { eventTimeLabel, eventsOn, longDate, savePref } from '../lib'
 import { CountdownCard } from '../components/CountdownCard'
 import { TimerButton } from '../components/Timer'
 import { UpNextCard, UpNextToggle } from '../components/UpNext'
@@ -13,6 +15,7 @@ import { AssigneeTag, CheckButton, DeadlineChip, LevelTag, PriorityDot, Recurren
 export function TodayView(props: {
   onOpenTask: (id: number) => void
   moneyCheck?: MoneyCheck | null
+  subscriptionAlerts?: SubscriptionAlert[]
   onOpenMoney?: () => void
   onOpenSettings: () => void
   onOpenCountdown: () => void
@@ -68,6 +71,9 @@ export function TodayView(props: {
             onOpenSettings={props.onOpenSettings}
           />
           {props.moneyCheck?.available && props.onOpenMoney && <MoneyCheckCard check={props.moneyCheck} onOpen={props.onOpenMoney} />}
+          {props.subscriptionAlerts && props.subscriptionAlerts.length > 0 && props.onOpenMoney && (
+            <SubscriptionAlertsCard alerts={props.subscriptionAlerts} onOpen={props.onOpenMoney} />
+          )}
           {countdowns.map((c) => (
             <CountdownCard
               key={c.id}
@@ -175,6 +181,37 @@ function CalendarSection(props: {
           </div>
         )
       })}
+    </section>
+  )
+}
+
+const ALERTS_SHOWN = 4
+
+/** Subscription alerts (Forge #212): charges in the next 3 days, price rises, stopped, new recurring charges. */
+function SubscriptionAlertsCard(props: { alerts: SubscriptionAlert[]; onOpen: () => void }): React.JSX.Element {
+  const [error, setError] = useState<string | null>(null)
+  const open = (): void => {
+    savePref('moneyTab', 'subscriptions')
+    props.onOpen()
+  }
+  const act = async <T,>(fn: () => Promise<T>): Promise<T | undefined> => {
+    try {
+      setError(null)
+      return await fn()
+    } catch (e) {
+      setError((e as Error).message)
+      return undefined
+    }
+  }
+  const more = props.alerts.length - ALERTS_SHOWN
+  return (
+    <section className="money-check subs-today" onClick={open} title="Open Money › Subscriptions">
+      <h2 className="section-title">Subscriptions</h2>
+      {props.alerts.slice(0, ALERTS_SHOWN).map((a) => (
+        <SubscriptionAlertRow key={a.id} alert={a} act={act} onOpen={open} />
+      ))}
+      {more > 0 && <span className="muted">…and {more} more</span>}
+      {error && <span className="money-check-warn">{error}</span>}
     </section>
   )
 }

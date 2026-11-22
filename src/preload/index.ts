@@ -150,6 +150,15 @@ const api: ForgeApi = {
     importCsv: (target) => call(CHANNELS.moneyImportCsv, target),
     setAiAccess: (on) => call(CHANNELS.moneySetAiAccess, on),
     reset: () => call(CHANNELS.moneyReset),
+    subscriptions: () => call(CHANNELS.moneySubscriptions),
+    subscriptionAlerts: () => call(CHANNELS.moneySubscriptionAlerts),
+    addSubscription: (input) => call(CHANNELS.moneyAddSubscription, input),
+    updateSubscription: (id, patch) => call(CHANNELS.moneyUpdateSubscription, id, patch),
+    deleteSubscription: (id) => call(CHANNELS.moneyDeleteSubscription, id),
+    confirmSuggestion: (key, overrides) => call(CHANNELS.moneyConfirmSuggestion, key, overrides),
+    dismissSuggestion: (key) => call(CHANNELS.moneyDismissSuggestion, key),
+    restoreSuggestion: (key) => call(CHANNELS.moneyRestoreSuggestion, key),
+    ackSubscriptionAlert: (id) => call(CHANNELS.moneyAckSubscriptionAlert, id),
     onChange: (cb) => {
       const listener = (): void => cb()
       ipcRenderer.on(CHANNELS.moneyChanged, listener)

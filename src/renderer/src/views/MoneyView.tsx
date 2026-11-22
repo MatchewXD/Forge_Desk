@@ -22,12 +22,14 @@ import {
 import { toLocalDateString } from '@shared/db/dates.ts'
 import { loadPref, savePref } from '../lib'
 import { Amount, HideAmountsToggle, dollarsToCents, timeAgo } from '../money'
+import { Subscriptions } from './MoneySubscriptions'
 
 const api = window.forge
 
-export type MoneyTab = 'overview' | 'transactions' | 'sort' | 'rules' | 'settings'
+export type MoneyTab = 'overview' | 'subscriptions' | 'transactions' | 'sort' | 'rules' | 'settings'
 const TABS: { id: MoneyTab; label: string }[] = [
   { id: 'overview', label: 'Overview' },
+  { id: 'subscriptions', label: 'Subscriptions' },
   { id: 'transactions', label: 'Transactions' },
   { id: 'sort', label: 'Sort' },
   { id: 'rules', label: 'Rules & categories' },
@@ -159,6 +161,8 @@ export function MoneyView(): React.JSX.Element {
             <Locked error={st.lockError} act={act} />
           ) : tab === 'overview' ? (
             <Overview ov={ov} act={act} onSort={() => setTab('sort')} onSettings={() => setTab('settings')} />
+          ) : tab === 'subscriptions' ? (
+            <Subscriptions accounts={ov.accounts} act={act} version={version} />
           ) : tab === 'transactions' ? (
             <Transactions ov={ov} act={act} version={version} />
           ) : tab === 'sort' ? (

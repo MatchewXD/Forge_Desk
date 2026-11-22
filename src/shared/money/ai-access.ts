@@ -5,7 +5,7 @@
 // server exposes one read-only summary tool (moneySummaryForAi): balances, totals and spending by
 // category. Never individual transactions, descriptions or account numbers.
 import type { DatabaseSync } from 'node:sqlite'
-import { formatCents } from './model.ts'
+import { SUB_FREQUENCY_LABEL, formatCents } from './model.ts'
 import type { MoneyRepository } from './repository.ts'
 
 export const MONEY_AI_ACCESS_KEY = 'money_ai_access'
@@ -32,6 +32,7 @@ export function moneySummaryForAi(repo: MoneyRepository): Record<string, unknown
   const loans = repo.loanSummaries()
   const spending = repo.monthlySpending()
   const check = repo.moneyCheck()
+  const subs = repo.subscriptionsOverview()
   return {
     lastRefreshAt: repo.getMeta('lastRefreshAt'),
     accounts: repo
@@ -59,6 +60,26 @@ export function moneySummaryForAi(repo: MoneyRepository): Record<string, unknown
         ? { date: l.nextPayment.date, amount: formatCents(l.nextPayment.amountCents), estimated: l.nextPayment.estimated }
         : null
     })),
-    monthlyLoanPayments: formatCents(repo.monthlyLoanPayments(loans))
+    monthlyLoanPayments: formatCents(repo.monthlyLoanPayments(loans)),
+    // Subscriptions & recurring payments (Forge #212): names, amounts and dates only.
+    subscriptions: {
+      perMonth: formatCents(subs.totals.monthlyCents),
+      perYear: formatCents(subs.totals.yearlyCents),
+      shareOfMonthlyIncome: subs.totals.shareOfIncome == null ? undefined : `${Math.round(subs.totals.shareOfIncome * 100)}%`,
+      count: subs.totals.count,
+      byCategory: subs.byCategory.map((g) => ({ category: g.name, perMonth: formatCents(g.monthlyCents), count: g.count })),
+      items: subs.active.map((s) => ({
+        name: s.name,
+        amount: formatCents(s.amountCents),
+        frequency: SUB_FREQUENCY_LABEL[s.frequency],
+        nextCharge: s.nextDate,
+        category: s.category,
+        excludedFromTotals: s.excluded ? s.excludedReason ?? true : undefined,
+        wantToCancel: s.wantCancel || undefined,
+        maybeStopped: s.stopped || undefined
+      })),
+      suggestedToReview: subs.suggestions.length,
+      alerts: subs.alerts.map((a) => ({ kind: a.kind, name: a.name, text: a.text }))
+    }
   }
 }
