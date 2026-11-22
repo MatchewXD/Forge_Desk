@@ -4,7 +4,9 @@
 // Covers: empty queue, a task queued while waiting, priority across two projects, a dirty repo,
 // a repo outside the session folder, the /next-task brief (incl. the [setup] rule), pause/resume,
 // 3 blocked in a row, the time limit, and "shut down when done" (against a stub shutdown command:
-// FORGE_DESK_SHUTDOWN_CMD is set for every runner call, so the real `shutdown` never runs).
+// FORGE_DESK_SHUTDOWN_CMD is set for every runner call, so the real `shutdown` never runs), the
+// "out of work" notices (Forge #219) against a stub notify command (FORGE_DESK_NOTIFY_CMD), and the
+// Stop hook's "is Claude Code really done?" decision on sample transcripts.
 import assert from 'node:assert/strict'
 import { execFile, execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
@@ -14,6 +16,7 @@ import { promisify } from 'node:util'
 import { TaskRepository, openDatabase } from '../src/shared/db/index.ts'
 import { AutoMergeStore } from '../src/shared/review/index.ts'
 import { APP_USER_MODEL_ID, appUserModelIdFor, isStrayDevShortcut } from '../src/shared/update/app-identity.ts'
+import { QUEUE_EMPTY_MESSAGE, readTranscriptFacts, stopHookShouldNotify } from './notify.ts'
 
 const run = promisify(execFile)
 const QUEUE = resolve(import.meta.dirname, 'queue.ts')
@@ -31,17 +34,31 @@ if (process.env.FORGE_TEST_SHUTDOWN_FAIL) { console.error('Access is denied.'); 
 appendFileSync(${JSON.stringify(shutdownLog)}, JSON.stringify(process.argv.slice(2)) + '\\n')
 `
 )
+// Stub notify (Forge #219): appends its arguments to notify.log, so no real toast pops up.
+const notifyStub = join(root, 'notify-stub.mjs')
+const notifyLog = join(root, 'notify.log')
+writeFileSync(
+  notifyStub,
+  `import { appendFileSync } from 'node:fs'
+appendFileSync(${JSON.stringify(notifyLog)}, JSON.stringify(process.argv.slice(2)) + '\\n')
+`
+)
 const env: NodeJS.ProcessEnv = {
   ...process.env,
   FORGE_DESK_DB: dbPath,
   FORGE_DESK_QUEUE_POLL_SECONDS: '1',
   FORGE_DESK_SHUTDOWN_CMD: JSON.stringify([process.execPath, shutdownStub]),
+  FORGE_DESK_NOTIFY_CMD: JSON.stringify([process.execPath, notifyStub]),
   // Auto-merge (Forge #207): run it inside `done` and never call Claude (a stub reviewer that says CONCERN).
   FORGE_DESK_AUTOMERGE_INLINE: '1',
   FORGE_DESK_REVIEWER_CMD: JSON.stringify([process.execPath, '-e', "console.log('VERDICT: CONCERN')"])
 }
 const shutdownCalls = (): string[][] =>
   existsSync(shutdownLog) ? readFileSync(shutdownLog, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []
+
+/** Messages the stub notify command was given, in order. */
+const notices = (): string[] =>
+  existsSync(notifyLog) ? readFileSync(notifyLog, 'utf8').trim().split('\n').filter(Boolean).map((l) => (JSON.parse(l) as string[]).at(-1)!) : []
 
 const git = (cwd: string, ...a: string[]): string => execFileSync('git', a, { cwd, encoding: 'utf8' })
 function makeRepo(dir: string): string {
@@ -315,6 +332,113 @@ try {
   const freshStatus = new TaskRepository(fresh).getQueueStatus()
   assert.deepEqual([freshStatus.shutdownWhenDone, freshStatus.shutdownAt], [false, null])
   fresh.close()
+
+  // ---- "Out of work" notices (Forge #219) ----
+  // Once per idle transition: the first wait with nothing to do notifies, further polls / waits don't;
+  // after a task is picked up and done, running dry again notifies again. Paused or auto-merging is
+  // not "out of work". Stopping notifies once per session.
+  {
+    rmSync(notifyLog, { force: true })
+    await q('start', '--hours', '1', '--force')
+    let n = await q('wait', '--max-seconds', '3') // polls ~3 times, one notice
+    assert.deepEqual([n.event, n.status, n.notified], ['keep-waiting', 'idle', QUEUE_EMPTY_MESSAGE])
+    assert.deepEqual(notices(), [QUEUE_EMPTY_MESSAGE])
+    n = await q('wait', '--max-seconds', '2')
+    assert.equal(n.notified, undefined)
+    assert.deepEqual(notices(), [QUEUE_EMPTY_MESSAGE], 'still idle: no second notice')
+    const job = todo(mA.id, 'one more job', 'urgent')
+    n = await q('wait', '--max-seconds', '5')
+    assert.deepEqual([n.event, n.taskId], ['task', job.id])
+    repo.updateTask(job.id, { status: 'review' })
+    d = await q('done', String(job.id))
+    assert.equal(d.notified, undefined)
+    n = await q('wait', '--max-seconds', '2')
+    assert.equal(n.notified, QUEUE_EMPTY_MESSAGE)
+    assert.deepEqual(notices(), [QUEUE_EMPTY_MESSAGE, QUEUE_EMPTY_MESSAGE], 'idle again after a task: one more notice')
+    // paused / auto-merging: no "queue empty"
+    rmSync(notifyLog)
+    await q('start', '--hours', '1', '--force')
+    repo.setQueuePaused(true)
+    n = await q('wait', '--max-seconds', '2')
+    assert.deepEqual([n.status, n.notified], ['paused', undefined])
+    repo.setQueuePaused(false)
+    const am = new AutoMergeStore(db, repo)
+    am.setRunning({ taskId: job.id, repoPath: repoA, pid: process.pid, startedAt: new Date().toISOString(), logPath: null })
+    n = await q('wait', '--max-seconds', '2')
+    assert.deepEqual([n.status, n.notified], [`auto-merging #${job.id}`, undefined])
+    am.setRunning(null)
+    assert.deepEqual(notices(), [])
+    // stopped: one notice with the reason, not repeated by later waits
+    n = await q('stop', 'stopped by Matt')
+    assert.equal(n.notified, 'Queue stopped: stopped by Matt')
+    n = await q('wait', '--max-seconds', '2')
+    assert.deepEqual([n.event, n.notified], ['stopped', undefined])
+    assert.deepEqual(notices(), ['Queue stopped: stopped by Matt'])
+    // the time limit, seen by `wait`
+    await q('start', '--hours', String(1 / 3600))
+    await sleep(1200)
+    n = await q('wait', '--max-seconds', '5')
+    assert.deepEqual([n.reason, n.notified], ['time limit reached', 'Queue stopped: time limit reached'])
+    // "off" turns notices off
+    await q('start', '--hours', '1', '--force')
+    const prevNotify = env.FORGE_DESK_NOTIFY_CMD
+    env.FORGE_DESK_NOTIFY_CMD = 'off'
+    n = await q('wait', '--max-seconds', '2')
+    env.FORGE_DESK_NOTIFY_CMD = prevNotify
+    assert.equal(n.notified, undefined)
+    assert.equal(notices().length, 2)
+    await q('stop', 'test over')
+  }
+
+  // Stop hook decision (scripts/stop-hook.ts): silent while background work runs or while this is a
+  // /work-queue dispatcher whose runner is alive / stopped; a normal finished turn notifies.
+  {
+    const line = (o: unknown): string => JSON.stringify(o)
+    const user = (content: unknown): string => line({ type: 'user', message: { role: 'user', content } })
+    const asst = (content: unknown): string => line({ type: 'assistant', message: { role: 'assistant', content } })
+    const result = (id: string, text: string): string => user([{ type: 'tool_result', tool_use_id: id, content: [{ type: 'text', text }] }])
+    const plain = [user('fix the bug'), asst([{ type: 'text', text: 'Done.' }])].join('\n')
+    let f = readTranscriptFacts(plain)
+    assert.deepEqual(f, { workQueue: false, pendingBackground: [] })
+    assert.equal(stopHookShouldNotify(f, null), true)
+    const bgAgent = [
+      user('do it'),
+      asst([{ type: 'tool_use', id: 'toolu_A', name: 'Agent', input: {} }]),
+      result('toolu_A', 'Async agent launched successfully.\nagentId: x'),
+      asst([{ type: 'text', text: 'Waiting for the agent.' }])
+    ]
+    f = readTranscriptFacts(bgAgent.join('\n'))
+    assert.deepEqual(f.pendingBackground, ['toolu_A'])
+    assert.equal(stopHookShouldNotify(f, null), false, 'a background subagent is still working')
+    const reported = [
+      ...bgAgent,
+      user('<task-notification>\n<task-id>x</task-id>\n<tool-use-id>toolu_A</tool-use-id>\n<result>ok</result>\n</task-notification>'),
+      asst([{ type: 'text', text: 'All done.' }])
+    ]
+    f = readTranscriptFacts(reported.join('\n'))
+    assert.equal(stopHookShouldNotify(f, null), true, 'the agent reported back: the turn is really over')
+    // Claude Code also logs the notification as a queue-operation entry (no user message yet)
+    const queued = [
+      ...bgAgent,
+      line({ type: 'queue-operation', operation: 'enqueue', content: '<task-notification>\n<tool-use-id>toolu_A</tool-use-id>\n</task-notification>' })
+    ]
+    assert.deepEqual(readTranscriptFacts(queued.join('\n')).pendingBackground, [])
+    const bgShell = [user('x'), result('toolu_B', 'Command running in background with ID: b1')]
+    assert.deepEqual(readTranscriptFacts(bgShell.join('\n')).pendingBackground, ['toolu_B'])
+    const wq = [
+      user('<command-name>/work-queue</command-name>\n<command-args>4</command-args>'),
+      result('toolu_S', '{"event":"started","endsAt":"2026-11-22T18:26:41.124Z","hours":4,"shutdownWhenDone":false}'),
+      asst([{ type: 'text', text: 'Queue running.' }])
+    ].join('\n')
+    f = readTranscriptFacts(wq)
+    assert.equal(f.workQueue, true)
+    assert.equal(stopHookShouldNotify(f, { alive: true, status: 'idle' }), false, 'runner alive: it notifies itself')
+    assert.equal(stopHookShouldNotify(f, { alive: false, status: 'stopped' }), false, 'runner already said "Queue stopped"')
+    assert.equal(stopHookShouldNotify(f, { alive: false, status: 'idle' }), true, 'runner died without stopping: notify')
+    // a /work-queue whose start failed (another runner was alive) is a normal session
+    const failedStart = [user('<command-name>/work-queue</command-name>'), result('toolu_S', '{"error":"A work queue is already idle"}')].join('\n')
+    assert.equal(stopHookShouldNotify(readTranscriptFacts(failedStart), { alive: true, status: 'idle' }), true)
+  }
 
   // The default shortcuts never turn it on (Forge #188): `npm run install:shortcuts` passes no
   // -Shutdown, the Forge Start shortcut it writes has none, and launch.ps1 without -Shutdown runs a

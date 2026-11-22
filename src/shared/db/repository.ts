@@ -118,6 +118,13 @@ export const QUEUE_STALE_SECONDS = 150
 export const QUEUE_STALE_RUNNING_SECONDS = 4 * 3600
 /** queue_state.stopped_reason when a session ends at its time limit (the only end that shuts down). */
 export const QUEUE_TIME_LIMIT_REASON = 'time limit reached'
+/**
+ * app_settings key: the last "out of work" notice the runner showed (Forge #219), as JSON
+ * `{ startedAt, kind }`, so it fires once per transition instead of on every wait poll.
+ */
+export const QUEUE_NOTICE_KEY = 'queue.lastNotice'
+/** Kinds of runner notice: the queue went idle with nothing to do, or the session stopped. */
+export type QueueNoticeKind = 'idle' | 'stopped'
 
 interface QueueRow {
   id: number
@@ -789,6 +796,8 @@ export class TaskRepository {
   /** Runner picked up `taskId`. */
   queueBegin(taskId: number, now: Date = new Date()): QueueStatus {
     this.requireTask(taskId)
+    // Busy again: the next time the queue runs dry is a new "queue empty" transition.
+    this.db.prepare('DELETE FROM app_settings WHERE key = ?').run(QUEUE_NOTICE_KEY)
     this.updateQueue({ status: 'running', current_task_id: taskId, heartbeat_at: now.toISOString() })
     return this.getQueueStatus(now)
   }
@@ -868,6 +877,27 @@ export class TaskRepository {
     this.updateQueue({ shutdown_at: at.toISOString() })
     if (r.last_task_id != null && this.getTask(r.last_task_id)) this.addNote(r.last_task_id, note, 'claude-code')
     return this.getQueueStatus(now)
+  }
+
+  /**
+   * Should the runner show the `kind` notice now (Forge #219)? True the first time per transition:
+   * once when the session goes idle with nothing to do (again only after it has picked up a task,
+   * see queueBegin), and once when the session stops. Records it, so a second call says false.
+   */
+  queueNoticeDue(kind: QueueNoticeKind): boolean {
+    const r = this.queueRow()
+    const raw = this.db.prepare('SELECT value FROM app_settings WHERE key = ?').get(QUEUE_NOTICE_KEY) as { value: string } | undefined
+    let last: { startedAt?: string | null; kind?: string } = {}
+    try {
+      last = raw ? JSON.parse(raw.value) : {}
+    } catch {
+      last = {}
+    }
+    if (last.startedAt === r.started_at && last.kind === kind) return false
+    this.db
+      .prepare('INSERT INTO app_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
+      .run(QUEUE_NOTICE_KEY, JSON.stringify({ startedAt: r.started_at, kind }))
+    return true
   }
 
   private queueRow(): QueueRow {
