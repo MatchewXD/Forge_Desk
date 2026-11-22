@@ -8,6 +8,8 @@
   Workday: the same, plus a Windows Terminal tab in -WorkDir running Claude Code with
            Remote Control on, started with "/work-queue <Hours>" ("/work-queue <Hours> shutdown"
            with -Shutdown: the PC shuts down when the run reaches its time limit; off by default).
+  Forge Desk is found by its Start-menu AppID (com.forgedesk.app), then by name, then as
+  "Forge Desk.exe" in the install folder from the registry or %LOCALAPPDATA%\Programs\Forge Desk.
   Anything that's already running is skipped: the Claude desktop app, Forge Desk, and the
   Claude Code session (skipped when `queue.ts status` says a /work-queue runner is alive).
 
@@ -34,19 +36,92 @@ $problems = New-Object System.Collections.Generic.List[string]
 
 function Write-Step([string]$msg) { Write-Host "[forge $Mode] $msg" }
 
-function Find-StartAppId([string]$name) {
+# Test seams (scripts/queue-smoke.ts only): FORGE_DESK_TEST_START_APPS = JSON file with
+# [{ Name, AppID }] instead of Get-StartApps; FORGE_DESK_TEST_REG_ROOT = registry path used
+# instead of HKCU:\Software (HKLM is skipped then); FORGE_DESK_TEST_IGNORE_RUNNING=1 = treat
+# every app as not running.
+function Get-StartAppList {
+  if ($env:FORGE_DESK_TEST_START_APPS) {
+    return @(Get-Content -Raw -LiteralPath $env:FORGE_DESK_TEST_START_APPS | ConvertFrom-Json)
+  }
+  return @(Get-StartApps)
+}
+
+function Find-StartAppId([string]$name, [string]$appId) {
   # Start-menu AppID (works for the Store/MSIX Claude app and the NSIS-installed Forge Desk alike).
-  $app = Get-StartApps | Where-Object { $_.Name -eq $name } | Select-Object -First 1
+  # By AppID first: Windows lists one entry per AppID, and its name can be wrong (Forge #217: a dev
+  # run's "Electron" shortcut with the same AppID made Forge Desk show up as "Electron").
+  $apps = Get-StartAppList
+  if ($appId) {
+    $app = $apps | Where-Object { $_.AppID -eq $appId } | Select-Object -First 1
+    if ($app) { return $app.AppID }
+  }
+  $app = $apps | Where-Object { $_.Name -eq $name } | Select-Object -First 1
   if ($app) { return $app.AppID } else { return $null }
 }
 
-function Start-StartApp([string]$label, [string]$startName, [scriptblock]$isRunning) {
-  if (& $isRunning) { Write-Step "$label is already running, skipped"; return }
-  $id = Find-StartAppId $startName
-  if (-not $id) { $problems.Add("$label isn't installed (no Start menu entry named '$startName')."); return }
-  if ($DryRun) { Write-Step "would start $label (shell:AppsFolder\$id)"; return }
-  Start-Process "shell:AppsFolder\$id"
-  Write-Step "started $label"
+function Get-RegValue([string]$path, [string]$name) {
+  try {
+    if (-not (Test-Path -LiteralPath $path)) { return $null }
+    $v = (Get-ItemProperty -LiteralPath $path -ErrorAction Stop).$name
+    if ($v) { return [string]$v } else { return $null }
+  } catch { return $null }
+}
+
+function Find-ForgeDeskExe {
+  # Install folders electron-builder records, then the default per-user folder.
+  $exeName = 'Forge Desk.exe'
+  $roots = if ($env:FORGE_DESK_TEST_REG_ROOT) { @($env:FORGE_DESK_TEST_REG_ROOT) } else { @('HKCU:\Software', 'HKLM:\Software') }
+  $dirs = New-Object System.Collections.Generic.List[string]
+  foreach ($root in $roots) {
+    # Software\<appId> (older electron-builder) ...
+    $d = Get-RegValue (Join-Path $root 'com.forgedesk.app') 'InstallLocation'
+    if ($d) { $dirs.Add($d) }
+    # ... and the uninstall entry (DisplayName "Forge Desk <version>"), whose key name is also the
+    # Software\<guid> key holding InstallLocation; else the folder of its UninstallString.
+    $uninstall = Join-Path $root 'Microsoft\Windows\CurrentVersion\Uninstall'
+    if (Test-Path -LiteralPath $uninstall) {
+      foreach ($key in @(Get-ChildItem -LiteralPath $uninstall -ErrorAction SilentlyContinue)) {
+        $display = Get-RegValue $key.PSPath 'DisplayName'
+        if (-not $display -or $display -notmatch '^Forge Desk( |$)') { continue }
+        $d = Get-RegValue (Join-Path $root $key.PSChildName) 'InstallLocation'
+        if ($d) { $dirs.Add($d) }
+        $d = Get-RegValue $key.PSPath 'InstallLocation'
+        if ($d) { $dirs.Add($d) }
+        $u = Get-RegValue $key.PSPath 'UninstallString'
+        if ($u -and $u -match '^\s*"([^"]+)"') { $dirs.Add((Split-Path -Parent $Matches[1])) }
+      }
+    }
+  }
+  if ($env:LOCALAPPDATA) { $dirs.Add((Join-Path $env:LOCALAPPDATA 'Programs\Forge Desk')) }
+  foreach ($d in $dirs) {
+    $exe = Join-Path $d.Trim('"') $exeName
+    if (Test-Path -LiteralPath $exe -PathType Leaf) { return $exe }
+  }
+  return $null
+}
+
+function Start-StartApp([string]$label, [string]$startName, [scriptblock]$isRunning, [string]$appId, [scriptblock]$findExe) {
+  if ($env:FORGE_DESK_TEST_IGNORE_RUNNING -ne '1' -and (& $isRunning)) { Write-Step "$label is already running, skipped"; return }
+  $id = Find-StartAppId $startName $appId
+  if ($id) {
+    if ($DryRun) { Write-Step "would start $label (shell:AppsFolder\$id)"; return }
+    Start-Process "shell:AppsFolder\$id"
+    Write-Step "started $label"
+    return
+  }
+  $exe = if ($findExe) { & $findExe } else { $null }
+  if ($exe) {
+    if ($DryRun) { Write-Step "would start $label ($exe)"; return }
+    Start-Process -FilePath $exe -WorkingDirectory (Split-Path -Parent $exe)
+    Write-Step "started $label ($exe)"
+    return
+  }
+  if ($findExe) {
+    $problems.Add("$label isn't installed (no Start menu entry '$startName' or AppID '$appId', and no '$label.exe' in its registered install folder or %LOCALAPPDATA%\Programs\$label).")
+  } else {
+    $problems.Add("$label isn't installed (no Start menu entry named '$startName').")
+  }
 }
 
 # The Claude desktop app and the Claude Code CLI are both claude.exe, so tell them apart by path.
@@ -90,7 +165,7 @@ function Start-WorkQueue {
 
 try {
   Start-StartApp 'Claude desktop app' 'Claude' $claudeDesktopRunning
-  Start-StartApp 'Forge Desk' 'Forge Desk' $forgeDeskRunning
+  Start-StartApp 'Forge Desk' 'Forge Desk' $forgeDeskRunning 'com.forgedesk.app' { Find-ForgeDeskExe }
   if ($Mode -eq 'Workday') { Start-WorkQueue }
 } catch {
   $problems.Add($_.Exception.Message)

@@ -15,6 +15,7 @@ import { join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { TaskRepository, openDatabase } from '../src/shared/db/index.ts'
 import { AutoMergeStore } from '../src/shared/review/index.ts'
+import { APP_USER_MODEL_ID, appUserModelIdFor, isStrayDevShortcut } from '../src/shared/update/app-identity.ts'
 import { QUEUE_EMPTY_MESSAGE, readTranscriptFacts, stopHookShouldNotify } from './notify.ts'
 
 const run = promisify(execFile)
@@ -490,7 +491,110 @@ try {
     assert.match(runDefault, /would run: wt\.exe .*"\/work-queue 16"/)
     assert.doesNotMatch(runDefault, /shutdown/i)
     assert.match(dry('-Shutdown'), /would run: wt\.exe .*"\/work-queue 16 shutdown"/)
+
+    // Forge #217: finding Forge Desk. A Start-menu entry listed as "Electron" with our AppID is
+    // found by AppID; else by name; else "Forge Desk.exe" from the registered install folder
+    // (electron-builder's Software\<guid> InstallLocation, or Software\com.forgedesk.app), else
+    // %LOCALAPPDATA%\Programs\Forge Desk; only then is it reported as not installed. Fake Start
+    // menu list (JSON), a throwaway HKCU key as the registry root, and a temp LOCALAPPDATA.
+    const startApps = join(root, 'start-apps.json')
+    const regRoot = `HKCU:\\Software\\ForgeDeskLaunchTest-${process.pid}`
+    const fakeLocal = join(root, 'localappdata')
+    const customDir = join(root, 'Program Files', 'Forge_Desk', 'Forge Desk')
+    const forgeLine = (out: string): string => out.split(/\r?\n/).find((l) => /Forge Desk/.test(l)) ?? ''
+    const findForge = (apps: { Name: string; AppID: string }[]): string => {
+      writeFileSync(startApps, JSON.stringify(apps))
+      try {
+        return execFileSync(
+          'powershell.exe',
+          ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', join(shortcuts, 'launch.ps1'), '-Mode', 'Weekend', '-DryRun'],
+          {
+            encoding: 'utf8',
+            stdio: ['ignore', 'pipe', 'pipe'],
+            env: {
+              ...launchEnv,
+              FORGE_DESK_TEST_START_APPS: startApps,
+              FORGE_DESK_TEST_REG_ROOT: regRoot,
+              FORGE_DESK_TEST_IGNORE_RUNNING: '1',
+              LOCALAPPDATA: fakeLocal
+            }
+          }
+        )
+      } catch (err) {
+        const e = err as { stdout?: string; stderr?: string }
+        return `${e.stdout ?? ''}\n${e.stderr ?? ''}`
+      }
+    }
+    const regPs = (script: string): void => {
+      execFileSync('powershell.exe', ['-NoProfile', '-Command', `$ErrorActionPreference='Stop'; ${script}`], { encoding: 'utf8' })
+    }
+    try {
+      mkdirSync(fakeLocal, { recursive: true })
+      assert.match(
+        forgeLine(findForge([{ Name: 'Electron', AppID: 'com.forgedesk.app' }])),
+        /would start Forge Desk \(shell:AppsFolder\\com\.forgedesk\.app\)/,
+        'found by AppID even when Windows lists it as "Electron"'
+      )
+      assert.match(
+        forgeLine(findForge([{ Name: 'Forge Desk', AppID: 'Some.Other.Id' }])),
+        /would start Forge Desk \(shell:AppsFolder\\Some\.Other\.Id\)/,
+        'found by name'
+      )
+      // Not in the Start menu: electron-builder's uninstall entry + Software\<guid> InstallLocation.
+      mkdirSync(customDir, { recursive: true })
+      writeFileSync(join(customDir, 'Forge Desk.exe'), '')
+      const guid = '00000000-test-forge-desk-launch'
+      regPs(
+        `New-Item -Force -Path '${regRoot}\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\${guid}' | Out-Null; ` +
+          `Set-ItemProperty -Path '${regRoot}\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\${guid}' -Name DisplayName -Value 'Forge Desk 0.7.0'; ` +
+          `New-Item -Force -Path '${regRoot}\\${guid}' | Out-Null; ` +
+          `Set-ItemProperty -Path '${regRoot}\\${guid}' -Name InstallLocation -Value '${customDir}'`
+      )
+      const fromRegistry = forgeLine(findForge([]))
+      assert.ok(fromRegistry.includes(`would start Forge Desk (${join(customDir, 'Forge Desk.exe')})`), fromRegistry)
+      // Software\com.forgedesk.app InstallLocation works too.
+      regPs(`Remove-Item -Recurse -Force -Path '${regRoot}'`)
+      const appIdDir = join(root, 'appid-install')
+      mkdirSync(appIdDir)
+      writeFileSync(join(appIdDir, 'Forge Desk.exe'), '')
+      regPs(
+        `New-Item -Force -Path '${regRoot}\\com.forgedesk.app' | Out-Null; ` +
+          `Set-ItemProperty -Path '${regRoot}\\com.forgedesk.app' -Name InstallLocation -Value '${appIdDir}'`
+      )
+      assert.ok(forgeLine(findForge([])).includes(`(${join(appIdDir, 'Forge Desk.exe')})`))
+      regPs(`Remove-Item -Recurse -Force -Path '${regRoot}'`)
+      // Nothing registered: the default per-user folder.
+      const defaultDir = join(fakeLocal, 'Programs', 'Forge Desk')
+      mkdirSync(defaultDir, { recursive: true })
+      writeFileSync(join(defaultDir, 'Forge Desk.exe'), '')
+      assert.ok(forgeLine(findForge([])).includes(`(${join(defaultDir, 'Forge Desk.exe')})`))
+      // Nowhere: only now is it a problem (the message box, without -DryRun).
+      rmSync(defaultDir, { recursive: true, force: true })
+      assert.match(findForge([]), /Forge Desk isn't installed/)
+      assert.doesNotMatch(findForge([{ Name: 'Electron', AppID: 'com.forgedesk.app' }]), /Forge Desk isn't installed/)
+    } finally {
+      try {
+        regPs(`if (Test-Path '${regRoot}') { Remove-Item -Recurse -Force -Path '${regRoot}' }`)
+      } catch {
+        /* best effort */
+      }
+    }
   }
+
+  // Forge #217: dev runs use their own AppUserModelID, and only a shortcut that starts the stock
+  // electron.exe with the installed app's AUMID counts as a stray to remove.
+  assert.equal(appUserModelIdFor(true), APP_USER_MODEL_ID)
+  assert.equal(APP_USER_MODEL_ID, 'com.forgedesk.app')
+  assert.notEqual(appUserModelIdFor(false), APP_USER_MODEL_ID)
+  const builderYml = readFileSync(resolve(import.meta.dirname, '..', 'electron-builder.yml'), 'utf8')
+  assert.match(builderYml, new RegExp(`^appId: ${APP_USER_MODEL_ID.replace(/\./g, '\\.')}\\b`, 'm'), 'appId matches the AUMID')
+  assert.equal(
+    isStrayDevShortcut({ target: 'E:\\Coding\\Forge_Desk\\node_modules\\electron\\dist\\electron.exe', appUserModelId: 'com.forgedesk.app' }),
+    true
+  )
+  assert.equal(isStrayDevShortcut({ target: 'E:\\Program Files\\Forge_Desk\\Forge Desk\\Forge Desk.exe', appUserModelId: 'com.forgedesk.app' }), false)
+  assert.equal(isStrayDevShortcut({ target: 'C:\\x\\electron.exe', appUserModelId: 'com.other.app' }), false)
+  assert.equal(isStrayDevShortcut({ target: 'C:\\x\\electron.exe' }), false)
 
   console.log('queue-smoke: all checks passed')
 } finally {
