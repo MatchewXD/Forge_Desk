@@ -1,6 +1,6 @@
 {
   "name": "forge-desk",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "description": "Forge Desk — a personal desktop app for managing projects and tasks.",
   "private": true,
   "main": "./out/main/index.js",
