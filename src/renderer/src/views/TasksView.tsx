@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { ASSIGNEES, ASSIGNEE_LABELS } from '@shared/db/model.ts'
 import { useForge } from '../store'
-import { expandedToMilestones, filterTree, upNextBranchIds } from '@shared/db/up-next.ts'
+import { expandedToMilestones, filterTree, shouldExpandForFilterChange, upNextBranchIds } from '@shared/db/up-next.ts'
 import { ancestorIds, indexTree, loadPref, savePref } from '../lib'
 import { TaskTree, type AddTarget } from '../components/TaskTree'
 import { DetailPanel } from '../components/DetailPanel'
@@ -42,10 +42,14 @@ export function TasksView(p: Props): React.JSX.Element {
   }
 
   // When an assignee filter is chosen, open the filtered paths once so the matches are visible
-  // (the user can still collapse afterwards; later refreshes don't re-expand).
+  // (the user can still collapse afterwards; later refreshes don't re-expand). Forge #224: only on a
+  // real change made here, never for the filter remembered from last time (that expanded everything
+  // on every start and undid "starts collapsed").
   const expandOnNextTree = useRef(false)
+  const lastFilter = useRef(assigneeFilter)
   useEffect(() => {
-    expandOnNextTree.current = assigneeFilter !== 'all'
+    expandOnNextTree.current = shouldExpandForFilterChange(lastFilter.current, assigneeFilter)
+    lastFilter.current = assigneeFilter
   }, [assigneeFilter])
   useEffect(() => {
     if (!expandOnNextTree.current) return
