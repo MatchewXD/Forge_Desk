@@ -49,6 +49,46 @@ export interface SfinAccountSet {
 }
 
 const TIMEOUT_MS = 60_000
+const DAY_MS = 86_400_000
+
+/** SimpleFIN Bridge serves at most this many days per request; longer ranges are capped with a warning. */
+export const SIMPLEFIN_MAX_DAYS = 90
+/**
+ * Days actually asked for: one day under the limit, so a start-date the Bridge rounds down to
+ * midnight (in any time zone) or a small clock difference never pushes the range past 90 days.
+ */
+export const SIMPLEFIN_WINDOW_DAYS = SIMPLEFIN_MAX_DAYS - 1
+/** Later refreshes re-fetch this many days before the last success (late-posting transactions). */
+export const REFRESH_OVERLAP_DAYS = 14
+
+/**
+ * The `start-date` (unix seconds) for a fetch at `now`: the first fetch asks for the last
+ * SIMPLEFIN_WINDOW_DAYS days; later ones from REFRESH_OVERLAP_DAYS before the last success, but
+ * never further back than the window (a refresh after a long gap would otherwise be capped too).
+ * Rounded up so flooring to whole seconds can't add time. No end-date is sent (the Bridge uses now).
+ */
+export function fetchStartDate(now: Date, lastSuccessIso: string | null): number {
+  const earliest = now.getTime() - SIMPLEFIN_WINDOW_DAYS * DAY_MS
+  const lastOk = lastSuccessIso ? Date.parse(lastSuccessIso) : NaN
+  const start = Number.isFinite(lastOk) ? Math.max(earliest, Math.min(now.getTime(), lastOk) - REFRESH_OVERLAP_DAYS * DAY_MS) : earliest
+  return Math.ceil(start / 1000)
+}
+
+/**
+ * SimpleFIN reports some purely informational warnings in `errors` (e.g. "Requested date range
+ * exceeds limit of 90 days and was capped."): the data still loaded, so they're notes, not problems.
+ */
+export function isInformationalNotice(message: string): boolean {
+  return /date range\b.*\b(exceed|capped|limit)|\bwas capped\b/i.test(message)
+}
+
+/** Split SimpleFIN `errors` into real problems and informational notices. */
+export function splitSimplefinErrors(errors: string[]): { problems: string[]; notices: string[] } {
+  const problems: string[] = []
+  const notices: string[] = []
+  for (const e of errors) (isInformationalNotice(e) ? notices : problems).push(e)
+  return { problems, notices }
+}
 
 function checkUrl(raw: string, what: string, opts: SimplefinOptions): URL {
   let u: URL

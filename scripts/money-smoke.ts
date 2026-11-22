@@ -26,12 +26,18 @@ import {
   encryptBlob,
   formatCents,
   getMoneyAiAccess,
+  REFRESH_OVERLAP_DAYS,
+  SIMPLEFIN_MAX_DAYS,
+  SIMPLEFIN_WINDOW_DAYS,
+  fetchStartDate,
   isBusinessAccount,
+  isInformationalNotice,
   normalizeSource,
   parseAmountToCents,
   parseBankCsv,
   scrub,
   setMoneyAiAccess,
+  splitSimplefinErrors,
   weekStart
 } from '../src/shared/money/index.ts'
 
@@ -59,6 +65,42 @@ assert.equal(weekStart('2026-11-22'), '2026-11-16')
 assert.ok(isBusinessAccount({ name: 'Business Checking', orgName: 'Relay', orgDomain: 'relayfi.com' }))
 assert.ok(!isBusinessAccount({ name: 'Everyday Checking', orgName: 'Wells Fargo', orgDomain: 'wellsfargo.com' }))
 assert.equal(scrub('failed for https://user:pa55@bridge.example/simplefin'), 'failed for https://***:***@bridge.example/simplefin')
+
+// ---------- SimpleFIN date window (Forge #214) ----------
+{
+  const DAY = 86_400_000
+  const nowS = NOW.getTime() / 1000
+  assert.equal(SIMPLEFIN_WINDOW_DAYS, 89)
+  // First fetch: exactly 89 days back, never 90+ (an integer, rounded up, not down).
+  const first = fetchStartDate(NOW, null)
+  assert.ok(Number.isInteger(first))
+  assert.equal(first, Math.ceil((NOW.getTime() - 89 * DAY) / 1000))
+  assert.ok(nowS - first <= SIMPLEFIN_WINDOW_DAYS * 86_400)
+  // Even if the Bridge rounds start-date down to midnight in any zone (< 24 h earlier), it stays within 90 days.
+  assert.ok(nowS - (first - 86_400) <= SIMPLEFIN_MAX_DAYS * 86_400)
+  // A fractional "now" can't push it past the window either.
+  const odd = new Date(NOW.getTime() + 999)
+  assert.ok(odd.getTime() / 1000 - fetchStartDate(odd, null) <= SIMPLEFIN_WINDOW_DAYS * 86_400)
+  // Later refreshes: 14 days before the last success.
+  const lastOk = new Date(NOW.getTime() - 2 * DAY).toISOString()
+  assert.equal(fetchStartDate(NOW, lastOk), Math.ceil((Date.parse(lastOk) - REFRESH_OVERLAP_DAYS * DAY) / 1000))
+  // …but after a long gap (or a corrupt timestamp) it's capped at the window, never > 90 days.
+  assert.equal(fetchStartDate(NOW, new Date(NOW.getTime() - 200 * DAY).toISOString()), first)
+  assert.equal(fetchStartDate(NOW, new Date(NOW.getTime() - 76 * DAY).toISOString()), first)
+  assert.equal(fetchStartDate(NOW, 'not a date'), first)
+  // A last success "in the future" (clock moved back) still starts 14 days before now, not later.
+  assert.equal(fetchStartDate(NOW, new Date(NOW.getTime() + 5 * DAY).toISOString()), Math.ceil((NOW.getTime() - 14 * DAY) / 1000))
+  // DST: the window is in absolute time, so a spring-forward / fall-back day in it changes nothing.
+  const afterDst = new Date(2026, 2, 20, 12) // after US spring-forward on 8 Mar 2026
+  assert.equal(afterDst.getTime() / 1000 - fetchStartDate(afterDst, null), 89 * 86_400)
+
+  // Informational SimpleFIN warnings are notes, not problems.
+  const cap = 'Requested date range exceeds limit of 90 days and was capped.'
+  assert.ok(isInformationalNotice(cap))
+  assert.ok(!isInformationalNotice('Connection to Wells Fargo may need attention. Log in to SimpleFIN Bridge to fix it.'))
+  assert.ok(!isInformationalNotice('Authentication failed'))
+  assert.deepEqual(splitSimplefinErrors([cap, 'Wells Fargo: login required']), { problems: ['Wells Fargo: login required'], notices: [cap] })
+}
 
 // ---------- encryption round trip ----------
 {
@@ -105,6 +147,8 @@ const PASS = 'demo-pass-' + randomBytes(4).toString('hex')
 const requests: { method: string; path: string; auth: string | undefined }[] = []
 let claimed = false
 let extraTx = false
+let sfinErrors: string[] = []
+const startDates: number[] = []
 const server = createServer((req: IncomingMessage, res: ServerResponse) => {
   const url = new URL(req.url ?? '/', 'http://x')
   requests.push({ method: req.method ?? '', path: url.pathname, auth: req.headers.authorization })
@@ -124,6 +168,7 @@ const server = createServer((req: IncomingMessage, res: ServerResponse) => {
       return
     }
     assert.ok(Number(url.searchParams.get('start-date')) > 0)
+    startDates.push(Number(url.searchParams.get('start-date')))
     const wfTx = [
       { id: 'wf1', posted: unix(2026, 11, 17), amount: '-54.21', description: 'HAGGEN #1234 BELLINGHAM WA' },
       { id: 'wf2', posted: unix(2026, 11, 12), amount: '-61.10', description: 'HAGGEN #1234 BELLINGHAM WA' },
@@ -134,7 +179,7 @@ const server = createServer((req: IncomingMessage, res: ServerResponse) => {
     ]
     if (extraTx) wfTx.push({ id: 'wf6', posted: unix(2026, 11, 19), amount: '-33.00', description: 'HAGGEN #1234 BELLINGHAM WA' })
     const body = {
-      errors: [],
+      errors: sfinErrors,
       accounts: [
         {
           org: { domain: 'wellsfargo.com', name: 'Wells Fargo', 'sfin-url': 'https://x' },
@@ -195,8 +240,22 @@ try {
   assert.equal((await svc.check()).available, false, 'no data yet: Today card hidden')
   assert.equal(existsSync(moneyPath), false, 'check() must not create the money file')
 
+  // SimpleFIN answers the first fetch with an informational "capped" warning (as the real Bridge did).
+  sfinErrors = ['Requested date range exceeds limit of 90 days and was capped.']
   const first = await svc.connect(setupToken)
   assert.equal(first.accounts, 2, 'Relay is skipped')
+  // The first fetch asked for 89 days (under the 90-day limit), with no end-date.
+  assert.equal(NOW.getTime() / 1000 - startDates[0], 89 * 86_400)
+  // The warning is a note, not a "Last problem".
+  assert.deepEqual(first.errors, [])
+  assert.deepEqual(first.notices, [sfinErrors[0]])
+  {
+    const st = await svc.status(false)
+    assert.equal(st.lastError, null)
+    assert.equal(st.lastNotice, sfinErrors[0])
+    assert.equal((await svc.check()).lastError, null, 'no "SimpleFIN problem" on Today for a notice')
+  }
+  sfinErrors = []
   assert.deepEqual(first.skippedAccounts, ['Relay · Business Checking'])
   assert.equal(first.added, 8, 'pending transactions are skipped')
   assert.equal(await secrets.get(SECRET_ACCESS_URL), `http://${USER}:${PASS}@127.0.0.1:${port}/simplefin`)
@@ -228,7 +287,25 @@ try {
   await assert.rejects(svc.refresh(), /Refreshed recently/)
   clock = new Date(NOW.getTime() + 20 * 60_000)
   extraTx = true
+  // A stale "capped" notice stored as lastError by an older build clears on the next successful refresh.
+  repo.setMeta({ lastError: 'Requested date range exceeds limit of 90 days and was capped.' })
   const second = await svc.refresh()
+  {
+    const st = await svc.status(false)
+    assert.equal(st.lastError, null, 'the old notice clears after the next successful refresh')
+    assert.equal(st.lastNotice, null)
+  }
+  // Later refresh: 14 days before the last success.
+  assert.equal(startDates.at(-1), Math.ceil((NOW.getTime() - 14 * 86_400_000) / 1000))
+  // Real problems are still a "Last problem" (and on Today); a notice alongside goes to the note.
+  sfinErrors = ['Wells Fargo: login required', 'Requested date range exceeds limit of 90 days and was capped.']
+  const withProblem = await svc.refresh({ force: true })
+  assert.deepEqual(withProblem.errors, ['Wells Fargo: login required'])
+  assert.equal((await svc.status(false)).lastError, 'Wells Fargo: login required')
+  assert.equal((await svc.check()).lastError, 'Wells Fargo: login required')
+  sfinErrors = []
+  await svc.refresh({ force: true })
+  assert.equal((await svc.status(false)).lastError, null)
   assert.equal(second.added, 1)
   assert.equal(repo.queryTransactions().total, 9)
   // Auto refresh is not due yet (last success < 6h ago).
