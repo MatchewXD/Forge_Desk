@@ -2,7 +2,7 @@
 // each feed check, without blocking anything: the app awaits nothing from it except progress.
 // No Electron imports: the repository, the API client and the network are passed in, so the same
 // queue could run in a cloud job later.
-import { WATCH_SUMMARY_MAX_ATTEMPTS } from './model.ts'
+import { WATCH_SUMMARY_MAX_ATTEMPTS, WATCH_TRANSCRIPT_MAX_ATTEMPTS } from './model.ts'
 import type { WatchRepository } from './watch-repository.ts'
 import { WatchError, type FetchLike } from './watch-feed.ts'
 import { SummaryApiError, estimateSummaryCost, summarizeTranscript, type SummaryClient } from './watch-summary.ts'
@@ -31,6 +31,8 @@ export interface SummarizerDeps {
   fetch?: FetchLike
   /** undefined = find yt-dlp on PATH; null = don't use it */
   ytdlp?: YtDlpRunner | null
+  /** Waits between quick re-asks for an empty caption track (tests pass a no-op) */
+  sleep?: (ms: number) => Promise<void>
   now?: () => Date
   onProgress?: (p: SummarizerProgress) => void
 }
@@ -88,6 +90,7 @@ export class WatchSummarizer {
     const { repo } = this.deps
     let done = 0
     this.progress = { ...IDLE }
+    repo.retryEmptyTranscriptsOnce()
     const due = repo.dueSummaryCount(this.now())
     if (due === 0) {
       this.update({ finishedAt: this.now().toISOString() })
@@ -114,7 +117,20 @@ export class WatchSummarizer {
         const v = job.video
         this.update({ currentTitle: v.title, total: done + repo.dueSummaryCount(this.now()) })
         try {
-          const transcript = await fetchTranscript(v.videoId, { fetch: this.deps.fetch, ytdlp: this.deps.ytdlp })
+          let transcript: Awaited<ReturnType<typeof fetchTranscript>>
+          try {
+            transcript = await fetchTranscript(v.videoId, { fetch: this.deps.fetch, ytdlp: this.deps.ytdlp, sleep: this.deps.sleep })
+          } catch (err) {
+            // YouTube keeps refusing the transcript: after a few tries (growing waits between them),
+            // stop holding the video on the Read list and show it on the Watch List instead.
+            if (err instanceof WatchError && job.attempts + 1 >= WATCH_TRANSCRIPT_MAX_ATTEMPTS) {
+              repo.markNoTranscript(v.videoId, null, this.now(), `Gave up on the transcript after ${job.attempts + 1} tries: ${err.message}`)
+              done++
+              this.update({ done, currentTitle: null })
+              continue
+            }
+            throw err
+          }
           if (!transcript || transcript.cues.length === 0) {
             const young = this.now().getTime() - Date.parse(v.publishedAt) < CAPTION_GRACE_MS
             if (young && job.attempts + 1 < WATCH_SUMMARY_MAX_ATTEMPTS) {

@@ -1216,6 +1216,7 @@ function Settings(props: { ov: MoneyOverview; act: Act }): React.JSX.Element {
               automatically every few hours while Forge Desk is open.
             </p>
             {st.lastError && <div className="web-banner warn">Last problem: {st.lastError}</div>}
+            {st.lastNotice && <p className="muted money-hint">Note from SimpleFIN: {st.lastNotice}</p>}
             {st.skippedAccounts.length > 0 && (
               <p className="muted">Skipped as business (never stored): {st.skippedAccounts.join(', ')}. Better still, don't share Relay with SimpleFIN at all.</p>
             )}

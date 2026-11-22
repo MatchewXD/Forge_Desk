@@ -16,7 +16,7 @@ import {
 } from './model.ts'
 import { MoneyError, MoneyRepository } from './repository.ts'
 import { SECRET_ACCESS_URL, SECRET_DATA_KEY, WindowsCredentialStore, type SecretStore } from './secrets.ts'
-import { claimAccessUrl, fetchAccountSet, isBusinessAccount, scrub, type MoneyFetch } from './simplefin.ts'
+import { claimAccessUrl, fetchAccountSet, fetchStartDate, isBusinessAccount, scrub, splitSimplefinErrors, type MoneyFetch } from './simplefin.ts'
 import { defaultMoneyPath, deleteSnapshot, newDataKey, readSnapshot, writeSnapshot } from './store.ts'
 import { parseBankCsv } from './csv.ts'
 
@@ -129,6 +129,7 @@ export class MoneyService {
       lastRefreshAt: repo?.getMeta('lastRefreshAt') ?? null,
       lastAttemptAt,
       lastError: repo?.getMeta('lastError') ?? null,
+      lastNotice: repo?.getMeta('lastNotice') ?? null,
       skippedAccounts: skipped,
       manualRefreshAt: manualAt && manualAt > this.now() ? manualAt.toISOString() : null,
       refreshing: Boolean(this.refreshing),
@@ -226,22 +227,24 @@ export class MoneyService {
     }
     repo.setMeta({ lastAttemptAt: now.toISOString() })
     try {
-      const lastOk = repo.getMeta('lastRefreshAt')
-      const startMs = lastOk ? Date.parse(lastOk) - 14 * 86_400_000 : now.getTime() - 90 * 86_400_000
       const set = await fetchAccountSet(
         accessUrl,
-        { startDate: startMs / 1000 },
+        { startDate: fetchStartDate(now, repo.getMeta('lastRefreshAt')) },
         { fetchImpl: this.fetchImpl, allowInsecureLocalhost: this.allowInsecureLocalhost }
       )
       const personal = set.accounts.filter((a) => !isBusinessAccount(a))
       const skipped = set.accounts.filter((a) => isBusinessAccount(a)).map((a) => [a.orgName, a.name].filter(Boolean).join(' · '))
       const { added, updated } = repo.applySimplefin(personal)
+      // Informational warnings (e.g. "date range … was capped") are notes, not a "Last problem".
+      // A successful refresh replaces both, so an old notice clears itself.
+      const { problems, notices } = splitSimplefinErrors(set.errors)
       repo.setMeta({
         lastRefreshAt: now.toISOString(),
-        lastError: set.errors.length ? set.errors.join(' · ') : null,
+        lastError: problems.length ? problems.join(' · ') : null,
+        lastNotice: notices.length ? notices.join(' · ') : null,
         skippedAccounts: JSON.stringify(skipped)
       })
-      return { accounts: personal.length, added, updated, skippedAccounts: skipped, errors: set.errors }
+      return { accounts: personal.length, added, updated, skippedAccounts: skipped, errors: problems, notices }
     } catch (e) {
       repo.setMeta({ lastError: scrub((e as Error).message, accessUrl) })
       throw new MoneyError(scrub((e as Error).message, accessUrl))

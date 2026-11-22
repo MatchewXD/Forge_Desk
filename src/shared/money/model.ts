@@ -203,6 +203,8 @@ export interface MoneyStatus {
   lastRefreshAt: string | null
   lastAttemptAt: string | null
   lastError: string | null
+  /** Informational SimpleFIN warning from the last successful refresh (not a problem) */
+  lastNotice: string | null
   /** Accounts SimpleFIN returned that were skipped as business (Relay) */
   skippedAccounts: string[]
   /** ISO time a manual refresh becomes possible again (null = now) */
@@ -241,7 +243,10 @@ export interface RefreshResult {
   added: number
   updated: number
   skippedAccounts: string[]
+  /** Real problems SimpleFIN reported (stored as lastError) */
   errors: string[]
+  /** Informational SimpleFIN warnings (stored as lastNotice) */
+  notices: string[]
 }
 
 export interface CsvImportResult {
