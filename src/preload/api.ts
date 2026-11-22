@@ -105,6 +105,8 @@ import type {
 } from '../shared/review/policy.ts'
 import type {
   VideoAddResult,
+  VideoChannel,
+  VideoChannelUpdateInput,
   VideoHistoryPoint,
   VideoRefreshResult,
   VideoStat,
@@ -576,6 +578,11 @@ export interface VideosApi {
   /** Verify and save the key in Windows Credential Manager */
   setKey(key: string): Promise<{ hasKey: boolean }>
   removeKey(): Promise<{ hasKey: boolean }>
+  /** Follow a channel (URL, @handle or UC… id, Forge #209): imports every public upload, then fetches stats */
+  addChannel(input: string): Promise<{ channel: VideoChannel | null; added: number; existing: number; error: string | null }>
+  updateChannel(id: number, patch: VideoChannelUpdateInput): Promise<VideoChannel>
+  /** Stop following; removeVideos also drops its imported videos that have no time link or notes */
+  removeChannel(id: number, removeVideos?: boolean): Promise<{ removedVideos: number; keptVideos: number }>
 }
 
 /** AI asset library. Files are shown via forge-asset://file/<id> and forge-asset://thumb/<id>. */
@@ -807,6 +814,9 @@ export const CHANNELS = {
   videosKeyStatus: 'videos:keyStatus',
   videosSetKey: 'videos:setKey',
   videosRemoveKey: 'videos:removeKey',
+  videosAddChannel: 'videos:addChannel',
+  videosUpdateChannel: 'videos:updateChannel',
+  videosRemoveChannel: 'videos:removeChannel',
   healthToday: 'health:today',
   healthOverview: 'health:overview',
   healthLogWorkout: 'health:logWorkout',

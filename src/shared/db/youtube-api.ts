@@ -1,5 +1,5 @@
-// YouTube Data API v3 reader for Video Stats (Forge #180). Read-only: GET requests to
-// https://www.googleapis.com/youtube/v3/videos only, with the user's API key as the `key` query
+// YouTube Data API v3 reader for Video Stats (Forge #180, channels Forge #209). Read-only: GET requests to
+// https://www.googleapis.com/youtube/v3/ videos, channels and playlistItems only, with the user's API key as the `key` query
 // parameter (that's how Data API keys work). The key is passed in by the caller (the Electron main
 // process reads it from Windows Credential Manager) and never appears in an error message or log:
 // every message is built here, and any text from Google is scrubbed of it. No database access.
@@ -20,10 +20,13 @@ export type YouTubeFetch = (url: string, init?: { headers?: Record<string, strin
 export class YouTubeApiError extends Error {
   /** 'auth' = key refused / API not enabled; 'quota' = daily quota used up; 'network'; 'other' */
   readonly kind: 'auth' | 'quota' | 'network' | 'other'
-  constructor(kind: 'auth' | 'quota' | 'network' | 'other', message: string) {
+  /** HTTP status when YouTube answered with an error (404 = playlist / channel not found) */
+  readonly status: number | null
+  constructor(kind: 'auth' | 'quota' | 'network' | 'other', message: string, status: number | null = null) {
     super(message)
     this.name = 'YouTubeApiError'
     this.kind = kind
+    this.status = status
   }
 }
 
@@ -129,7 +132,7 @@ async function getJson(url: string, key: string, fetchFn: YouTubeFetch): Promise
       `YouTube said no (403${reason ? `, ${reason}` : ''}). Make sure "YouTube Data API v3" is enabled for the key's project and the key isn't restricted to other APIs.`
     )
   }
-  throw new YouTubeApiError('other', `YouTube answered ${res.status}${detail ? `: ${detail}` : ''}`)
+  throw new YouTubeApiError('other', `YouTube answered ${res.status}${detail ? `: ${detail}` : ''}`, res.status)
 }
 
 const videosUrl = (ids: string[], key: string, part: string): string =>
@@ -154,4 +157,75 @@ export async function fetchYouTubeStats(key: string, ids: string[], fetchFn: You
 /** Check a key with one cheap call (1 quota unit); throws YouTubeApiError when it's refused. */
 export async function verifyYouTubeKey(key: string, fetchFn: YouTubeFetch = fetch as unknown as YouTubeFetch): Promise<void> {
   await getJson(videosUrl(['dQw4w9WgXcQ'], key, 'id'), key, fetchFn)
+}
+
+// ---------- channels (Forge #209) ----------
+
+/** A channel as the Data API describes it. */
+export interface YouTubeChannelData {
+  channelId: string
+  title: string
+  /** "@handle" when the channel has one, else '' */
+  handle: string
+  /** The channel's uploads playlist ("UU…"): every public upload, newest first */
+  uploadsPlaylistId: string
+}
+
+/** The playlist YouTube keeps of a channel's Shorts ("UUSH" + the channel id without "UC"). */
+export const channelShortsPlaylistId = (channelId: string): string => `UUSH${channelId.slice(2)}`
+/** The uploads playlist of a channel ("UU" + the channel id without "UC"); used when the API omits it. */
+export const channelUploadsPlaylistId = (channelId: string): string => `UU${channelId.slice(2)}`
+
+/** Title, handle and uploads playlist of one channel (1 quota unit). Throws when the channel doesn't exist. */
+export async function fetchYouTubeChannel(
+  key: string,
+  channelId: string,
+  fetchFn: YouTubeFetch = fetch as unknown as YouTubeFetch
+): Promise<YouTubeChannelData> {
+  const url = `${YOUTUBE_API_BASE}/channels?part=snippet,contentDetails&id=${encodeURIComponent(channelId)}&key=${encodeURIComponent(key)}`
+  const body = (await getJson(url, key, fetchFn)) as {
+    items?: { id?: string; snippet?: { title?: string; customUrl?: string }; contentDetails?: { relatedPlaylists?: { uploads?: string } } }[]
+  } | null
+  const item = body?.items?.find((i) => i.id === channelId) ?? body?.items?.[0]
+  if (!item?.id) throw new YouTubeApiError('other', `YouTube has no channel ${channelId}`, 404)
+  const custom = item.snippet?.customUrl ?? ''
+  return {
+    channelId: item.id,
+    title: item.snippet?.title ?? '',
+    handle: custom ? (custom.startsWith('@') ? custom : `@${custom}`) : '',
+    uploadsPlaylistId: item.contentDetails?.relatedPlaylists?.uploads || channelUploadsPlaylistId(item.id)
+  }
+}
+
+/**
+ * Video ids of a playlist, in playlist order (newest first for uploads), 50 per call (1 quota unit
+ * each). `stopAfterPage` ends the walk early (e.g. once a whole page is already known). A playlist
+ * YouTube doesn't have (404, e.g. a channel with no uploads or no Shorts) gives null.
+ */
+export async function fetchPlaylistVideoIds(
+  key: string,
+  playlistId: string,
+  fetchFn: YouTubeFetch = fetch as unknown as YouTubeFetch,
+  opts: { stopAfterPage?: (pageIds: string[]) => boolean; maxPages?: number } = {}
+): Promise<string[] | null> {
+  const ids = new Set<string>()
+  let pageToken = ''
+  const maxPages = opts.maxPages ?? 200
+  for (let page = 0; page < maxPages; page++) {
+    const url =
+      `${YOUTUBE_API_BASE}/playlistItems?part=contentDetails&playlistId=${encodeURIComponent(playlistId)}&maxResults=${BATCH}` +
+      `${pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : ''}&key=${encodeURIComponent(key)}`
+    let body: { items?: { contentDetails?: { videoId?: string } }[]; nextPageToken?: string } | null
+    try {
+      body = (await getJson(url, key, fetchFn)) as typeof body
+    } catch (err) {
+      if (err instanceof YouTubeApiError && err.status === 404 && page === 0) return null
+      throw err
+    }
+    const pageIds = (body?.items ?? []).map((i) => i.contentDetails?.videoId ?? '').filter((id) => /^[A-Za-z0-9_-]{11}$/.test(id))
+    for (const id of pageIds) ids.add(id)
+    pageToken = body?.nextPageToken ?? ''
+    if (!pageToken || opts.stopAfterPage?.(pageIds)) break
+  }
+  return [...ids]
 }

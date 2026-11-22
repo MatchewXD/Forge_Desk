@@ -697,8 +697,24 @@ try {
         missing: []
       })
       vr.update(video.id, { concept: 'Tier list' })
+      // Forge #209: a followed channel's imported Short is listed with its channel.
+      const followed = vr.addChannel({ channelId: 'UCtogetherforge000000000', title: 'Together Forge', handle: '@TogetherForge', uploadsPlaylistId: 'UUtogetherforge000000000' })
+      vr.importChannelVideos(followed.id, ['aaaaaaaaaa2'], ['aaaaaaaaaa2'])
       app.close()
+      const withChannel = await call('get_video_stats')
+      assert.equal(withChannel.channels.length, 1)
+      assert.deepEqual([withChannel.channels[0].title, withChannel.channels[0].videoCount, withChannel.channels[0].shortsCount], ['Together Forge', 1, 1])
+      const short = withChannel.videos.find((v: any) => v.videoId === 'aaaaaaaaaa2')
+      assert.deepEqual([short.isShort, short.source, short.channel.followed, short.group], [true, 'channel', true, 'Together Forge'])
+      const handAdded = withChannel.videos.find((v: any) => v.videoId === 'aaaaaaaaaa1')
+      assert.deepEqual(handAdded.channel, { id: 'UC1', title: 'MatchewXD Game Guides', followed: false })
+      {
+        const again = openDatabase(join(dir, 'test.db'))
+        new VideoRepository(again).removeChannel(followed.id, { removeVideos: true })
+        again.close()
+      }
       const stats = await call('get_video_stats')
+      assert.equal(stats.channels.length, 0)
       assert.equal(stats.videos.length, 1)
       assert.equal(stats.videos[0].title, 'Reviews video')
       assert.equal(stats.videos[0].concept, 'Tier list')

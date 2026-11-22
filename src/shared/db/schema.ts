@@ -690,6 +690,29 @@ const MIGRATIONS: (string | Migration)[] = [
     created_at  TEXT NOT NULL
   );
   `
+  },
+  // 23: Video Stats follows whole channels (Forge #209): followed channels (uploads imported, new ones
+  // picked up daily), and per video whether it is a Short (NULL = unknown) and how it was added.
+  // Written while other review branches may be open, so it carries a present() check.
+  {
+    present: (db) => hasTable(db, 'video_channels') && hasColumn(db, 'video_stats', 'is_short'),
+    sql: `
+  CREATE TABLE video_channels (
+    id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+    channel_id           TEXT NOT NULL UNIQUE,
+    title                TEXT NOT NULL DEFAULT '',
+    group_name           TEXT NOT NULL DEFAULT '',
+    url                  TEXT NOT NULL DEFAULT '',
+    uploads_playlist_id  TEXT NOT NULL,
+    hide_shorts          INTEGER NOT NULL DEFAULT 0,
+    added_at             TEXT NOT NULL,
+    last_synced_at       TEXT,
+    last_error           TEXT
+  );
+  ALTER TABLE video_stats ADD COLUMN is_short INTEGER;
+  ALTER TABLE video_stats ADD COLUMN source TEXT NOT NULL DEFAULT 'manual' CHECK (source IN ('manual','channel'));
+  CREATE INDEX idx_video_stats_channel ON video_stats(channel_id);
+  `
   }
 ]
 

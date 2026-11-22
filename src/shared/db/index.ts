@@ -110,6 +110,7 @@ export {
   channelIdFromPage,
   fetchChannelFeed,
   resolveChannel,
+  resolveChannelId,
   feedUrl,
   type FetchLike,
   type FeedVideo,
@@ -138,9 +139,13 @@ export {
   type ClockifyApiResult
 } from './clockify-api.ts'
 export * from './video-model.ts'
-export { VideoRepository, VideoError, videoTitleScore } from './videos.ts'
+export { VideoRepository, VideoError, videoTitleScore, type VideoChannelSource } from './videos.ts'
 export {
   fetchYouTubeStats,
+  fetchYouTubeChannel,
+  fetchPlaylistVideoIds,
+  channelShortsPlaylistId,
+  channelUploadsPlaylistId,
   verifyYouTubeKey,
   checkYouTubeKey,
   YouTubeApiError,
@@ -148,7 +153,8 @@ export {
   YOUTUBE_CREDENTIAL_TARGET,
   type YouTubeFetch,
   type YouTubeStatsResult,
-  type YouTubeVideoData
+  type YouTubeVideoData,
+  type YouTubeChannelData
 } from './youtube-api.ts'
 export * from './health.ts'
 export { HealthRepository, HealthError, parseRanges, type AddExerciseInput, type AddRoutineInput, type AddFoodInput, type AddRecipeInput, type LogWorkoutInput, type WeeklyCheck } from './health-repository.ts'

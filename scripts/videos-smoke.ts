@@ -1,5 +1,6 @@
 // Video Stats (Forge #180): link parsing, ISO durations, VideoRepository (add, link, time spent,
-// suggestions, groups, notes, refresh + daily history, summary) and the YouTube Data API reader
+// suggestions, groups, notes, refresh + daily history, summary, followed channels: import, dedupe,
+// Shorts, daily pick-up, remove) and the YouTube Data API reader
 // against a fake fetch (no network).
 //   npm run test:videos
 import assert from 'node:assert/strict'
@@ -14,6 +15,10 @@ import {
   checkYouTubeKey,
   describeCorrelation,
   fetchYouTubeStats,
+  fetchYouTubeChannel,
+  fetchPlaylistVideoIds,
+  channelShortsPlaylistId,
+  channelUploadsPlaylistId,
   formatCompact,
   openDatabase,
   parseIsoDuration,
@@ -21,6 +26,7 @@ import {
   pearson,
   verifyYouTubeKey,
   videoTitleScore,
+  type VideoChannelSource,
   type YouTubeFetch,
   type YouTubeStatsResult
 } from '../src/shared/db/index.ts'
@@ -282,6 +288,146 @@ try {
     assert.equal((db.prepare('SELECT count(*) AS n FROM video_stats_history WHERE video_id = ?').get(v1.id) as { n: number }).n, 0)
     assert.equal(time.listEntries().length, entriesBefore)
     assert.throws(() => videos.remove(v1.id), /not found/)
+    db.close()
+  }
+
+  // ---------- followed channels (Forge #209): API reader ----------
+  const CH = 'UCmatchewxd0000000000000' // UC + 22
+  const uploads = Array.from({ length: 120 }, (_, i) => `up${String(i).padStart(9, '0')}`) // newest first
+  const shortsOf = new Set(['up000000001', 'up000000050'])
+  const playlistCalls: string[] = []
+  let playlistMode: 'ok' | 'noShorts' | 'quota' = 'ok'
+  const channelFetch: YouTubeFetch = async (url) => {
+    const u = new URL(url)
+    assert.equal(u.searchParams.get('key'), KEY)
+    const path = u.pathname.replace('/youtube/v3/', '')
+    if (path === 'channels') {
+      if (u.searchParams.get('id') !== CH) return { ok: true, status: 200, json: async () => ({ items: [] }) }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ items: [{ id: CH, snippet: { title: 'MatchewXD', customUrl: '@matchewxd' }, contentDetails: { relatedPlaylists: { uploads: 'UU' + CH.slice(2) } } }] })
+      }
+    }
+    assert.equal(path, 'playlistItems', 'only videos, channels and playlistItems')
+    playlistCalls.push(url)
+    if (playlistMode === 'quota') return { ok: false, status: 403, json: async () => ({ error: { errors: [{ reason: 'quotaExceeded' }] } }) }
+    const pl = u.searchParams.get('playlistId')
+    const all = pl === 'UU' + CH.slice(2) ? uploads : pl === 'UUSH' + CH.slice(2) && playlistMode === 'ok' ? uploads.filter((id) => shortsOf.has(id)) : null
+    if (!all) return { ok: false, status: 404, json: async () => ({ error: { message: 'The playlist identified with the request\'s playlistId parameter cannot be found.', errors: [{ reason: 'playlistNotFound' }] } }) }
+    const start = Number(u.searchParams.get('pageToken') || 0)
+    assert.equal(u.searchParams.get('maxResults'), '50')
+    const page = all.slice(start, start + 50)
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({ items: page.map((id) => ({ contentDetails: { videoId: id } })), ...(start + 50 < all.length ? { nextPageToken: String(start + 50) } : {}) })
+    }
+  }
+  {
+    const info = await fetchYouTubeChannel(KEY, CH, channelFetch)
+    assert.deepEqual(info, { channelId: CH, title: 'MatchewXD', handle: '@matchewxd', uploadsPlaylistId: 'UU' + CH.slice(2) })
+    await assert.rejects(fetchYouTubeChannel(KEY, 'UCnobody00000000000000000', channelFetch), /no channel/)
+    assert.equal(channelShortsPlaylistId(CH), 'UUSH' + CH.slice(2))
+    assert.equal(channelUploadsPlaylistId(CH), 'UU' + CH.slice(2))
+    playlistCalls.length = 0
+    const ids = await fetchPlaylistVideoIds(KEY, 'UU' + CH.slice(2), channelFetch)
+    assert.deepEqual(ids, uploads, 'every upload, in order')
+    assert.equal(playlistCalls.length, 3, '50 per call')
+    playlistCalls.length = 0
+    const early = await fetchPlaylistVideoIds(KEY, 'UU' + CH.slice(2), channelFetch, { stopAfterPage: () => true })
+    assert.equal(early!.length, 50)
+    assert.equal(playlistCalls.length, 1, 'stops after the first page when asked')
+    assert.equal(await fetchPlaylistVideoIds(KEY, 'UUnothing', channelFetch), null, 'missing playlist = null')
+  }
+
+  // ---------- followed channels: import, dedupe, Shorts, groups, daily pick-up, remove ----------
+  {
+    const db = openDatabase(join(dir, 'channels.db'))
+    const time = new TimeRepository(db)
+    const videos = new VideoRepository(db)
+    const now = new Date('2026-11-21T18:00:00Z')
+    const source: VideoChannelSource = {
+      playlistIds: (playlistId, stopAfterPage) => fetchPlaylistVideoIds(KEY, playlistId, channelFetch, { stopAfterPage })
+    }
+
+    // Two videos of the channel were added by hand before, one with a time link and notes.
+    const cat = time.createCategory({ client: 'MatchewXD Game Guides', name: 'Arc Raiders: DPS Guide' })
+    const hand = videos.add(['https://youtu.be/up000000010', 'https://www.youtube.com/shorts/up000000050'], { categoryId: cat.id }, now).added
+    assert.equal(hand[1].isShort, true, 'a /shorts/ link is marked as a Short')
+    videos.update(hand[0].id, { concept: 'Tier list', notes: 'Keep me' }, now)
+    videos.applyStats({ videos: [{ videoId: 'up000000010', title: 'Arc Raiders: DPS Guide', channelId: CH, channelTitle: 'MatchewXD', thumbnailUrl: null, publishedAt: '2026-10-01T00:00:00.000Z', durationSeconds: 845, views: 1000, likes: 10, comments: 1 }], missing: [] }, now)
+
+    const info = await fetchYouTubeChannel(KEY, CH, channelFetch)
+    const ch = videos.addChannel(info, now)
+    assert.deepEqual([ch.title, ch.group, ch.hideShorts, ch.url], ['MatchewXD', 'MatchewXD Game Guides', false, 'https://www.youtube.com/@matchewxd'], 'group starts as the linked client')
+    assert.throws(() => videos.addChannel(info, now), /already followed/)
+    assert.deepEqual(videos.channelsDue(now), [ch.id], 'a new channel is due')
+
+    const first = await videos.syncChannels(source, { channelId: ch.id, now })
+    assert.deepEqual([first.checked, first.added, first.existing, first.errors], [1, 118, 2, []], 'every upload, no duplicates')
+    assert.equal((db.prepare('SELECT count(*) AS n FROM video_stats').get() as { n: number }).n, 120)
+    assert.equal((db.prepare('SELECT count(*) AS n FROM video_stats WHERE video_id = ?').get('up000000010') as { n: number }).n, 1)
+    const kept = videos.get(hand[0].id, now)!
+    assert.deepEqual([kept.concept, kept.notes, kept.categoryId, kept.source, kept.isShort], ['Tier list', 'Keep me', cat.id, 'manual', false], 'hand-added video keeps notes and links')
+    assert.equal(videos.get(hand[1].id, now)!.isShort, true)
+    let list = videos.list({}, now)
+    assert.equal(list.videos.length, 120)
+    assert.equal(list.videos.filter((v) => v.isShort).length, 2, 'Shorts are marked')
+    assert.ok(list.videos.every((v) => v.group === 'MatchewXD Game Guides' && v.followedChannelId === ch.id), 'one group per channel')
+    assert.deepEqual(list.groups, ['MatchewXD Game Guides'])
+    assert.deepEqual([list.channels[0].videoCount, list.channels[0].shortsCount], [120, 2])
+    assert.equal(videos.dueForRefresh(now).length, 119, 'imported videos get their stats with the next refresh')
+    assert.deepEqual(videos.channelsDue(now), [], 'checked today')
+
+    // Hide Shorts: left out of the list and summary, still tracked
+    videos.updateChannel(ch.id, { hideShorts: true })
+    list = videos.list({}, now)
+    assert.deepEqual([list.videos.length, list.hiddenShorts, list.summary.count], [118, 2, 118])
+    videos.updateChannel(ch.id, { hideShorts: false, groupName: '  MatchewXD Guides ' })
+    assert.equal(videos.list({}, now).videos[0].group, 'MatchewXD Guides')
+    assert.equal(videos.updateChannel(ch.id, { groupName: '' }).group, 'MatchewXD', 'empty group name = the channel title')
+    assert.throws(() => videos.updateChannel(ch.id, { groupName: 'x'.repeat(200) }), /at most/)
+
+    // Next day: two new uploads (one a Short) are picked up; the walk stops at the first known page.
+    uploads.unshift('new00000002', 'new00000001')
+    shortsOf.add('new00000002')
+    const tomorrow = new Date(now.getTime() + 25 * 3_600_000)
+    assert.deepEqual(videos.channelsDue(tomorrow), [ch.id])
+    playlistCalls.length = 0
+    const daily = await videos.syncChannels(source, { now: tomorrow })
+    assert.deepEqual([daily.added, daily.errors], [2, []])
+    assert.equal(playlistCalls.length, 3, 'uploads: 2 pages (the first has new ids); Shorts: 1 page')
+    assert.equal(videos.list({}, tomorrow).videos.find((v) => v.videoId === 'new00000002')!.isShort, true)
+    assert.equal(videos.list({}, tomorrow).videos.find((v) => v.videoId === 'new00000001')!.isShort, false)
+    assert.equal((await videos.syncChannels(source, { now: tomorrow })).checked, 0, 'nothing due right after')
+
+    // A channel without a Shorts playlist: nothing is a Short. A failing check records its error.
+    playlistMode = 'quota'
+    const failed = await videos.syncChannels(source, { force: true, now: tomorrow })
+    assert.equal(failed.errors.length, 1)
+    assert.match(videos.getChannel(ch.id)!.lastError ?? '', /quota/)
+    playlistMode = 'noShorts'
+    const res = await videos.syncChannels(source, { force: true, now: tomorrow })
+    assert.deepEqual(res.errors, [])
+    assert.equal(videos.getChannel(ch.id)!.lastError, null)
+    assert.equal(videos.getChannel(ch.id)!.shortsCount, 3, 'known Shorts stay Shorts')
+    playlistMode = 'ok'
+
+    // Remove the channel: videos stay by default
+    const stats = videos.list({}, tomorrow).videos.length
+    const keepAll = videos.addChannel({ ...info, channelId: 'UCother00000000000000000', title: 'Other' }, now)
+    assert.deepEqual(videos.removeChannel(keepAll.id), { removedVideos: 0, keptVideos: 0 })
+    // With its videos: only imported ones without links or notes go; hand-added and annotated ones stay
+    const imported = videos.list({}, tomorrow).videos.find((v) => v.videoId === 'up000000099')!
+    videos.update(imported.id, { thumbnailIdea: 'Red arrow' }, tomorrow)
+    const removed = videos.removeChannel(ch.id, { removeVideos: true })
+    assert.deepEqual(removed, { removedVideos: stats - 3, keptVideos: 3 })
+    list = videos.list({}, tomorrow)
+    assert.deepEqual(list.videos.map((v) => v.videoId).sort(), ['up000000010', 'up000000050', 'up000000099'])
+    assert.equal(list.channels.length, 0)
+    assert.equal(list.videos.find((v) => v.videoId === 'up000000010')!.group, 'MatchewXD Game Guides', 'back to the client group')
+    assert.throws(() => videos.removeChannel(ch.id), /not found/)
     db.close()
   }
 

@@ -166,22 +166,26 @@ export async function fetchChannelFeed(channelId: string, fetchImpl: FetchLike =
   return { ...feed, channelId: feed.channelId || channelId }
 }
 
+/**
+ * What the user typed (URL, @handle or UC… id) to a channel id and its page URL. A handle or
+ * /c/ /user/ URL is looked up on the public channel page. Shared by the Watch List and Video Stats.
+ */
+export async function resolveChannelId(
+  raw: string,
+  fetchImpl: FetchLike = globalThis.fetch
+): Promise<{ channelId: string; url: string }> {
+  const input = parseChannelInput(raw)
+  if (input.kind === 'id') return { channelId: input.channelId, url: `https://www.youtube.com/channel/${input.channelId}` }
+  const found = channelIdFromPage(await get(fetchImpl, input.url, PAGE_HEADERS))
+  if (!found) throw new WatchError(`Couldn't find a channel id on ${input.url}`)
+  return { channelId: found, url: input.url }
+}
+
 /** Resolve what the user typed to a channel and its current feed. */
 export async function resolveChannel(
   raw: string,
   fetchImpl: FetchLike = globalThis.fetch
 ): Promise<{ channelId: string; url: string; feed: ChannelFeed }> {
-  const input = parseChannelInput(raw)
-  let channelId: string
-  let url: string
-  if (input.kind === 'id') {
-    channelId = input.channelId
-    url = `https://www.youtube.com/channel/${channelId}`
-  } else {
-    url = input.url
-    const found = channelIdFromPage(await get(fetchImpl, input.url, PAGE_HEADERS))
-    if (!found) throw new WatchError(`Couldn't find a channel id on ${input.url}`)
-    channelId = found
-  }
+  const { channelId, url } = await resolveChannelId(raw, fetchImpl)
   return { channelId, url, feed: await fetchChannelFeed(channelId, fetchImpl) }
 }

@@ -264,7 +264,10 @@ const api: ForgeApi = {
     refresh: (force) => call(CHANNELS.videosRefresh, force),
     keyStatus: () => call(CHANNELS.videosKeyStatus),
     setKey: (key) => call(CHANNELS.videosSetKey, key),
-    removeKey: () => call(CHANNELS.videosRemoveKey)
+    removeKey: () => call(CHANNELS.videosRemoveKey),
+    addChannel: (input) => call(CHANNELS.videosAddChannel, input),
+    updateChannel: (id, patch) => call(CHANNELS.videosUpdateChannel, id, patch),
+    removeChannel: (id, removeVideos) => call(CHANNELS.videosRemoveChannel, id, removeVideos)
   },
   health: {
     today: () => call(CHANNELS.healthToday),
