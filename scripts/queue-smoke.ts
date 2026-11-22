@@ -15,7 +15,14 @@ import { join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { TaskRepository, openDatabase } from '../src/shared/db/index.ts'
 import { AutoMergeStore } from '../src/shared/review/index.ts'
-import { APP_USER_MODEL_ID, appUserModelIdFor, isStrayDevShortcut } from '../src/shared/update/app-identity.ts'
+import {
+  APP_USER_MODEL_ID,
+  START_MENU_SHORTCUT_NAME,
+  appUserModelIdFor,
+  isStrayDevShortcut,
+  startMenuShortcutRepair,
+  windowAppDetails
+} from '../src/shared/update/app-identity.ts'
 import { QUEUE_EMPTY_MESSAGE, readTranscriptFacts, stopHookShouldNotify } from './notify.ts'
 
 const run = promisify(execFile)
@@ -614,6 +621,61 @@ try {
   assert.equal(isStrayDevShortcut({ target: 'E:\\Program Files\\Forge_Desk\\Forge Desk\\Forge Desk.exe', appUserModelId: 'com.forgedesk.app' }), false)
   assert.equal(isStrayDevShortcut({ target: 'C:\\x\\electron.exe', appUserModelId: 'com.other.app' }), false)
   assert.equal(isStrayDevShortcut({ target: 'C:\\x\\electron.exe' }), false)
+
+  // Forge #222: Electron's toast rewrote Programs\Forge Desk.lnk without an icon (blank taskbar icon).
+  {
+    const exe = 'E:\\Program Files\\Forge_Desk\\Forge Desk\\Forge Desk.exe'
+    assert.equal(START_MENU_SHORTCUT_NAME, 'Forge Desk.lnk')
+    // Missing → created with our AUMID and the exe's icon.
+    const created = startMenuShortcutRepair(null, exe)
+    assert.equal(created?.operation, 'create')
+    assert.deepEqual(created?.options, {
+      target: exe,
+      cwd: 'E:\\Program Files\\Forge_Desk\\Forge Desk',
+      description: 'Forge Desk',
+      icon: exe,
+      iconIndex: 0,
+      appUserModelId: APP_USER_MODEL_ID
+    })
+    // The shortcut Electron's toast left on Matt's PC (as shell.readShortcutLink read it): icon only.
+    const toastLnk = {
+      target: exe,
+      cwd: 'E:\\Program Files\\Forge_Desk\\Forge Desk',
+      args: '',
+      description: 'Forge Desk',
+      icon: '',
+      iconIndex: 0,
+      appUserModelId: 'com.forgedesk.app',
+      toastActivatorClsid: '{F9C6C6CC-FE9E-48B2-82D1-D3ECB17AAF62}'
+    }
+    assert.deepEqual(startMenuShortcutRepair(toastLnk, exe), {
+      operation: 'update',
+      reason: 'no icon',
+      options: { target: exe, icon: exe, iconIndex: 0 }
+    })
+    // Same exe in another spelling (slashes / case) still counts as ours.
+    assert.equal(startMenuShortcutRepair(toastLnk, exe.replace(/\\/g, '/').toUpperCase())?.operation, 'update')
+    // A healthy installer shortcut is left alone.
+    assert.equal(startMenuShortcutRepair({ ...toastLnk, icon: exe }, exe), null)
+    // An icon file that no longer exists, and a wrong AUMID, are repaired.
+    const gone = startMenuShortcutRepair({ ...toastLnk, icon: 'C:\\old\\Forge Desk.exe' }, exe, (p) => p === exe)
+    assert.equal(gone?.reason, 'icon file missing')
+    assert.deepEqual(gone?.options, { target: exe, icon: exe, iconIndex: 0 })
+    const aumid = startMenuShortcutRepair({ ...toastLnk, icon: exe, appUserModelId: 'com.forgedesk.app.dev' }, exe)
+    assert.deepEqual(aumid, { operation: 'update', reason: 'wrong AppUserModelID', options: { target: exe, appUserModelId: APP_USER_MODEL_ID } })
+    assert.equal(startMenuShortcutRepair({ ...toastLnk, appUserModelId: undefined }, exe)?.reason, 'no icon, wrong AppUserModelID')
+    // A shortcut with that name that starts something else (another install) is not ours to touch.
+    assert.equal(startMenuShortcutRepair({ ...toastLnk, target: 'C:\\Other\\Forge Desk.exe' }, exe), null)
+    assert.equal(startMenuShortcutRepair({ ...toastLnk, target: undefined }, exe), null)
+    // The window's taskbar identity points at the exe's own icon.
+    assert.deepEqual(windowAppDetails(exe), {
+      appId: APP_USER_MODEL_ID,
+      appIconPath: exe,
+      appIconIndex: 0,
+      relaunchCommand: `"${exe}"`,
+      relaunchDisplayName: 'Forge Desk'
+    })
+  }
 
   console.log('queue-smoke: all checks passed')
 } finally {

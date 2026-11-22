@@ -126,7 +126,14 @@ import {
   type TestLaunchPage,
   type TestLaunchResult
 } from '../shared/update/launch.ts'
-import { STRAY_SHORTCUT_NAMES, appUserModelIdFor, isStrayDevShortcut } from '../shared/update/app-identity.ts'
+import {
+  START_MENU_SHORTCUT_NAME,
+  STRAY_SHORTCUT_NAMES,
+  appUserModelIdFor,
+  isStrayDevShortcut,
+  startMenuShortcutRepair,
+  windowAppDetails
+} from '../shared/update/app-identity.ts'
 import { BriefService } from '../shared/brief/index.ts'
 import { UPDATE_CHECK_MINUTES, UpdateService, installerFileName, type UpdateStatus } from '../shared/update/index.ts'
 import { AnthropicSummaryClient, validateApiKey } from '../shared/db/watch-anthropic.ts'
@@ -465,7 +472,7 @@ function scheduleHealthReminders(): void {
           fired.add(key)
           const m = h.eatNow
           const where = m.container ? ` (container ${m.container}${m.storage === 'freezer' ? ', freezer' : ''})` : ''
-          new Notification({ title: `Eat now: ${m.label}`, body: `${m.name ?? 'Your planned meal'}${where}`, silent: false }).show()
+          showNotification({ title: `Eat now: ${m.label}`, body: `${m.name ?? 'Your planned meal'}${where}`, silent: false })
         }
       }
       const tomorrow = addDays(h.date, 1)
@@ -473,7 +480,7 @@ function scheduleHealthReminders(): void {
         const key = `eve:${h.date}`
         if (!fired.has(key)) {
           fired.add(key)
-          new Notification({ title: `Tomorrow ${s.gymTime}: ${h.workout.next.routineName}`, body: h.workout.next.focus }).show()
+          showNotification({ title: `Tomorrow ${s.gymTime}: ${h.workout.next.routineName}`, body: h.workout.next.focus })
         }
       }
     } catch (err) {
@@ -1042,6 +1049,14 @@ function createWindow(): void {
     }
   })
 
+  // Forge #222: the taskbar button takes its icon from the exe, not from the Start menu shortcut.
+  if (process.platform === 'win32' && app.isPackaged && !testLaunch) {
+    try {
+      mainWindow.setAppDetails(windowAppDetails(process.execPath))
+    } catch (err) {
+      console.error('[taskbar] setAppDetails failed:', err instanceof Error ? err.message : err)
+    }
+  }
   if (showWhenReady(testLaunch)) mainWindow.on('ready-to-show', () => mainWindow?.show())
   else void runTestLaunch(mainWindow)
   mainWindow.on('closed', () => (mainWindow = null))
@@ -1131,6 +1146,35 @@ function removeStrayStartMenuShortcuts(): void {
   }
 }
 
+/**
+ * Forge #222: Electron's first toast rewrites `Programs\Forge Desk.lnk` without an icon, and the
+ * taskbar (which takes our AUMID's icon from that shortcut) showed a blank page. The installed app
+ * gives the shortcut back the exe's icon, or recreates it if it's gone. Best effort, never throws.
+ */
+function repairStartMenuShortcut(): void {
+  if (process.platform !== 'win32' || !app.isPackaged || testLaunch) return
+  const lnk = join(app.getPath('appData'), 'Microsoft', 'Windows', 'Start Menu', 'Programs', START_MENU_SHORTCUT_NAME)
+  try {
+    const current = existsSync(lnk) ? shell.readShortcutLink(lnk) : null
+    const fix = startMenuShortcutRepair(current, process.execPath, existsSync)
+    if (!fix) return
+    if (shell.writeShortcutLink(lnk, fix.operation, fix.options)) {
+      console.log(`[start-menu] ${fix.operation === 'create' ? 'created' : 'repaired'} ${lnk} (${fix.reason})`)
+    } else {
+      console.error('[start-menu] could not write', lnk)
+    }
+  } catch (err) {
+    console.error('[start-menu] could not check', lnk, err instanceof Error ? err.message : err)
+  }
+}
+
+/** Shows a toast, then repairs the Start menu shortcut Electron may have just rewritten (Forge #222). */
+function showNotification(options: Electron.NotificationConstructorOptions): void {
+  const n = new Notification(options)
+  n.on('show', () => setTimeout(repairStartMenuShortcut, 2000))
+  n.show()
+}
+
 function defaultThumbBase(): string {
   return join(app.getPath('appData'), 'ForgeDesk', 'forge-desk.db')
 }
@@ -1139,6 +1183,7 @@ app.whenReady().then(() => {
   // Dev runs get their own AUMID so their toast shortcut never hides the installed app (Forge #217).
   app.setAppUserModelId(appUserModelIdFor(app.isPackaged))
   removeStrayStartMenuShortcuts()
+  repairStartMenuShortcut()
   const dbPath = defaultDbPath()
   // A DB backup restore asked for from an auto-merge Undo happens here, before the DB is opened.
   if (!testLaunch && dbPath !== ':memory:') {
