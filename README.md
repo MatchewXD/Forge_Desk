@@ -64,11 +64,8 @@ Let a Claude Code session pick up queued work by itself while you only talk to C
 
 It never pushes or merges. It skips (blocks with a note) tasks whose repo has uncommitted changes, and stops after the time limit or after 3 tasks in a row end blocked.
 
-### Desktop shortcuts: Forge Workday / Forge Weekend
+### Desktop shortcut: Forge Start
 
-Run `npm run install:shortcuts` once (or `npm run install:shortcuts -- -Hours 6` to change the queue length; default 16, max 16). It puts two shortcuts on the desktop, with the Forge Desk icon plus a badge:
+Run `npm run install:shortcuts` once (or `npm run install:shortcuts -- -Hours 6` to change the queue length; default 16, max 16; add `-- -Shutdown` to shut the PC down when the run reaches its time limit, off by default). It puts one shortcut on the desktop, **Forge Start** (the Forge Desk icon with an amber play badge), and removes the old **Forge Workday** / **Forge Weekend** shortcuts if they are there. Forge Start opens the Claude desktop app and Forge Desk, then a Windows Terminal tab in `E:\Coding` running `claude --remote-control "Work queue" --permission-mode acceptEdits "/work-queue 16"`, on any day of the week.
 
-- **Forge Workday** (amber play badge): opens the Claude desktop app and Forge Desk, then a Windows Terminal tab in `E:\Coding` running `claude --remote-control "Work queue" --permission-mode acceptEdits "/work-queue 16"`.
-- **Forge Weekend** (blue moon badge): opens only the Claude desktop app and Forge Desk.
-
-Forge Desk is found by its Start-menu AppID (`com.forgedesk.app`), then by name, and if neither works it starts `Forge Desk.exe` from the install folder Windows has on record (so a custom install folder works), then from `%LOCALAPPDATA%\Programs\Forge Desk`. Anything already running is skipped (the Claude Code tab too, if a `/work-queue` runner is alive). Problems (an app not installed, `claude` not on PATH) show in a message box. The shortcuts run `tools/shortcuts/launch.ps1` from this checkout, so re-run `install:shortcuts` if the repo moves. Try it without launching anything: `powershell -ExecutionPolicy Bypass -File tools/shortcuts/launch.ps1 -Mode Workday -DryRun`.
+Forge Desk is found by its Start-menu AppID (`com.forgedesk.app`), then by name, and if neither works it starts `Forge Desk.exe` from the install folder Windows has on record (so a custom install folder works), then from `%LOCALAPPDATA%\Programs\Forge Desk`. Anything already running is skipped (the Claude Code tab too, if a `/work-queue` runner is alive). Problems (an app not installed, `claude` not on PATH) show in a message box. The shortcut runs `tools/shortcuts/launch.ps1` from this checkout, so re-run `install:shortcuts` if the repo moves. Try it without launching anything: `powershell -ExecutionPolicy Bypass -File tools/shortcuts/launch.ps1 -DryRun`.
