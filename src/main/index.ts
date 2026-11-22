@@ -2,7 +2,7 @@ import { app, BrowserWindow, dialog, ipcMain, Notification, powerMonitor, shell 
 import { spawn } from 'node:child_process'
 import { readFile } from 'node:fs/promises'
 import { basename } from 'node:path'
-import { existsSync, writeFileSync } from 'node:fs'
+import { existsSync, unlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
@@ -126,6 +126,7 @@ import {
   type TestLaunchPage,
   type TestLaunchResult
 } from '../shared/update/launch.ts'
+import { STRAY_SHORTCUT_NAMES, appUserModelIdFor, isStrayDevShortcut } from '../shared/update/app-identity.ts'
 import { BriefService } from '../shared/brief/index.ts'
 import { UPDATE_CHECK_MINUTES, UpdateService, installerFileName, type UpdateStatus } from '../shared/update/index.ts'
 import { AnthropicSummaryClient, validateApiKey } from '../shared/db/watch-anthropic.ts'
@@ -1109,12 +1110,35 @@ async function runTestLaunch(win: BrowserWindow): Promise<void> {
   finish()
 }
 
+/**
+ * Forge #217: a dev run that showed a toast left `Electron.lnk` in the Start menu with the installed
+ * app's AUMID, so Windows listed Forge Desk as "Electron". The installed app removes such a shortcut
+ * (only one that starts the stock electron.exe with our AUMID). Best effort, never throws.
+ */
+function removeStrayStartMenuShortcuts(): void {
+  if (process.platform !== 'win32' || !app.isPackaged || testLaunch) return
+  const programs = join(app.getPath('appData'), 'Microsoft', 'Windows', 'Start Menu', 'Programs')
+  for (const name of STRAY_SHORTCUT_NAMES) {
+    const lnk = join(programs, name)
+    try {
+      if (existsSync(lnk) && isStrayDevShortcut(shell.readShortcutLink(lnk))) {
+        unlinkSync(lnk)
+        console.log(`[start-menu] removed stray dev shortcut ${lnk}`)
+      }
+    } catch (err) {
+      console.error('[start-menu] could not check', lnk, err instanceof Error ? err.message : err)
+    }
+  }
+}
+
 function defaultThumbBase(): string {
   return join(app.getPath('appData'), 'ForgeDesk', 'forge-desk.db')
 }
 
 app.whenReady().then(() => {
-  app.setAppUserModelId('com.forgedesk.app')
+  // Dev runs get their own AUMID so their toast shortcut never hides the installed app (Forge #217).
+  app.setAppUserModelId(appUserModelIdFor(app.isPackaged))
+  removeStrayStartMenuShortcuts()
   const dbPath = defaultDbPath()
   // A DB backup restore asked for from an auto-merge Undo happens here, before the DB is opened.
   if (!testLaunch && dbPath !== ':memory:') {

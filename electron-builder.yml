@@ -1,6 +1,6 @@
 # Windows installer config.  Build it with:  npm run dist
 # Output: dist/Forge-Desk-Setup-<version>.exe  (version from package.json)
-appId: com.forgedesk.app # must match app.setAppUserModelId() in src/main/index.ts
+appId: com.forgedesk.app # must match APP_USER_MODEL_ID in src/shared/update/app-identity.ts (dev runs use com.forgedesk.app.dev)
 productName: Forge Desk
 directories:
   buildResources: build # icon.ico / icon.png live here
