@@ -11,7 +11,9 @@ export {
   normalizeRepoPath,
   QUEUE_STALE_SECONDS,
   QUEUE_STALE_RUNNING_SECONDS,
-  QUEUE_TIME_LIMIT_REASON
+  QUEUE_TIME_LIMIT_REASON,
+  QUEUE_NOTICE_KEY,
+  type QueueNoticeKind
 } from './repository.ts'
 export { AssetRepository, defaultAssetRoots, normalizeTag } from './assets.ts'
 export { scanAssetRoots, readImageSize, pathKey } from './asset-scan.ts'
