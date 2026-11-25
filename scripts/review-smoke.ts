@@ -16,6 +16,7 @@ import {
   ReviewService,
   extractCommands,
   latestReport,
+  runCommand,
   startedBranch,
   verificationCommands
 } from '../src/shared/review/index.ts'
@@ -95,6 +96,61 @@ try {
     // This repo's own CLAUDE.md names its checks explicitly.
     const own = verificationCommands(readFileSync(resolve(import.meta.dirname, '..', 'CLAUDE.md'), 'utf8'))
     for (const c of ['npm run typecheck', 'npm run test:db', 'npm run test:review', 'npm run build']) assert.ok(own.includes(c), c)
+  })
+
+  await test('CLAUDE.md verification commands: subfolder repos, label lines, lists (Forge #250)', async () => {
+    // Hive Mind Domination's shape: package.json lives in website/; a table row mentions "the
+    // verification command" for the bare `npm run build`, but the **Verification:** label line has
+    // the real command, which must be kept whole (and the dev server it mentions dropped).
+    const hmd = [
+      '# HMD',
+      '## Commands',
+      'All website commands run from `website/`:',
+      '| Command | What it does |',
+      '|---|---|',
+      '| `npm run dev` | Dev server. |',
+      '| `npm run build` | `next build` to `out/`. **This is the verification command.** |',
+      '',
+      '**Verification:** `cd website && npm run build` must pass. Also check the page in `npm run dev` or `npx serve out`.'
+    ].join('\n')
+    assert.deepEqual(verificationCommands(hmd), ['cd website && npm run build'])
+    // TFWebsite_2's shape: a label line with the commands in a numbered list below it; other
+    // tooling further down is not a check.
+    const tfw = [
+      '## Commands',
+      '- `npm run dev` — dev',
+      '',
+      '**Verification commands** (the CI job, run all three):',
+      '',
+      '1. `npm run lint`',
+      '2. `npx vitest run`',
+      '3. `npm run build`',
+      '',
+      'Other repo tooling (not part of verification):',
+      '',
+      '- `node scripts/staging-load-check.mjs`: staging only'
+    ].join('\n')
+    assert.deepEqual(verificationCommands(tfw), ['npm run lint', 'npx vitest run', 'npm run build'])
+    // A "## Verification commands" heading with a bulleted list in its section.
+    assert.deepEqual(
+      verificationCommands('# R\n## Verification commands\nRun these:\n\n- `npm test` — unit\n- `npm run test:e2e`\n## Other\n- `npm run x`'),
+      ['npm test', 'npm run test:e2e']
+    )
+    // A heading with only a code block and prose (Art Projects): no list, so nothing is guessed.
+    assert.deepEqual(
+      verificationCommands('## Verification commands\n\nNo build. Run from `tools/lyrics/`:\n\n```\npython -m unittest -v x\n```\n'),
+      []
+    )
+    // The command really runs in the subfolder: `npm run build` at a root without package.json
+    // fails (ENOENT, the exit 4294963238 seen in auto-merge), `cd website && npm run build` passes.
+    const sub = join(root, 'Coding', 'hmd-like')
+    mkdirSync(join(sub, 'website'), { recursive: true })
+    write(join(sub, 'website'), 'package.json', JSON.stringify({ name: 'w', version: '1.0.0', scripts: { build: 'node -e "require(\'fs\').writeFileSync(\'built.txt\', \'ok\')"' } }))
+    const atRoot = await runCommand('npm run build', sub)
+    assert.equal(atRoot.ok, false)
+    const inWebsite = await runCommand(verificationCommands(hmd)[0], sub)
+    assert.equal(inWebsite.ok, true, inWebsite.output)
+    assert.ok(existsSync(join(sub, 'website', 'built.txt')))
   })
 
   // ---------- a throwaway repo with a bare "origin" ----------
