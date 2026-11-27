@@ -387,10 +387,18 @@ export class IdeaRepository {
     if (t.level !== 'project') throw new TaskError(`Item ${id} is a ${t.level}, not a project`)
   }
 
+  /**
+   * Make the idea's tags exactly `tags`, touching only the ones that change (Forge #301): unchanged
+   * tags keep their row (and sync identity), so another device's concurrent edit can't bring back a
+   * tag removed here.
+   */
   private setTags(id: number, tags: string[]): void {
-    this.db.prepare('DELETE FROM idea_tags WHERE idea_id = ?').run(id)
-    const ins = this.db.prepare('INSERT INTO idea_tags (idea_id, tag) VALUES (?, ?)')
-    for (const t of tags) ins.run(id, t)
+    const want = new Set(tags)
+    const have = (this.db.prepare('SELECT tag FROM idea_tags WHERE idea_id = ?').all(id) as { tag: string }[]).map((r) => r.tag)
+    const del = this.db.prepare('DELETE FROM idea_tags WHERE idea_id = ? AND tag = ?')
+    for (const t of have) if (!want.has(t)) del.run(id, t)
+    const ins = this.db.prepare('INSERT OR IGNORE INTO idea_tags (idea_id, tag) VALUES (?, ?)')
+    for (const t of want) if (!have.includes(t)) ins.run(id, t)
   }
 
   private withTags(rows: IdeaRow[]): Idea[] {

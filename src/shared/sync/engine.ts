@@ -282,8 +282,14 @@ export class SyncEngine {
     return (this.db.prepare(`SELECT uid FROM ${table} WHERE rowid = ?`).get(id) as { uid: string } | undefined)?.uid ?? null
   }
 
+  /** Local id of a row of a table that references point at (all of them have a rowid). */
   private idOf(table: string, uid: string): number | null {
     return (this.db.prepare(`SELECT rowid AS id FROM ${table} WHERE uid = ?`).get(uid) as { id: number } | undefined)?.id ?? null
+  }
+
+  /** Whether a row exists here (by uid: works for WITHOUT ROWID tables like idea_tags too). */
+  private has(table: string, uid: string): boolean {
+    return this.db.prepare(`SELECT 1 AS x FROM ${table} WHERE uid = ?`).get(uid) !== undefined
   }
 
   private afterPush(results: PushResult[], changes: PushChange[], result: SyncRunResult): void {
@@ -359,15 +365,9 @@ export class SyncEngine {
     // Failures logged before this pull are retried after it (not the ones this pull logs).
     const earlier = (this.db.prepare('SELECT coalesce(max(id), 0) AS n FROM sync_conflicts').get() as { n: number }).n
     withSyncApplying(this.db, () => {
-      // Deletes children-first, so a cascade never runs into a row that is applied later.
-      for (const r of [...ordered].reverse()) {
-        const t = syncTable(r.table)
-        if (t && r.row.deleted_at) this.applyRow(t, r.row, pending.get(String(r.row.uid)) ?? new Set())
-      }
-      for (const r of ordered) {
-        const t = syncTable(r.table)
-        if (!t || r.row.deleted_at) continue
-        // Each row on its own: a row that can't be applied is rolled back alone and logged.
+      // Each row on its own: a row that can't be applied is rolled back alone, logged and retried
+      // later, so one bad row never stops the whole pull.
+      const applyOne = (t: SyncTable, r: PulledRow): void => {
         this.db.exec('SAVEPOINT sync_row')
         try {
           this.applyRow(t, r.row, pending.get(String(r.row.uid)) ?? new Set())
@@ -378,6 +378,15 @@ export class SyncEngine {
           this.conflict(r.table, String(r.row.uid), 'apply-failed', r.row, (err as Error).message)
           result.conflicts++
         }
+      }
+      // Deletes children-first, so a cascade never runs into a row that is applied later.
+      for (const r of [...ordered].reverse()) {
+        const t = syncTable(r.table)
+        if (t && r.row.deleted_at) applyOne(t, r)
+      }
+      for (const r of ordered) {
+        const t = syncTable(r.table)
+        if (t && !r.row.deleted_at) applyOne(t, r)
       }
       this.retryFailed(latest, earlier, result)
       for (const r of ordered) {
@@ -427,10 +436,10 @@ export class SyncEngine {
   /** Apply one server row (server column names) locally. Writes are not recorded (applying). */
   private applyRow(t: SyncTable, row: Row, skip: Set<string>): void {
     const uid = String(row.uid)
-    const localId = this.idOf(t.name, uid)
+    const exists = this.has(t.name, uid)
     if (t.name === 'tasks' && this.o.numberAuthority && row.number == null && !row.deleted_at) this.unnumbered.push(uid)
     if (row.deleted_at) {
-      if (localId != null && !skip.has('*')) this.db.prepare(`DELETE FROM ${t.name} WHERE uid = ?`).run(uid)
+      if (exists && !skip.has('*')) this.db.prepare(`DELETE FROM ${t.name} WHERE uid = ?`).run(uid)
       return
     }
     const vals: Row = {}
@@ -444,10 +453,10 @@ export class SyncEngine {
       } else vals[c.name] = row[c.name] ?? null
     }
     const cols = Object.keys(vals)
-    if (localId != null) {
+    if (exists) {
       if (t.appendOnly) return // never changes once written (the server enforces it too)
       if (cols.length) this.db.prepare(`UPDATE ${t.name} SET ${cols.map((c) => `${c} = ?`).join(', ')} WHERE uid = ?`).run(...cols.map((c) => vals[c] as never), uid)
-      if (t.name === 'tasks' && !this.o.numberAuthority && typeof row.number === 'number') this.rekeyTask(localId, row.number)
+      if (t.name === 'tasks' && !this.o.numberAuthority && typeof row.number === 'number') this.rekeyTask(this.idOf('tasks', uid)!, row.number)
       return
     }
     const insertCols = ['uid', ...cols]
@@ -469,11 +478,11 @@ export class SyncEngine {
       if (!t.natural || !/UNIQUE|PRIMARY KEY/i.test((err as Error).message)) throw err
       if (t.natural.some((k) => vals[k] == null)) throw err
       const where = t.natural.map((k) => `${k} IS ?`).join(' AND ')
-      const local = this.db.prepare(`SELECT rowid AS id FROM ${t.name} WHERE ${where}`).get(...t.natural.map((k) => vals[k] as never)) as { id: number } | undefined
-      if (!local) throw err
+      const key = t.natural.map((k) => vals[k] as never)
+      if (this.db.prepare(`SELECT 1 AS x FROM ${t.name} WHERE ${where}`).get(...key) === undefined) throw err
       this.db
-        .prepare(`UPDATE ${t.name} SET uid = ?${cols.length ? `, ${cols.map((c) => `${c} = ?`).join(', ')}` : ''} WHERE rowid = ?`)
-        .run(uid, ...cols.map((c) => vals[c] as never), local.id)
+        .prepare(`UPDATE ${t.name} SET uid = ?${cols.length ? `, ${cols.map((c) => `${c} = ?`).join(', ')}` : ''} WHERE ${where}`)
+        .run(uid, ...cols.map((c) => vals[c] as never), ...key)
       return
     }
     if (numberTaken) {

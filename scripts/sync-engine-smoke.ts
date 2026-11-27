@@ -10,7 +10,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
-import { TaskRepository, TimeRepository, openDatabase } from '../src/shared/db/index.ts'
+import { IdeaRepository, TaskRepository, TimeRepository, openDatabase } from '../src/shared/db/index.ts'
 import {
   RpcSyncTransport,
   SYNC_SCHEMA_VERSION,
@@ -273,6 +273,44 @@ try {
     assert.ok(listConflicts(pc.db).some((c) => c.kind === 'number-taken'))
     const n = (await server.pg.query<{ number: number }>("select number from public.tasks where title = 'Claims 9999'")).rows[0]
     assert.equal(Number(n.number), there.id, 'the PC pushed the new number')
+  })
+
+  await test('ideas and their tags (WITHOUT ROWID): a tag synced, a tag removed; sync keeps going', async () => {
+    const ideasPc = new IdeaRepository(pc.db)
+    const ideasPhone = new IdeaRepository(phone.db)
+    const idea = ideasPc.createIdea({ title: 'Phone widget', tags: ['phone', 'later'] })
+    await ok(pc.engine)
+    const r = await ok(phone.engine)
+    assert.equal(r.conflicts, 0)
+    const onPhone = ideasPhone.search({ text: 'Phone widget' }).ideas[0]
+    assert.ok(onPhone)
+    assert.deepEqual([...onPhone.tags].sort(), ['later', 'phone'])
+    ideasPc.updateIdea(idea.id, { removeTags: ['later'] })
+    ideasPhone.updateIdea(onPhone.id, { addTags: ['from-phone'] })
+    await ok(pc.engine)
+    await ok(phone.engine)
+    await ok(pc.engine)
+    for (const ideas of [ideasPc, ideasPhone]) {
+      const i = ideas.search({ text: 'Phone widget' }).ideas[0]
+      assert.deepEqual([...i.tags].sort(), ['from-phone', 'phone'])
+    }
+    assert.ok(!listConflicts(phone.db).some((c) => c.table === 'idea_tags' && !c.resolvedAt), 'no stuck tag rows')
+    assert.ok(!listConflicts(pc.db).some((c) => c.table === 'idea_tags' && !c.resolvedAt))
+  })
+
+  await test('a tombstone that can’t be applied is logged and retried, not a stuck pull', async () => {
+    const gone = pc.tasks.createTask({ parentId: milestone.id, title: 'Delete me' })
+    await ok(pc.engine)
+    await ok(phone.engine)
+    phone.db.exec("CREATE TRIGGER block_delete BEFORE DELETE ON tasks WHEN OLD.title = 'Delete me' BEGIN SELECT RAISE(ABORT, 'blocked'); END")
+    pc.tasks.deleteTask(gone.id)
+    await ok(pc.engine)
+    const r = await ok(phone.engine)
+    assert.ok(r.conflicts >= 1, 'logged, and the run still finished')
+    assert.ok(phone.tasks.getTask(gone.id))
+    phone.db.exec('DROP TRIGGER block_delete')
+    await ok(phone.engine)
+    assert.equal(phone.tasks.getTask(gone.id), null, 'applied on the retry')
   })
 
   console.log(`sync-engine-smoke: ${passed} passed`)
