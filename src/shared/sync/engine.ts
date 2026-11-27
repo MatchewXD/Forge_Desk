@@ -12,7 +12,7 @@
 //   5. number authority (the PC): items created elsewhere get their #number = the PC's local id; on
 //      other devices an item is re-keyed to its #number once it has one
 //   6. repair: one running timer (the earlier one is stopped at the later one's start)
-import type { DatabaseSync } from 'node:sqlite'
+import type { DbLike } from '../db/db-like.ts'
 import { formatHlc, hlcReceive, hlcTick, parseHlc, type Hlc } from './hlc.ts'
 import { SYNCED_TABLES, SYNC_SCHEMA_VERSION, syncTable, type SyncTable } from './tables.ts'
 import { withSyncApplying } from './triggers.ts'
@@ -130,11 +130,11 @@ const NEW_TASK_ID_FLOOR = 1_000_000_000
 const LEVELS = ['vision', 'project', 'milestone', 'task', 'microtask']
 
 export class SyncEngine {
-  private readonly db: DatabaseSync
+  private readonly db: DbLike
   private readonly o: Required<SyncEngineOptions>
   private running = false
 
-  constructor(db: DatabaseSync, opts: SyncEngineOptions) {
+  constructor(db: DbLike, opts: SyncEngineOptions) {
     this.db = db
     this.o = {
       holder: opts.holder ?? `engine:${Math.random().toString(36).slice(2, 10)}`,
@@ -501,9 +501,15 @@ export class SyncEngine {
     if (oldId === number || this.db.prepare('SELECT 1 FROM tasks WHERE id = ?').get(number)) return
     this.db.exec('PRAGMA defer_foreign_keys = ON')
     this.db.prepare('UPDATE tasks SET id = ? WHERE id = ?').run(number, oldId)
-    for (const t of SYNCED_TABLES) {
-      for (const c of t.columns) if (c.ref === 'tasks') this.db.prepare(`UPDATE ${t.name} SET ${c.name} = ? WHERE ${c.name} = ?`).run(number, oldId)
-    }
+    // Every column that references tasks, synced or local-only (queue_state, assets, …), read from
+    // the schema so a new one is never missed.
+    const refs = this.db
+      .prepare(
+        `SELECT m.name AS tbl, f."from" AS col FROM sqlite_master m JOIN pragma_foreign_key_list(m.name) f
+          WHERE m.type = 'table' AND f."table" = 'tasks'`
+      )
+      .all() as { tbl: string; col: string }[]
+    for (const r of refs) this.db.prepare(`UPDATE "${r.tbl}" SET "${r.col}" = ? WHERE "${r.col}" = ?`).run(number, oldId)
   }
 
   // ----- number authority -----

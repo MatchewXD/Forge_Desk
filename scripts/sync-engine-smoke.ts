@@ -10,7 +10,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
-import { IdeaRepository, TaskRepository, TimeRepository, openDatabase } from '../src/shared/db/index.ts'
+import { IdeaRepository, TaskRepository, TimeRepository, openDatabase, type DbLike, type SqlValue } from '../src/shared/db/index.ts'
 import {
   RpcSyncTransport,
   SYNC_SCHEMA_VERSION,
@@ -34,11 +34,30 @@ const test = async (name: string, fn: () => Promise<void>): Promise<void> => {
   console.log(`  ok  ${name}`)
 }
 const pause = (ms = 5): Promise<void> => new Promise((r) => setTimeout(r, ms))
+/**
+ * The engine gets only the DbLike members (Forge #302), through a deliberately narrow wrapper like the
+ * phone's sqlite-wasm adapter: anything else it touched would throw here.
+ */
+const narrow = (raw: DatabaseSync): DbLike =>
+  Object.freeze({
+    exec: (sql: string) => raw.exec(sql),
+    prepare: (sql: string) => {
+      const st = raw.prepare(sql)
+      return Object.freeze({
+        run: (...p: SqlValue[]) => st.run(...p),
+        get: (...p: SqlValue[]) => st.get(...p),
+        all: (...p: SqlValue[]) => st.all(...p)
+      })
+    },
+    get isTransaction() {
+      return raw.isTransaction
+    }
+  })
 const device = (name: string, numberAuthority: boolean) => {
   const db = openDatabase(join(root, `${name}.db`))
   opened.push(db)
   const client = server.client(MATT)
-  const engine = new SyncEngine(db, { transport: new RpcSyncTransport(client), numberAuthority, holder: name })
+  const engine = new SyncEngine(narrow(db), { transport: new RpcSyncTransport(client), numberAuthority, holder: name })
   return { db, client, engine, tasks: new TaskRepository(db), time: new TimeRepository(db) }
 }
 const ok = async (e: SyncEngine) => {
@@ -121,6 +140,8 @@ try {
     const made = phone.tasks.createTask({ parentId: milestone.id, title: 'Made on the phone' })
     assert.ok(made.id >= 1_000_000_000, 'phone-made items start far above any #number')
     phone.tasks.addNote(made.id, 'Phone note')
+    // A local-only table pointing at it (here the queue state) must follow the re-key too.
+    phone.db.prepare('UPDATE queue_state SET current_task_id = ?, last_task_id = ? WHERE id = 1').run(made.id, made.id)
     await ok(phone.engine)
     await ok(pc.engine) // pulls it, numbers it, pushes the number
     const onPc = byTitle(pc.db, 'Made on the phone')!
@@ -131,6 +152,9 @@ try {
     const onPhone = byTitle(phone.db, 'Made on the phone')!
     assert.equal(onPhone.id, onPc.id, 'same #number on both devices')
     assert.deepEqual(phone.tasks.listNotes(onPhone.id).map((n) => n.text), ['Phone note'], 'its note moved with it')
+    const q = phone.db.prepare('SELECT current_task_id AS c, last_task_id AS l FROM queue_state').get() as { c: number; l: number }
+    assert.deepEqual([q.c, q.l], [onPc.id, onPc.id], 'local-only references moved too')
+    phone.db.prepare('UPDATE queue_state SET current_task_id = NULL, last_task_id = NULL WHERE id = 1').run()
     assert.equal(outboxCount(phone.db), 0)
   })
 
