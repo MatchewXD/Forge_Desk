@@ -1,6 +1,6 @@
 // Local sync bookkeeping (Forge #299): the sync_state row, the outbox and the conflicts log.
 // Node-only (node:sqlite types). The engine itself (push / pull / apply) comes in a later task.
-import type { DatabaseSync } from 'node:sqlite'
+import type { DbLike } from '../db/db-like.ts'
 
 export interface SyncState {
   /** Sync switched on (Settings › Sync). Off = the triggers record nothing. */
@@ -57,7 +57,7 @@ interface StateRow {
   triggers_version: string | null
 }
 
-export function getSyncState(db: DatabaseSync): SyncState {
+export function getSyncState(db: DbLike): SyncState {
   const r = db.prepare('SELECT * FROM sync_state WHERE id = 1').get() as unknown as StateRow
   return {
     enabled: r.enabled === 1,
@@ -75,13 +75,13 @@ export function getSyncState(db: DatabaseSync): SyncState {
 }
 
 /** Switch recording on or off (every connection sees it at its next write: the triggers read it). */
-export function setSyncEnabled(db: DatabaseSync, on: boolean): SyncState {
+export function setSyncEnabled(db: DbLike, on: boolean): SyncState {
   db.prepare('UPDATE sync_state SET enabled = ? WHERE id = 1').run(on ? 1 : 0)
   return getSyncState(db)
 }
 
 /** Pending changes, oldest first. */
-export function listOutbox(db: DatabaseSync, limit = 500): OutboxEntry[] {
+export function listOutbox(db: DbLike, limit = 500): OutboxEntry[] {
   const rows = db.prepare('SELECT * FROM sync_outbox ORDER BY id LIMIT ?').all(limit) as {
     id: number
     table_name: string
@@ -102,11 +102,11 @@ export function listOutbox(db: DatabaseSync, limit = 500): OutboxEntry[] {
   }))
 }
 
-export function outboxCount(db: DatabaseSync): number {
+export function outboxCount(db: DbLike): number {
   return (db.prepare('SELECT count(*) AS n FROM sync_outbox').get() as { n: number }).n
 }
 
-export function listConflicts(db: DatabaseSync): SyncConflict[] {
+export function listConflicts(db: DbLike): SyncConflict[] {
   const rows = db.prepare('SELECT * FROM sync_conflicts ORDER BY id DESC').all() as {
     id: number
     at: string

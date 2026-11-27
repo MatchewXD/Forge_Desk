@@ -1,4 +1,4 @@
-import type { DatabaseSync, SQLInputValue } from 'node:sqlite'
+import type { DbLike, SqlValue } from './db-like.ts'
 import {
   ASSIGNEES,
   GOAL_LEVELS,
@@ -166,9 +166,9 @@ function byDeadlineThenPriority(a: Task, b: Task): number {
  * MCP server alike — keep every rule here so both clients behave identically.
  */
 export class TaskRepository {
-  private readonly db: DatabaseSync
+  private readonly db: DbLike
 
-  constructor(db: DatabaseSync) {
+  constructor(db: DbLike) {
     this.db = db
   }
 
@@ -181,7 +181,7 @@ export class TaskRepository {
 
   listTasks(filter: ListTasksFilter = {}): Task[] {
     const where: string[] = []
-    const params: SQLInputValue[] = []
+    const params: SqlValue[] = []
     if (filter.parentId !== undefined) {
       if (filter.parentId === null) where.push('parent_id IS NULL')
       else {
@@ -562,7 +562,7 @@ export class TaskRepository {
     }
 
     const sets: string[] = []
-    const params: SQLInputValue[] = []
+    const params: SqlValue[] = []
     const now = new Date().toISOString()
 
     if (patch.title !== undefined) {
@@ -907,7 +907,7 @@ export class TaskRepository {
   private updateQueue(fields: Partial<Omit<QueueRow, 'id' | 'updated_at'>>): void {
     const keys = Object.keys(fields) as (keyof typeof fields)[]
     const sets = [...keys.map((k) => `${k} = ?`), 'updated_at = ?']
-    const params = [...keys.map((k) => fields[k] as SQLInputValue), new Date().toISOString()]
+    const params = [...keys.map((k) => fields[k] as SqlValue), new Date().toISOString()]
     this.db.prepare(`UPDATE queue_state SET ${sets.join(', ')} WHERE id = 1`).run(...params)
   }
 

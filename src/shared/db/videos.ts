@@ -2,7 +2,7 @@
 // time category (e.g. the imported Clockify project "Arc Raiders: DPS Guide") and/or a Forge Desk
 // item; public stats come from the YouTube Data API (youtube-api.ts, fetched by the caller) and one
 // snapshot per local day is kept for growth over time. Shared by the app and the MCP server.
-import type { DatabaseSync } from 'node:sqlite'
+import type { DbLike } from './db-like.ts'
 import { toLocalDateString } from './dates.ts'
 import { titleSimilarity, normalizeTitle } from './watch-match.ts'
 import {
@@ -111,9 +111,9 @@ export function videoTitleScore(videoTitle: string, categoryName: string): numbe
 }
 
 export class VideoRepository {
-  private readonly db: DatabaseSync
+  private readonly db: DbLike
 
-  constructor(db: DatabaseSync) {
+  constructor(db: DbLike) {
     this.db = db
   }
 

@@ -7,7 +7,7 @@
 //  - THE HARD BLOCK: a path with a segment named "Explicit" (any case) is never scanned, listed,
 //    thumbnailed or indexed. Roots like that can't be added, the scanner never walks into them,
 //    rows like that are purged, and reads never return them.
-import type { DatabaseSync, SQLInputValue } from 'node:sqlite'
+import type { DbLike, SqlValue } from './db-like.ts'
 import { statSync } from 'node:fs'
 import { isAbsolute, resolve } from 'node:path'
 import {
@@ -76,12 +76,12 @@ function escapeLike(s: string): string {
 }
 
 export class AssetRepository {
-  private db: DatabaseSync
+  private db: DbLike
   private defaultRoots: string[]
   private importer = new PromptImporter()
   private scanning: Promise<AssetScanResult> | null = null
 
-  constructor(db: DatabaseSync, opts: { defaultRoots?: string[] } = {}) {
+  constructor(db: DbLike, opts: { defaultRoots?: string[] } = {}) {
     this.db = db
     this.defaultRoots = opts.defaultRoots ?? defaultAssetRoots()
   }
@@ -317,7 +317,7 @@ export class AssetRepository {
 
   search(q: AssetSearch = {}): AssetSearchResult {
     const where: string[] = ['a.missing = 0', 'a.root IN (SELECT path FROM asset_roots)']
-    const args: SQLInputValue[] = []
+    const args: SqlValue[] = []
     for (const word of (q.text ?? '').trim().split(/\s+/).filter(Boolean)) {
       const like = `%${escapeLike(word)}%`
       where.push(
@@ -402,7 +402,7 @@ export class AssetRepository {
     const now = new Date().toISOString()
     this.tx(() => {
       const sets: string[] = []
-      const args: SQLInputValue[] = []
+      const args: SqlValue[] = []
       if (patch.prompt !== undefined) {
         const prompt = String(patch.prompt).trim()
         sets.push('prompt = ?', 'prompt_source = ?', 'imported_from = NULL')
