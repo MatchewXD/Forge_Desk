@@ -103,6 +103,14 @@ function branchesMergedInto(repo: string, ref: string, notIn: string): string[] 
 }
 
 /**
+ * Every unmerged local branch fully contained in `branch` (its tip is an ancestor of `branch`, not
+ * of `base`), not only the closest ones (Forge #313: merging `branch` brings them all in).
+ */
+export function containedBranches(repo: string, base: string, branch: string): string[] {
+  return branchesMergedInto(repo, branch, base).filter((b) => b !== branch && b !== base && isAncestor(repo, b, branch))
+}
+
+/**
  * Unmerged local branches the branch was built on: their tips are in `branch` but not in
  * `base`. Only the closest ones are kept (a branch already contained in another listed one is
  * dropped), and a branch pointing at the same commit as `branch` doesn't count.

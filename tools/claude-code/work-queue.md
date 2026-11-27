@@ -88,7 +88,7 @@ subagent's branch/commit if it gave one. If the JSON's `autoMerge` says `"starte
 its result is a note on the task). If auto-merge stops for a fixable reason (reviewer concern,
 failing check, conflicts, built on an unmerged branch), it queues a "Fix and re-hand-back #N" task
 for claude-code right after it (at most 2 rounds per task), which `Q wait` hands out like any other;
-safety stops (money, credentials, deleting data, PC control, `[manual]`, "Matt reviews", manual repos
+safety stops (money, credentials, deleting data, PC control, `[manual]`, manual repos
 such as TFWebsite_2) wait for Matt. If the JSON says `"next": "stop"`, go to **3**.
 If the subagent said a tool or permission was **denied**, every task will fail the same way: run
 `Q stop "permission denied: <what>"`, go to **3**, and tell Matt exactly what to allow. Otherwise go

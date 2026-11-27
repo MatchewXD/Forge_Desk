@@ -451,7 +451,7 @@ server.registerTool(
       'Merge policy of every project with a repo_path (or just one: project_id or repo_path). policy "auto" = ' +
       'after a task is handed back, the work queue runs an independent reviewer session and every check, and ' +
       'merges it into main itself (never pushes) unless a stop condition applies (reviewer CONCERN, failing ' +
-      'check, conflict, money/credentials/deleting data/PC control in the diff, [manual] tag, "Matt reviews"); ' +
+      'check, conflict, money/credentials/deleting data/PC control in the diff, [manual] tag or note); ' +
       '"manual" = the reviewer writes a "safe to merge?" note and Matt merges from the Review page. isDefault = ' +
       'nothing saved (Forge Desk, Art Projects and Hive Mind Domination default to auto, everything else to ' +
       'manual). Also returns the switches (enabled, paused, running) and the recent auto-merge runs.',
