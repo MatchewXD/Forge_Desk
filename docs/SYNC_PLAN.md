@@ -149,8 +149,11 @@ bigint` (from one global sequence, set by trigger on every change), `deleted_at`
   INSERT/UPDATE/DELETE). In one transaction, in dependency order (parents before children), for each
   change: insert if new; otherwise for each column, keep the incoming value only if its HLC is newer
   than `field_clocks[column]`. Validates the few invariants that can break across devices (below).
-  Returns per change: accepted / partly accepted / rejected + why. Runs as `security invoker`, so RLS
-  applies to everything it touches.
+  Returns per change: accepted / partly accepted / rejected + why. *As built (Forge #300):* it runs as
+  `security definer` and checks `is_member()` itself for the workspace and every row it touches,
+  because clients have no INSERT/UPDATE grants (so an invoker function couldn't write); `sync_pull`
+  is `security invoker`, so RLS applies to reads. The caller's workspace comes from
+  `ensure_workspace()` (an RPC, instead of a trigger on `auth.users`, so it can be tested on PGlite).
 - **`sync_pull(since_seq, limit)`** — rows (including tombstones) with `server_seq > since_seq`, in
   order, paged. The device applies them, then stores the new `last_pull_seq`.
 

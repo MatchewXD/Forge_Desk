@@ -164,3 +164,15 @@ export function syncedColumnNames(t: SyncTable): string[] {
 export const UUID_SQL =
   "(lower(hex(randomblob(4))) || '-' || lower(hex(randomblob(2))) || '-4' || substr(lower(hex(randomblob(2))), 2) || '-' || " +
   "substr('89ab', 1 + (abs(random()) % 4), 1) || substr(lower(hex(randomblob(2))), 2) || '-' || lower(hex(randomblob(6))))"
+
+/**
+ * The mirror table's data columns on the server (supabase/migrations): references travel as uids
+ * (`parent_id` -> `parent_uid`), and tasks also carry `number` (the PC's local id). Besides these each
+ * mirror table has uid, workspace_id, field_clocks, server_seq, deleted_at and updated_by.
+ */
+export function serverColumnNames(t: SyncTable): string[] {
+  return [...(t.name === 'tasks' ? ['number'] : []), ...t.columns.map((c) => c.as ?? c.name)]
+}
+
+/** Server-side bookkeeping columns every mirror table has. */
+export const SERVER_META_COLUMNS: readonly string[] = ['uid', 'workspace_id', 'field_clocks', 'server_seq', 'deleted_at', 'updated_by']
