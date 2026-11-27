@@ -1,4 +1,4 @@
-import type { DatabaseSync } from 'node:sqlite'
+import type { DbLike } from './db-like.ts'
 import {
   DEFAULT_SUMMARY_CAP_USD,
   DEFAULT_WATCH_BACKFILL_HOURS,
@@ -233,10 +233,10 @@ export interface WatchRepositoryOptions {
  * hidden and follows that video's watched state; an unsure match lists both, linked (`twin`).
  */
 export class WatchRepository {
-  private db: DatabaseSync
+  private db: DbLike
   private secrets: WatchSecretStore | null
 
-  constructor(db: DatabaseSync, opts: WatchRepositoryOptions = {}) {
+  constructor(db: DbLike, opts: WatchRepositoryOptions = {}) {
     this.db = db
     this.secrets = opts.secrets ?? null
   }

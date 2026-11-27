@@ -50,7 +50,7 @@ const at = (day: string, hh = 7, mm = 0): Date => {
 }
 
 try {
-  assert.equal(SCHEMA_VERSION, 23)
+  assert.ok(SCHEMA_VERSION >= 22, 'the Health tables (migration 22) exist')
   assert.equal(dayOfWeek('2026-11-22'), 0, '2026-11-22 is a Sunday')
 
   // ---------- seed ----------

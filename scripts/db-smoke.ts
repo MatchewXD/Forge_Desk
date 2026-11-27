@@ -24,6 +24,11 @@ import {
   NowRepository,
   nowSummaryText,
   sessionActiveSeconds,
+  IdeaRepository,
+  CountdownRepository,
+  migrate,
+  type DbLike,
+  type SqlValue,
   type TaskNode
 } from '../src/shared/db/index.ts'
 import { migrationSql } from '../src/shared/db/schema.ts'
@@ -519,8 +524,9 @@ try {
   // 21 (Forge #200) = Watch List hot topics (watch_topics, watch_topic_videos, watch_api_usage.purpose).
   // 22 (Forge #202, its branch's "20") = Health autopilot (integration branch Forge #206).
   // 23 (Forge #209) = Video Stats followed channels (video_channels, video_stats.is_short / source).
+  // 24 (Forge #299) = sync groundwork (uid on synced tables, sync_outbox / sync_state / sync_conflicts).
   {
-    assert.equal(SCHEMA_VERSION, 23)
+    assert.equal(SCHEMA_VERSION, 24)
     const tableExists = (d: DatabaseSync, name: string): boolean =>
       d.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name) !== undefined
     const columnExists = (d: DatabaseSync, table: string, col: string): boolean =>
@@ -631,6 +637,13 @@ try {
           assert.ok(columnExists(d, 'watch_channels', 'removed_at'), `${v.name}: migration 20`)
           assert.ok(tableExists(d, 'health_exercises') && tableExists(d, 'health_measurements'), `${v.name}: migration 22`)
           assert.ok(columnExists(d, 'video_stats', 'is_short') && columnExists(d, 'video_stats', 'source'), `${v.name}: migration 23`)
+          assert.ok(tableExists(d, 'sync_outbox') && columnExists(d, 'tasks', 'uid'), `${v.name}: migration 24`)
+          assert.equal(
+            (d.prepare('SELECT count(*) AS n FROM tasks WHERE uid IS NULL').get() as { n: number }).n +
+              (d.prepare('SELECT count(*) AS n FROM task_notes WHERE uid IS NULL').get() as { n: number }).n,
+            0,
+            `${v.name}: every task and note has a uid`
+          )
           assert.deepEqual(
             (d.prepare('SELECT notes, source, is_short FROM video_stats').all() as { notes: string; source: string; is_short: number | null }[]).map(
               (x) => [x.notes, x.source, x.is_short]
@@ -1535,6 +1548,62 @@ try {
       assert.equal(nowSummaryText({ done: [], seconds: 59 }), 'You finished no tasks in 59s')
     } finally {
       ndb.close()
+    }
+  }
+
+  // ---------- DbLike (Forge #302): the repositories need nothing beyond the small interface ----------
+  {
+    // A deliberately narrow wrapper, like the phone's sqlite-wasm adapter will be: only exec,
+    // prepare().run/get/all and isTransaction. Anything else a repository touched would throw here.
+    const raw = new DatabaseSync(':memory:')
+    raw.exec('PRAGMA foreign_keys = ON')
+    const narrow: DbLike = Object.freeze({
+      exec: (sql: string) => raw.exec(sql),
+      prepare: (sql: string) => {
+        const st = raw.prepare(sql)
+        return Object.freeze({
+          run: (...p: SqlValue[]) => st.run(...p),
+          get: (...p: SqlValue[]) => st.get(...p),
+          all: (...p: SqlValue[]) => st.all(...p)
+        })
+      },
+      get isTransaction() {
+        return raw.isTransaction
+      }
+    })
+    try {
+      migrate(narrow)
+      assert.equal((narrow.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, SCHEMA_VERSION)
+      const r = new TaskRepository(narrow)
+      const v = r.createTask({ title: 'Narrow vision' })
+      const p = r.createTask({ parentId: v.id, title: 'P' })
+      const m = r.createTask({ parentId: p.id, title: 'M', dailyMinimum: 1 })
+      const t = r.createTask({ parentId: m.id, title: 'Daily', recurrence: 'daily' })
+      r.addNote(t.id, 'note through DbLike')
+      r.completeTask(t.id)
+      r.updateTask(m.id, { title: 'M2' })
+      assert.equal(r.getTree({ view: 'all' })[0].children[0].children[0].title, 'M2')
+      assert.equal(r.getTaskDetail(t.id)!.completions.length, 1)
+      assert.ok(r.getToday())
+      const time = new TimeRepository(narrow)
+      time.start({ taskId: t.id })
+      assert.ok(time.getRunning())
+      time.stopTimer()
+      const up = new UpNextRepository(narrow)
+      up.add(m.id)
+      assert.equal(up.get().items.length, 1)
+      new NowRepository(narrow).start()
+      const ideas = new IdeaRepository(narrow)
+      const idea = ideas.createIdea({ title: 'Through DbLike', tags: ['phone'] })
+      assert.equal(ideas.search({ tag: 'phone' }).total, 1)
+      void idea
+      const cd = new CountdownRepository(narrow, r)
+      cd.create({ rootId: p.id, title: 'Launch' })
+      assert.equal(cd.getStatuses().length, 1)
+      r.deleteTask(v.id)
+      assert.equal(r.listTasks().length, 0)
+    } finally {
+      raw.close()
     }
   }
 

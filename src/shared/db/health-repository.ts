@@ -1,7 +1,7 @@
 // HealthRepository (Forge #202): the Health autopilot's reads/writes and rules. The pure planning
 // rules live in health.ts; this loads the data, calls them, and stores what Matt (or Claude) logs.
 // The app and the MCP server both use it, so they behave the same.
-import type { DatabaseSync } from 'node:sqlite'
+import type { DbLike } from './db-like.ts'
 import type { Assignee } from './model.ts'
 import { addDays, daysBetween, isValidDate, toLocalDateString } from './dates.ts'
 import type { TaskRepository } from './repository.ts'
@@ -231,10 +231,10 @@ export function parseRanges(raw: RepRange[] | string): RepRange[] {
 }
 
 export class HealthRepository {
-  private readonly db: DatabaseSync
+  private readonly db: DbLike
   private readonly now: () => Date
 
-  constructor(db: DatabaseSync, opts: { now?: () => Date; seed?: boolean } = {}) {
+  constructor(db: DbLike, opts: { now?: () => Date; seed?: boolean } = {}) {
     this.db = db
     this.now = opts.now ?? (() => new Date())
     if (opts.seed !== false) this.ensureSeeded()

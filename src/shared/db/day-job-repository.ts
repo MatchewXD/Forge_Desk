@@ -10,7 +10,7 @@
 //   `stopDayJob` is passed (the app asks "Stop the day-job timer now?" first).
 // - Still running at the cutoff (11 PM): stopped at the last PC activity before the cutoff (or at the
 //   cutoff) and flagged for the Brief until its end time is changed.
-import type { DatabaseSync } from 'node:sqlite'
+import type { DbLike } from './db-like.ts'
 import { addDays, toLocalDateString } from './dates.ts'
 import { TIMER_LEVELS, type CalendarEvent, type Level, type TimeEntryWithPath } from './model.ts'
 import type { TimeRepository } from './time.ts'
@@ -50,12 +50,12 @@ export interface DayJobCalendarLike {
   getEvents(from: string, to: string): CalendarEvent[]
 }
 
-function getSetting(db: DatabaseSync, key: string): string | null {
+function getSetting(db: DbLike, key: string): string | null {
   const r = db.prepare('SELECT value FROM app_settings WHERE key = ?').get(key) as { value: string } | undefined
   return r?.value ?? null
 }
 
-function setSetting(db: DatabaseSync, key: string, value: string | null): void {
+function setSetting(db: DbLike, key: string, value: string | null): void {
   if (value === null) db.prepare('DELETE FROM app_settings WHERE key = ?').run(key)
   else {
     db.prepare('INSERT INTO app_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run(
@@ -66,7 +66,7 @@ function setSetting(db: DatabaseSync, key: string, value: string | null): void {
 }
 
 /** Saved settings (defaults filled in). `saved` = Matt has saved them at least once. */
-export function readDayJobSettings(db: DatabaseSync): { settings: DayJobSettings; saved: boolean } {
+export function readDayJobSettings(db: DbLike): { settings: DayJobSettings; saved: boolean } {
   const raw = getSetting(db, DAY_JOB_SETTINGS_KEY)
   if (raw === null) return { settings: normalizeDayJobSettings({}), saved: false }
   try {
@@ -81,7 +81,7 @@ export function readDayJobSettings(db: DatabaseSync): { settings: DayJobSettings
  * default (#197) is used only if it is called "Day job", so a different database never treats
  * some other item 197 as the day job.
  */
-export function resolveDayJobItem(db: DatabaseSync): { id: number; title: string } | null {
+export function resolveDayJobItem(db: DbLike): { id: number; title: string } | null {
   const { settings, saved } = readDayJobSettings(db)
   if (settings.taskId === null) return null
   const t = db.prepare('SELECT id, title, level FROM tasks WHERE id = ?').get(settings.taskId) as
@@ -92,7 +92,7 @@ export function resolveDayJobItem(db: DatabaseSync): { id: number; title: string
   return { id: t.id, title: t.title }
 }
 
-function subtreeIds(db: DatabaseSync, rootId: number): Set<number> {
+function subtreeIds(db: DbLike, rootId: number): Set<number> {
   const rows = db
     .prepare(
       `WITH RECURSIVE sub(id) AS (SELECT ? UNION ALL SELECT t.id FROM tasks t JOIN sub ON t.parent_id = sub.id)
@@ -106,7 +106,7 @@ function subtreeIds(db: DatabaseSync, rootId: number): Set<number> {
  * The day-job item and everything under it, while the feature is on (null = off or no item). An
  * entry is day-job time when its effective item is in this set.
  */
-export function dayJobItemIds(db: DatabaseSync): Set<number> | null {
+export function dayJobItemIds(db: DbLike): Set<number> | null {
   const { settings } = readDayJobSettings(db)
   if (!settings.enabled) return null
   const item = resolveDayJobItem(db)
@@ -116,11 +116,11 @@ export function dayJobItemIds(db: DatabaseSync): Set<number> | null {
 const noResult = (): DayJobTickResult => ({ started: null, backdated: null, capped: null, tookOverFrom: null, note: null })
 
 export class DayJobRepository {
-  private readonly db: DatabaseSync
+  private readonly db: DbLike
   private readonly time: TimeRepository
   private readonly calendar: DayJobCalendarLike | null
 
-  constructor(db: DatabaseSync, time: TimeRepository, opts: { calendar?: DayJobCalendarLike | null } = {}) {
+  constructor(db: DbLike, time: TimeRepository, opts: { calendar?: DayJobCalendarLike | null } = {}) {
     this.db = db
     this.time = time
     this.calendar = opts.calendar ?? null

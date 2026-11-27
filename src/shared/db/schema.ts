@@ -1,4 +1,5 @@
-import type { DatabaseSync } from 'node:sqlite'
+import { SYNCED_TABLES, UUID_SQL } from '../sync/tables.ts'
+import type { DbLike } from './db-like.ts'
 
 /**
  * A migration: its SQL, plus (for migrations that were first written on parallel review branches)
@@ -7,17 +8,21 @@ import type { DatabaseSync } from 'node:sqlite'
 interface Migration {
   sql: string
   /** True if this migration's tables/columns already exist in the database. */
-  present?: (db: DatabaseSync) => boolean
+  present?: (db: DbLike) => boolean
 }
 
-const hasTable = (db: DatabaseSync, name: string): boolean =>
+const hasTable = (db: DbLike, name: string): boolean =>
   db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name) !== undefined
 
-const hasColumn = (db: DatabaseSync, table: string, column: string): boolean =>
+const hasColumn = (db: DbLike, table: string, column: string): boolean =>
   db.prepare('SELECT 1 FROM pragma_table_info(?) WHERE name = ?').get(table, column) !== undefined
 
 // Append-only list of migrations. PRAGMA user_version records how many have run.
 // Never edit a migration once it has shipped — add a new one.
+
+/** Synced tables (sync/tables.ts) that migration 24 gives a uid. */
+const SYNC_UID_TABLES = SYNCED_TABLES.map((t) => t.name)
+
 const MIGRATIONS: (string | Migration)[] = [
   `
   CREATE TABLE tasks (
@@ -713,11 +718,62 @@ const MIGRATIONS: (string | Migration)[] = [
   ALTER TABLE video_stats ADD COLUMN source TEXT NOT NULL DEFAULT 'manual' CHECK (source IN ('manual','channel'));
   CREATE INDEX idx_video_stats_channel ON video_stats(channel_id);
   `
+  },
+  // 24: sync groundwork (Forge #299, docs/SYNC_PLAN.md): a uid on every synced table (tables.ts),
+  // backfilled with random UUIDs; the outbox the triggers write to, the single sync_state row and the
+  // conflicts log. The triggers themselves are installed by openDatabase() (sync/triggers.ts). Notes
+  // stay append-only, except the one-time fill of a missing uid. Carries a present() check because
+  // other review branches may be open.
+  {
+    present: (db) => hasTable(db, 'sync_outbox') && hasColumn(db, 'tasks', 'uid'),
+    sql: `
+${SYNC_UID_TABLES.map((t) => `  ALTER TABLE ${t} ADD COLUMN uid TEXT;`).join('\n')}
+  DROP TRIGGER IF EXISTS task_notes_no_update;
+  CREATE TRIGGER task_notes_no_update BEFORE UPDATE ON task_notes
+  WHEN NOT (OLD.uid IS NULL AND NEW.uid IS NOT NULL AND OLD.id IS NEW.id AND OLD.task_id IS NEW.task_id
+            AND OLD.created_at IS NEW.created_at AND OLD.author IS NEW.author AND OLD.text IS NEW.text)
+  BEGIN SELECT RAISE(ABORT, 'Notes are append-only'); END;
+${SYNC_UID_TABLES.map((t) => `  UPDATE ${t} SET uid = ${UUID_SQL} WHERE uid IS NULL;\n  CREATE UNIQUE INDEX idx_${t}_uid ON ${t}(uid);`).join('\n')}
+  CREATE TABLE sync_outbox (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    table_name  TEXT NOT NULL,
+    uid         TEXT NOT NULL,
+    op          TEXT NOT NULL CHECK (op IN ('insert','update','delete')),
+    columns     TEXT,
+    hlc         TEXT NOT NULL,
+    created_at  TEXT NOT NULL
+  );
+  CREATE TABLE sync_state (
+    id                     INTEGER PRIMARY KEY CHECK (id = 1),
+    enabled                INTEGER NOT NULL DEFAULT 0,
+    applying               INTEGER NOT NULL DEFAULT 0,
+    device_id              TEXT NOT NULL,
+    last_pull_seq          INTEGER NOT NULL DEFAULT 0,
+    hlc_last               TEXT,
+    lease_holder           TEXT,
+    lease_until            TEXT,
+    last_push_at           TEXT,
+    last_pull_at           TEXT,
+    last_error             TEXT,
+    server_schema_version  INTEGER,
+    triggers_version       TEXT
+  );
+  INSERT INTO sync_state (id, device_id) VALUES (1, ${UUID_SQL});
+  CREATE TABLE sync_conflicts (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    at          TEXT NOT NULL,
+    table_name  TEXT NOT NULL,
+    uid         TEXT NOT NULL,
+    kind        TEXT NOT NULL,
+    lost        TEXT,
+    note        TEXT
+  );
+  `
   }
 ]
 
 const sqlOf = (m: string | Migration): string => (typeof m === 'string' ? m : m.sql)
-const isPresent = (db: DatabaseSync, m: string | Migration): boolean | undefined =>
+const isPresent = (db: DbLike, m: string | Migration): boolean | undefined =>
   typeof m === 'string' || !m.present ? undefined : m.present(db)
 
 /**
@@ -730,7 +786,7 @@ const isPresent = (db: DatabaseSync, m: string | Migration): boolean | undefined
  * - Migrations 9-14 (renumbered from parallel branches' "migration 9"/"10") have checks too, and so
  *   do 15-19 (renumbered from the Nov 20 branches' "migration 15"/"16"/"17"; Forge #188).
  */
-function nextMigration(db: DatabaseSync, version: number): { index: number; skip: boolean } | null {
+function nextMigration(db: DbLike, version: number): { index: number; skip: boolean } | null {
   for (let i = 0; i < MIGRATIONS.length; i++) {
     const present = isPresent(db, MIGRATIONS[i])
     if (i < version) {
@@ -748,7 +804,7 @@ function nextMigration(db: DatabaseSync, version: number): { index: number; skip
  * rebuild a table, and each one must pass foreign_key_check before it commits. Which migrations are
  * pending is decided by nextMigration(): user_version, plus a schema check for migrations 6-21.
  */
-export function migrate(db: DatabaseSync): void {
+export function migrate(db: DbLike): void {
   const userVersion = (): number =>
     (db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version
   if (nextMigration(db, userVersion()) === null) return
