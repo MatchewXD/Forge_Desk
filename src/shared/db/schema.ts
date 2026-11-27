@@ -1,5 +1,5 @@
 import { SYNCED_TABLES, UUID_SQL } from '../sync/tables.ts'
-import type { DatabaseSync } from 'node:sqlite'
+import type { DbLike } from './db-like.ts'
 
 /**
  * A migration: its SQL, plus (for migrations that were first written on parallel review branches)
@@ -8,13 +8,13 @@ import type { DatabaseSync } from 'node:sqlite'
 interface Migration {
   sql: string
   /** True if this migration's tables/columns already exist in the database. */
-  present?: (db: DatabaseSync) => boolean
+  present?: (db: DbLike) => boolean
 }
 
-const hasTable = (db: DatabaseSync, name: string): boolean =>
+const hasTable = (db: DbLike, name: string): boolean =>
   db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name) !== undefined
 
-const hasColumn = (db: DatabaseSync, table: string, column: string): boolean =>
+const hasColumn = (db: DbLike, table: string, column: string): boolean =>
   db.prepare('SELECT 1 FROM pragma_table_info(?) WHERE name = ?').get(table, column) !== undefined
 
 // Append-only list of migrations. PRAGMA user_version records how many have run.
@@ -773,7 +773,7 @@ ${SYNC_UID_TABLES.map((t) => `  UPDATE ${t} SET uid = ${UUID_SQL} WHERE uid IS N
 ]
 
 const sqlOf = (m: string | Migration): string => (typeof m === 'string' ? m : m.sql)
-const isPresent = (db: DatabaseSync, m: string | Migration): boolean | undefined =>
+const isPresent = (db: DbLike, m: string | Migration): boolean | undefined =>
   typeof m === 'string' || !m.present ? undefined : m.present(db)
 
 /**
@@ -786,7 +786,7 @@ const isPresent = (db: DatabaseSync, m: string | Migration): boolean | undefined
  * - Migrations 9-14 (renumbered from parallel branches' "migration 9"/"10") have checks too, and so
  *   do 15-19 (renumbered from the Nov 20 branches' "migration 15"/"16"/"17"; Forge #188).
  */
-function nextMigration(db: DatabaseSync, version: number): { index: number; skip: boolean } | null {
+function nextMigration(db: DbLike, version: number): { index: number; skip: boolean } | null {
   for (let i = 0; i < MIGRATIONS.length; i++) {
     const present = isPresent(db, MIGRATIONS[i])
     if (i < version) {
@@ -804,7 +804,7 @@ function nextMigration(db: DatabaseSync, version: number): { index: number; skip
  * rebuild a table, and each one must pass foreign_key_check before it commits. Which migrations are
  * pending is decided by nextMigration(): user_version, plus a schema check for migrations 6-21.
  */
-export function migrate(db: DatabaseSync): void {
+export function migrate(db: DbLike): void {
   const userVersion = (): number =>
     (db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version
   if (nextMigration(db, userVersion()) === null) return

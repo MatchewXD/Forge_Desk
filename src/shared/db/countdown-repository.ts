@@ -1,4 +1,4 @@
-import type { DatabaseSync } from 'node:sqlite'
+import type { DbLike } from './db-like.ts'
 import type { TaskNode } from './model.ts'
 import { isValidDate, toLocalDateString } from './dates.ts'
 import {
@@ -38,10 +38,10 @@ function toCountdown(r: CountdownRow): Countdown {
  * so a countdown shows the same numbers as the Tasks page.
  */
 export class CountdownRepository {
-  private readonly db: DatabaseSync
+  private readonly db: DbLike
   private readonly tasks: TaskRepository
 
-  constructor(db: DatabaseSync, tasks: TaskRepository) {
+  constructor(db: DbLike, tasks: TaskRepository) {
     this.db = db
     this.tasks = tasks
   }

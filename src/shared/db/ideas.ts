@@ -8,7 +8,7 @@
 //  - "Turn into task" creates a task under a milestone, notes the idea on the task, and links the
 //    idea to it (task_id, ON DELETE SET NULL). An idea links to at most one live task.
 //  - Images are stored in the database (BLOBs), PNG / JPEG / GIF / WebP only, size-limited.
-import type { DatabaseSync, SQLInputValue } from 'node:sqlite'
+import type { DbLike, SqlValue } from './db-like.ts'
 import {
   IDEA_IMAGE_MAX_BYTES,
   IDEA_IMAGE_MAX_COUNT,
@@ -95,9 +95,9 @@ export function parseImageDataUrl(dataUrl: string): { mime: string; bytes: Uint8
 }
 
 export class IdeaRepository {
-  private db: DatabaseSync
+  private db: DbLike
 
-  constructor(db: DatabaseSync) {
+  constructor(db: DbLike) {
     this.db = db
   }
 
@@ -111,7 +111,7 @@ export class IdeaRepository {
   /** Search and filter; newest first. */
   search(q: IdeaQuery = {}): IdeaSearchResult {
     const where: string[] = []
-    const args: SQLInputValue[] = []
+    const args: SqlValue[] = []
     for (const word of (q.text ?? '').trim().split(/\s+/).filter(Boolean)) {
       const like = `%${escapeLike(word)}%`
       where.push(
@@ -216,7 +216,7 @@ export class IdeaRepository {
   updateIdea(id: number, patch: UpdateIdeaInput): Idea {
     const idea = this.requireIdea(id)
     const sets: string[] = []
-    const args: SQLInputValue[] = []
+    const args: SqlValue[] = []
     if (patch.title !== undefined) {
       sets.push('title = ?')
       args.push(cleanTitle(patch.title))
