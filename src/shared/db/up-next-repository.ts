@@ -1,4 +1,4 @@
-import type { DatabaseSync } from 'node:sqlite'
+import type { DbLike } from './db-like.ts'
 import type { Task, TaskWithPath } from './model.ts'
 import { TaskError, TaskRepository } from './repository.ts'
 import { toLocalDateString } from './dates.ts'
@@ -19,10 +19,10 @@ interface UpNextRow {
  * - Positions are always 0..n-1 after a write. Deleting an item drops it (ON DELETE CASCADE).
  */
 export class UpNextRepository {
-  private readonly db: DatabaseSync
+  private readonly db: DbLike
   private readonly tasks: TaskRepository
 
-  constructor(db: DatabaseSync) {
+  constructor(db: DbLike) {
     this.db = db
     this.tasks = new TaskRepository(db)
   }

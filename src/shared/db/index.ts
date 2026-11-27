@@ -4,7 +4,8 @@ export * from './model.ts'
 export * from './dates.ts'
 export { openDatabase, defaultDbPath, dataVersion } from './connection.ts'
 export * from './recap.ts'
-export { SCHEMA_VERSION } from './schema.ts'
+export { SCHEMA_VERSION, migrate } from './schema.ts'
+export type { DbLike, DbStatement, SqlValue } from './db-like.ts'
 export {
   takeDailySnapshot,
   listDailyBackups,

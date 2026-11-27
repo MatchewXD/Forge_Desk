@@ -17,7 +17,7 @@
 //   changes are never echoed back.
 // - Each change is stamped `<wall ms>.0000.<device id>`; the engine turns those into proper hybrid
 //   logical clock stamps at push time (ties broken by outbox id, never behind the server's clock).
-import type { DatabaseSync } from 'node:sqlite'
+import type { DbLike } from '../db/db-like.ts'
 import { SYNCED_TABLES, UUID_SQL, type SyncTable } from './tables.ts'
 
 const q = (name: string): string => `"${name.replace(/"/g, '""')}"`
@@ -79,7 +79,7 @@ export function triggersVersion(): string {
  * the MCP server open the DB at the same time (re-checked under the write lock). No-op before
  * migration 24.
  */
-export function installSyncTriggers(db: DatabaseSync): boolean {
+export function installSyncTriggers(db: DbLike): boolean {
   const version = triggersVersion()
   const stored = (): string | null | undefined => {
     try {
@@ -116,7 +116,7 @@ export function installSyncTriggers(db: DatabaseSync): boolean {
  * transaction (its own, or the caller's), `sync_state.applying` is 1 and is back to 0 before the
  * transaction ends, so no other connection ever sees it set.
  */
-export function withSyncApplying<T>(db: DatabaseSync, fn: () => T): T {
+export function withSyncApplying<T>(db: DbLike, fn: () => T): T {
   const own = !db.isTransaction
   if (own) db.exec('BEGIN IMMEDIATE')
   try {

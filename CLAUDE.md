@@ -63,6 +63,9 @@ src/
     now.ts          Now page types (state, session, summary, undo), app_settings keys, summary text. Renderer-safe.
     now-repository.ts  NowRepository: Done → Next, Skip, Back, work sessions, the timer following Now
     backups.ts      Daily VACUUM INTO snapshots (backups/forge-desk-YYYY-MM-DD.db, newest 14 kept), listing (Forge #309)
+    db-like.ts      DbLike: the small database interface (exec, prepare().run/get/all, isTransaction) every
+                    repository, migrate() and the sync code take (Forge #302), so the phone can run them on
+                    sqlite-wasm. node:sqlite's DatabaseSync fits it as is. Types only.
     schema.ts       Migrations, keyed off PRAGMA user_version
     connection.ts   openDatabase(), defaultDbPath() (WAL + busy_timeout for multi-process use)
     repository.ts   TaskRepository: all reads/writes and business rules
@@ -195,6 +198,7 @@ electron-builder.yml  Windows installer config (NSIS, per-user) — `npm run dis
 
 - **Runtime npm dependencies of the main process must be bundled** (the installer ships no `node_modules`): `@anthropic-ai/sdk` is listed in `electron.vite.config.ts` › `main.build.externalizeDeps.exclude`. Add any new one there too.
 - **All business rules live in `TaskRepository`** (assets: `AssetRepository`; Watch List: `WatchRepository`; countdowns: `CountdownRepository`; Up Next: `UpNextRepository`; Now page: `NowRepository`; Idea Vault: `IdeaRepository`; time tracking: `TimeRepository`; day job timer: `DayJobRepository`; Video Stats: `VideoRepository`; Health: `HealthRepository`, pure rules in `health.ts`), never in IPC handlers or UI. The app and the MCP server must behave identically, so anything both need goes in `src/shared/db`.
+- **Repositories take `DbLike`, not `DatabaseSync` (Forge #302):** `src/shared/db` and `src/shared/sync` type their database handle as `DbLike` (`db/db-like.ts`) and use only `exec`, `prepare(sql).run/get/all` (positional parameters) and `isTransaction`; no `function()`, `iterate()`, named parameters or other node:sqlite extras, because the phone's sqlite-wasm adapter implements just this. `test:db` runs migrations and the main repositories through a deliberately narrow wrapper to catch anything else. Only `connection.ts` (opening the file) and PC-only modules (money, email, review/automerge, brief) use `DatabaseSync` directly.
 - `src/shared/db` uses only erasable TypeScript (no enums, no parameter properties, no namespaces) and `.ts` extensions on relative imports, so it runs directly under `node` with type stripping as well as through Vite.
 - The renderer may import **only** `db/model.ts`, `db/dates.ts`, `db/board.ts`, `db/map.ts`, `db/timeline.ts`, `db/nav.ts`, `db/recap.ts`, `db/countdown.ts`, `db/up-next.ts`, `db/now.ts`, `db/day-job.ts`, `db/markdown.ts`, `db/video-model.ts`, `db/health.ts`, `website/model.ts`, `email/model.ts`, `email/sanitize.ts`, `money/model.ts`, `review/model.ts`, `review/policy.ts`, `update/model.ts`, `update/version.ts` and `brief/model.ts` from shared (types/pure helpers; each must also be listed in `tsconfig.web.json`). Never import an `index.ts`, `repository.ts`, `assets.ts` or `service.ts`, or anything in `shared/calendar`, into renderer code.
 - Calendar rules live in `CalendarService` (`src/shared/calendar`), the calendar counterpart of `TaskRepository`; the main process and the MCP server only wrap it.
