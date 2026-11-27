@@ -1,7 +1,7 @@
 // Watch List "Hot topics" (Forge #200): recent videos from every followed channel grouped into
 // topics, so an event many channels talk about becomes one short briefing on the Brief.
 // This file is the DB side (reads, writes, rules); the model calls are in watch-topic-ai.ts.
-import type { DatabaseSync } from 'node:sqlite'
+import type { DbLike } from './db-like.ts'
 import {
   DEFAULT_HOT_FUN_MIN_CHANNELS,
   DEFAULT_HOT_MAX_RESEARCH_PER_DAY,
@@ -153,10 +153,10 @@ function candidateText(r: CandidateRow): string {
 }
 
 export class HotTopicRepository {
-  private db: DatabaseSync
+  private db: DbLike
   private watch: WatchRepository
 
-  constructor(db: DatabaseSync, watch: WatchRepository) {
+  constructor(db: DbLike, watch: WatchRepository) {
     this.db = db
     this.watch = watch
   }

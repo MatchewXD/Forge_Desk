@@ -1,4 +1,4 @@
-import type { DatabaseSync, SQLInputValue } from 'node:sqlite'
+import type { DbLike, SqlValue } from './db-like.ts'
 import {
   TIMER_LEVELS,
   TIME_GROUPS,
@@ -199,7 +199,7 @@ function normalizeInstant(value: string, what: string): string {
  * Own (not rolled-up) tracked seconds per task id: entries on the item plus entries of time
  * categories linked to it. A running timer counts up to `now`.
  */
-export function trackedSecondsByTask(db: DatabaseSync, now: Date = new Date()): Map<number, number> {
+export function trackedSecondsByTask(db: DbLike, now: Date = new Date()): Map<number, number> {
   const rows = db
     .prepare(
       `SELECT item_id, SUM(secs) AS secs FROM (
@@ -225,9 +225,9 @@ export function trackedSecondsByTask(db: DatabaseSync, now: Date = new Date()): 
  * - Manual entries must end after they start and not in the future.
  */
 export class TimeRepository {
-  private readonly db: DatabaseSync
+  private readonly db: DbLike
 
-  constructor(db: DatabaseSync) {
+  constructor(db: DbLike) {
     this.db = db
   }
 
@@ -350,7 +350,7 @@ export class TimeRepository {
   /** Entries, newest first. */
   listEntries(filter: TimeEntryFilter = {}, now: Date = new Date()): TimeEntryWithPath[] {
     const where: string[] = []
-    const params: SQLInputValue[] = []
+    const params: SqlValue[] = []
     if (filter.taskId !== undefined) {
       where.push(`${ITEM_SQL} = ?`)
       params.push(filter.taskId)

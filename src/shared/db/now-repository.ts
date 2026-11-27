@@ -1,4 +1,4 @@
-import type { DatabaseSync } from 'node:sqlite'
+import type { DbLike } from './db-like.ts'
 import { TIMER_LEVELS, type Task } from './model.ts'
 import { TaskError, TaskRepository } from './repository.ts'
 import { TimeRepository } from './time.ts'
@@ -30,12 +30,12 @@ import {
  *   A recurring item's logged occurrence stays logged; Back only puts it back as Now.
  */
 export class NowRepository {
-  private readonly db: DatabaseSync
+  private readonly db: DbLike
   private readonly tasks: TaskRepository
   private readonly upNext: UpNextRepository
   private readonly time: TimeRepository
 
-  constructor(db: DatabaseSync) {
+  constructor(db: DbLike) {
     this.db = db
     this.tasks = new TaskRepository(db)
     this.upNext = new UpNextRepository(db)
