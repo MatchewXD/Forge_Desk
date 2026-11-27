@@ -146,12 +146,14 @@ export function MergePolicySettings(): React.JSX.Element {
                   <td>
                     <select
                       value={p.policy}
+                      disabled={p.locked}
+                      title={p.locked ? 'Always manual: merging its main deploys the live website, so only Matt merges it.' : undefined}
                       onChange={(e) => void act(() => window.forge.autoMerge.setPolicy(p.projectId, e.target.value as MergePolicy))}
                     >
                       <option value="auto">auto</option>
                       <option value="manual">manual</option>
                     </select>
-                    {p.isDefault && <span className="muted small"> (default)</span>}
+                    {p.locked ? <span className="muted small"> (always manual)</span> : p.isDefault && <span className="muted small"> (default)</span>}
                   </td>
                 </tr>
               ))}

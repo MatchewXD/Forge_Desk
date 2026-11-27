@@ -33,6 +33,28 @@ export const AUTO_MERGE_DEFAULT_REPOS: readonly string[] = [
   'E:\\Coding\\Hive_Mind_Domination'
 ]
 
+/**
+ * Repos that are never merged automatically, whatever is saved (Forge #298): TFWebsite_2's main
+ * deploys togetherforge.net to production. Only Matt merges it.
+ */
+export const ALWAYS_MANUAL_REPOS: readonly string[] = ['E:\\Coding\\TFWebsite_2']
+
+export function isAlwaysManual(repoPath: string | null | undefined): boolean {
+  return Boolean(repoPath) && ALWAYS_MANUAL_REPOS.some((r) => samePath(r, repoPath!))
+}
+
+// ---------- auto-fix (Forge #298) ----------
+
+/** Automatic "Fix and re-hand-back" rounds per task before it waits for Matt. */
+export const AUTO_FIX_MAX_ROUNDS = 2
+export const AUTO_FIX_TITLE_PREFIX = 'Fix and re-hand-back #'
+
+/** The original task a "Fix and re-hand-back #N: …" task belongs to, or null. */
+export function autoFixOrigin(title: string): number | null {
+  const m = /^Fix and re-hand-back #(\d+):/.exec(title.trim())
+  return m ? Number(m[1]) : null
+}
+
 /** Same rule as TaskRepository's normalizeRepoPath (kept here so the renderer can use it). */
 export function samePath(a: string, b: string): boolean {
   const norm = (p: string): string =>
@@ -47,7 +69,7 @@ export function samePath(a: string, b: string): boolean {
 
 /** The policy a project gets when none is saved: auto only for the known safe repos. */
 export function defaultMergePolicy(repoPath: string | null | undefined): MergePolicy {
-  if (!repoPath) return 'manual'
+  if (!repoPath || isAlwaysManual(repoPath)) return 'manual'
   return AUTO_MERGE_DEFAULT_REPOS.some((r) => samePath(r, repoPath)) ? 'auto' : 'manual'
 }
 
@@ -63,6 +85,8 @@ export interface ProjectMergePolicy {
   policy: MergePolicy
   /** True when nothing is saved and the default applies */
   isDefault: boolean
+  /** Always manual, can't be switched to auto (TFWebsite_2; Forge #298) */
+  locked?: boolean
 }
 
 export interface AutoMergeSettings {
@@ -112,6 +136,10 @@ export interface AutoMergeEntry {
   createdAt: string
   undoneAt: string | null
   undoCommit: string | null
+  /** The "Fix and re-hand-back" task queued instead of waiting for Matt (Forge #298) */
+  autoFixTaskId?: number | null
+  /** Checks that failed once and passed on the re-run (merged anyway, Forge #298) */
+  flaky?: string[]
 }
 
 export interface AutoMergeUndoResult {

@@ -195,6 +195,12 @@ try {
   assert.match(brief, /only \*\*read-only\*\* checks/)
   assert.match(brief, /commit \*\*only that\s+file\*\*/)
   assert.match(brief, /has no CLAUDE\.md, so I\s+don't know its build and test commands/) // normal rule kept
+  // Forge #298: keep task branches current, never stack on unmerged work, auto-fix tasks reuse the branch.
+  assert.match(brief, /Merge the latest base branch into the task branch/)
+  assert.match(brief, /run \*\*every verification command again\*\*/)
+  assert.match(brief, /apply what they ask/)
+  assert.match(brief, /never on another task's unmerged branch/)
+  assert.match(brief, /Fix and re-hand-back #N/)
   const workQueueCmd = readFileSync(resolve(import.meta.dirname, '../tools/claude-code/work-queue.md'), 'utf8')
   assert.match(workQueueCmd, /title starts with `\[setup\]` may run in a repo with no CLAUDE\.md/)
   // and the runner hands a [setup] task out in a repo that has no CLAUDE.md (alpha has none)

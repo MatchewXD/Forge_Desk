@@ -9,6 +9,7 @@ import {
   REVIEW_DIFF_MAX_CHARS,
   type CommandRun,
   type MergePlan,
+  type MergeState,
   type MergeResult,
   type ReviewBranchStatus,
   type ReviewDiff,
@@ -17,8 +18,9 @@ import {
 import { latestReport, startedBranch, verificationCommands } from './report.ts'
 import { bumpRepoVersion, planVersionBump } from '../update/package-version.ts'
 import type { VersionBump } from '../update/model.ts'
-import type { AutoMergeRunning } from './policy.ts'
+import { AUTO_FIX_TITLE_PREFIX, autoFixOrigin, type AutoMergeEntry, type AutoMergeRunning } from './policy.ts'
 import {
+  advanceBranch,
   baseBranch,
   branchExists,
   changedFiles,
@@ -31,6 +33,9 @@ import {
   isAncestor,
   isGitRoot,
   mergeInProgress,
+  mergeWorktreePath,
+  predictConflicts,
+  prepareMergeWorktree,
   revCount,
   runCommand,
   shortHash,
@@ -48,17 +53,21 @@ export interface MergeOptions {
 export interface ReviewServiceOptions {
   /** The auto-merge pipeline running right now (another process), if any: merging in its repo waits. */
   autoMergeRunning?: () => AutoMergeRunning | null
+  /** The auto-merge log, newest first (for "Waiting for Matt: <reason>" on the Review page) */
+  autoMergeLog?: () => AutoMergeEntry[]
 }
 
 export class ReviewService {
   private readonly repo: TaskRepository
   private readonly autoMergeRunning: () => AutoMergeRunning | null
+  private readonly autoMergeLog: () => AutoMergeEntry[]
   /** Repos with a merge (or follow-up command) running right now */
   private readonly busy = new Set<string>()
 
   constructor(repo: TaskRepository, opts: ReviewServiceOptions = {}) {
     this.repo = repo
     this.autoMergeRunning = opts.autoMergeRunning ?? (() => null)
+    this.autoMergeLog = opts.autoMergeLog ?? (() => [])
   }
 
   // ---------- reading ----------
@@ -124,7 +133,8 @@ export class ReviewService {
       dependsOn: [],
       dirty: [],
       queueBusy: null,
-      verification: []
+      verification: [],
+      mergeState: null
     }
     const repoPath = item.repoPath
     if (!repoPath) return { ...s, error: 'No repo: set the project’s Repo path in Forge Desk.' }
@@ -146,10 +156,40 @@ export class ReviewService {
       s.behind = revCount(repoPath, `${item.branch}..${s.baseBranch}`)
       s.files = changedFiles(repoPath, s.baseBranch, item.branch)
       s.dependsOn = s.merged ? [] : unmergedDependencies(repoPath, s.baseBranch, item.branch)
+      if (!s.merged && s.ahead > 0) s.mergeState = this.mergeState(item, repoPath, s.baseBranch, item.branch)
     } catch (err) {
       s.error = (err as Error).message
     }
     return s
+  }
+
+  /** The open "Fix and re-hand-back" task queued for this item (or for the task it fixes), if any. */
+  autoFixTask(task: Task): Task | null {
+    const origin = autoFixOrigin(task.title) ?? task.id
+    const prefix = `${AUTO_FIX_TITLE_PREFIX}${origin}:`
+    return (
+      this.repo
+        .listTasks({ assignee: 'claude-code' })
+        .filter((t) => t.id > task.id && t.title.startsWith(prefix) && t.status !== 'done')
+        .sort((a, b) => b.id - a.id)[0] ?? null
+    )
+  }
+
+  /** "Ready to merge" / "Conflicts in: …" / "Auto-fix queued (#N)" / "Waiting for Matt: …" (Forge #298). */
+  private mergeState(item: ReviewItem, repoPath: string, base: string, branch: string): MergeState {
+    const fix = this.autoFixTask(item.task)
+    if (fix) return { kind: 'autofix', text: `Auto-fix queued (#${fix.id})`, conflicts: [], fixTaskId: fix.id }
+    const conflicts = predictConflicts(repoPath, base, branch) ?? []
+    if (conflicts.length) {
+      const text = `Conflicts in: ${conflicts.slice(0, 6).join(', ')}${conflicts.length > 6 ? ', …' : ''}`
+      return { kind: 'conflicts', text, conflicts, fixTaskId: null }
+    }
+    const handedBack = item.report?.createdAt ?? ''
+    const last = this.autoMergeLog().find((e) => e.taskId === item.task.id)
+    if (last && last.outcome === 'manual' && !last.autoFixTaskId && last.createdAt >= handedBack) {
+      return { kind: 'waiting', text: `Waiting for Matt: ${last.reasons[0] ?? 'auto-merge stopped'}`, conflicts: [], fixTaskId: null }
+    }
+    return { kind: 'ready', text: 'Ready to merge', conflicts: [], fixTaskId: null }
   }
 
   /** Files changed + the full diff (base...branch), read-only. */
@@ -189,22 +229,24 @@ export class ReviewService {
     const branch = s.branch ?? ''
     const blockers: string[] = []
     const warnings: string[] = []
+    let worktree = ''
     if (s.error) blockers.push(s.error)
     else {
+      worktree = mergeWorktreePath(repoPath)
       if (s.merged) blockers.push(`${branch} is already merged into ${base}. Use “Mark done” instead.`)
       else if (s.ahead === 0) blockers.push(`${branch} has no commits that aren’t on ${base}.`)
-      if (s.dirty.length) {
-        blockers.push(
-          `The repo has uncommitted changes (${s.dirty.slice(0, 8).join(', ')}${s.dirty.length > 8 ? ', …' : ''}). Commit or stash them first.`
-        )
-      }
-      if (s.queueBusy && !opts.auto) blockers.push(`Not now: ${s.queueBusy}.`)
+      // The repo folder's own state (a task branch, uncommitted changes, the queue working there)
+      // doesn't block anything: the merge runs in its own worktree (Forge #298).
       const pipeline = opts.auto ? null : this.autoMergeRunning()
       if (pipeline && normalizeRepoPath(pipeline.repoPath) === normalizeRepoPath(repoPath)) {
         blockers.push(`Not now: auto-merge is working on #${pipeline.taskId} in this repo; wait until it finishes.`)
       }
-      if (mergeInProgress(repoPath)) blockers.push('A merge is already in progress in this repo.')
       if (this.busy.has(normalizeRepoPath(repoPath))) blockers.push('Another merge is running in this repo.')
+      if (s.dirty.length && s.currentBranch === base) {
+        warnings.push(
+          `${base} is checked out in ${repoPath} with uncommitted changes; it is fast-forwarded after the merge, which refuses if the merge changes those files.`
+        )
+      }
     }
     if (s.dependsOn.length) {
       const named = s.dependsOn.map((b) => {
@@ -219,18 +261,20 @@ export class ReviewService {
     if (!s.error && !s.verification.length) {
       warnings.push('No verification commands found in the repo’s CLAUDE.md, so nothing is checked after merging.')
     }
-    if (s.behind > 0 && !s.merged) warnings.push(`${base} has ${s.behind} commit(s) the branch doesn’t have; conflicts are possible.`)
+    if (s.mergeState?.kind === 'conflicts') warnings.push(`${s.mergeState.text}. The merge will stop and change nothing.`)
+    else if (s.behind > 0 && !s.merged) warnings.push(`${base} has ${s.behind} commit(s) the branch doesn’t have; conflicts are possible.`)
     const steps: string[] = []
     const versionBump = !s.error && repoPath && base ? this.versionBump(repoPath, base) : null
-    if (repoPath && base && branch) {
-      if (s.currentBranch !== base) steps.push(showGit(repoPath, ['switch', base]))
-      steps.push(showGit(repoPath, ['merge', '--no-ff', '--no-edit', '-m', this.mergeMessage(item.task, branch), branch]))
+    if (repoPath && base && branch && worktree) {
+      steps.push(`(merge worktree ${worktree}, detached at ${base}; the repo folder isn’t touched)`)
+      steps.push(showGit(worktree, ['merge', '--no-ff', '--no-edit', '-m', this.mergeMessage(item.task, branch), branch]))
       if (versionBump) {
         steps.push(`(bump version ${versionBump.from} → ${versionBump.to} in ${versionBump.files.join(', ')})`)
-        steps.push(showGit(repoPath, ['add', '--', ...versionBump.files]))
-        steps.push(showGit(repoPath, ['commit', '--amend', '--no-edit']))
+        steps.push(showGit(worktree, ['add', '--', ...versionBump.files]))
+        steps.push(showGit(worktree, ['commit', '--amend', '--no-edit']))
       }
-      for (const c of s.verification) steps.push(`cd "${repoPath}" && ${c}`)
+      for (const c of s.verification) steps.push(`cd "${worktree}" && ${c}`)
+      steps.push(`(all checks passed → move ${base} to the merge commit; a failing check is re-run once, and if it fails again ${base} stays as it is)`)
     }
     return {
       taskId,
@@ -241,19 +285,20 @@ export class ReviewService {
       steps,
       verification: s.verification,
       versionBump,
+      worktree,
       blockers,
       warnings
     }
   }
 
   /**
-   * Merge the item's branch into the base branch (--no-ff), then run the verification commands.
+   * Merge the item's branch into the base branch (--no-ff) in the merge worktree, bump the version,
+   * run the verification commands there, and only then move the base branch (Forge #298).
    * `expectedTip` is the branch tip the user confirmed; the merge refuses if it has moved.
-   * - Refused: nothing is touched.
-   * - Conflict: the merge is aborted and the previous branch checked out again.
-   * - Verification fails: the merge stays (local only), the item stays in Review with a note;
-   *   undoMerge() takes it back out.
-   * - Success: the item is marked done with a note naming the merge commit.
+   * - Refused / conflict / a failing check: the base branch is untouched (the repo folder too).
+   * - A check that fails once and passes on the re-run: merged, with a "flaky check" note and a
+   *   low-priority task to make it deterministic.
+   * - Success: the item is marked done (Review page) with a note naming the merge commit.
    */
   async merge(taskId: number, expectedTip: string, opts: MergeOptions = {}): Promise<MergeResult> {
     const item = this.item(taskId)
@@ -268,6 +313,7 @@ export class ReviewService {
       conflicts: [],
       runs: [],
       followUps: [],
+      flaky: [],
       ...r
     })
     if (plan.blockers.length) return result({ outcome: 'refused', message: plan.blockers.join(' ') })
@@ -278,83 +324,103 @@ export class ReviewService {
       })
     }
     const repoPath = plan.repoPath
+    const base = plan.baseBranch
+    const author = opts.auto ? 'claude-code' : 'me'
     const key = normalizeRepoPath(repoPath)
     this.busy.add(key)
     const runs: CommandRun[] = []
-    const step = (args: string[]): boolean => {
-      const r = git(repoPath, args)
-      runs.push({ command: showGit(repoPath, args), ok: r.ok, exitCode: r.code, output: `${r.stdout}${r.stderr}`.trim() })
-      return r.ok
-    }
     try {
-      const original = currentBranch(repoPath)
-      if (original !== plan.baseBranch && !step(['switch', plan.baseBranch])) {
-        return result({ outcome: 'failed', message: `Couldn’t switch to ${plan.baseBranch}. Nothing was merged.`, runs })
+      const from = gitOut(repoPath, ['rev-parse', `refs/heads/${base}`])
+      let wt: string
+      try {
+        wt = prepareMergeWorktree(repoPath, base)
+      } catch (err) {
+        return result({ outcome: 'failed', message: `Couldn’t prepare the merge worktree: ${(err as Error).message}. Nothing was merged.` })
+      }
+      const step = (args: string[]): boolean => {
+        const r = git(wt, args)
+        runs.push({ command: showGit(wt, args), ok: r.ok, exitCode: r.code, output: `${r.stdout}${r.stderr}`.trim() })
+        return r.ok
       }
       const merged = step(['merge', '--no-ff', '--no-edit', '-m', this.mergeMessage(item.task, plan.branch), plan.branch])
       if (!merged) {
-        const conflicts = conflictedFiles(repoPath)
-        if (mergeInProgress(repoPath)) step(['merge', '--abort'])
-        if (original && original !== plan.baseBranch) step(['switch', original])
+        const conflicts = conflictedFiles(wt)
+        if (mergeInProgress(wt)) step(['merge', '--abort'])
         if (conflicts.length) {
           this.repo.addNote(
             taskId,
-            `Merge of \`${plan.branch}\` into \`${plan.baseBranch}\` hit conflicts in: ${conflicts.map((f) => `\`${f}\``).join(', ')}. ` +
-              'The merge was aborted; nothing changed.',
-            'me'
+            `Merge of \`${plan.branch}\` into \`${base}\` hit conflicts in: ${conflicts.map((f) => `\`${f}\``).join(', ')}. ` +
+              `The merge was aborted; \`${base}\` and the repo folder are unchanged.`,
+            author
           )
           return result({
             outcome: 'conflict',
-            message: `Conflicts in ${conflicts.length} file(s). The merge was aborted and everything is as it was.`,
+            message: `Conflicts in ${conflicts.length} file(s). The merge was aborted; ${base} is unchanged.`,
             conflicts,
             runs
           })
         }
-        return result({ outcome: 'failed', message: 'git merge failed; it was aborted and everything is as it was.', runs })
+        return result({ outcome: 'failed', message: `git merge failed; it was aborted and ${base} is unchanged.`, runs })
       }
-      const version = this.bumpVersion(repoPath, plan, runs, step)
-      const mergeCommit = shortHash(repoPath, 'HEAD')
+      const version = this.bumpVersion(wt, plan, runs, step)
+      const mergeSha = gitOut(wt, ['rev-parse', 'HEAD'])
+      const mergeCommit = gitOut(wt, ['rev-parse', '--short', 'HEAD'])
       const bumped = version ? ` Version bumped to ${version}.` : ''
       let failed: CommandRun | null = null
+      const flaky: string[] = []
       for (const command of plan.verification) {
         if (failed) {
           runs.push({ command, ok: false, exitCode: null, output: '', skipped: true })
           continue
         }
-        const r = await runCommand(command, repoPath)
-        runs.push(r)
-        if (!r.ok) failed = r
+        const first = await runCommand(command, wt)
+        runs.push(first)
+        if (first.ok) continue
+        // Re-run a failing check once: passing the second time = flaky, not broken (Forge #298).
+        const again: CommandRun = { ...(await runCommand(command, wt)), retry: true }
+        runs.push(again)
+        if (again.ok) flaky.push(command)
+        else failed = again
       }
       if (failed) {
         const tail = failed.output.split(/\r?\n/).slice(-30).join('\n')
         this.repo.addNote(
           taskId,
-          `Merged \`${plan.branch}\` into \`${plan.baseBranch}\` as \`${mergeCommit}\` (local, not pushed), but \`${failed.command}\` failed ` +
-            `(exit ${failed.exitCode ?? '?'}), so this stays in Review.${bumped}\n\n\`\`\`\n${tail}\n\`\`\``,
-          'me'
+          `Merging \`${plan.branch}\` into \`${base}\` (in the merge worktree) worked, but \`${failed.command}\` failed twice ` +
+            `(exit ${failed.exitCode ?? '?'}), so \`${base}\` was **not** changed and this stays in Review.\n\n\`\`\`\n${tail}\n\`\`\``,
+          author
         )
         return result({
           outcome: 'verify-failed',
-          message: `Merged as ${mergeCommit}, but ${failed.command} failed. The merge is still in ${plan.baseBranch} (not pushed); undo it or fix it.`,
-          mergeCommit,
-          version,
-          runs
+          message: `${failed.command} failed (also on the re-run), so ${base} was not changed. Fix the branch and merge again.`,
+          runs,
+          flaky
         })
       }
+      const moved = advanceBranch(repoPath, base, from, mergeSha)
+      if (moved) {
+        this.repo.addNote(taskId, `Merged and checked in the merge worktree, but ${moved}.`, author)
+        return result({ outcome: 'failed', message: `Merged and checked, but ${moved}.`, runs, flaky })
+      }
+      runs.push({ command: `(move ${base} to ${mergeCommit})`, ok: true, exitCode: 0, output: '' })
       this.repo.addNote(
         taskId,
-        `Merged \`${plan.branch}\` into \`${plan.baseBranch}\` as \`${mergeCommit}\` ${opts.auto ? 'by auto-merge' : 'from the Review page'} (not pushed).${bumped}` +
+        `Merged \`${plan.branch}\` into \`${base}\` as \`${mergeCommit}\` ${opts.auto ? 'by auto-merge' : 'from the Review page'} (not pushed).${bumped}` +
           (plan.verification.length ? ` Checks passed: ${plan.verification.map((c) => `\`${c}\``).join(', ')}.` : ''),
-        opts.auto ? 'claude-code' : 'me'
+        author
       )
+      for (const command of flaky) this.reportFlaky(item.task, command, mergeCommit)
       if (!opts.auto) this.repo.completeTask(taskId)
       return result({
         outcome: 'merged',
-        message: `Merged ${plan.branch} into ${plan.baseBranch} as ${mergeCommit}.${bumped} Not pushed.`,
+        message:
+          `Merged ${plan.branch} into ${base} as ${mergeCommit}.${bumped}` +
+          `${flaky.length ? ` Flaky: ${flaky.join(', ')} (passed on the re-run).` : ''} Not pushed.`,
         mergeCommit,
         version,
         runs,
-        followUps
+        followUps,
+        flaky
       })
     } finally {
       this.busy.delete(key)
@@ -362,15 +428,41 @@ export class ReviewService {
   }
 
   /**
-   * Bump the minor version in the merged tree and amend it into the merge commit (so Undo merge,
-   * `reset --keep HEAD^1`, takes the bump back out too). Returns the new version, or null when
-   * the repo has no package.json version or the amend failed (then the files are restored).
+   * A check failed once and passed on the re-run: note it ("flaky check: …") and queue one
+   * low-priority claude-code task to make it deterministic (not a second one while that is open).
    */
-  private bumpVersion(repoPath: string, plan: MergePlan, runs: CommandRun[], step: (args: string[]) => boolean): string | null {
+  private reportFlaky(task: Task, command: string, mergeCommit: string): void {
+    this.repo.addNote(task.id, `flaky check: \`${command}\` failed once and passed on the re-run during the merge (\`${mergeCommit}\`).`, 'claude-code')
+    if (task.parentId == null) return
+    const title = `Make the flaky check deterministic: ${command}`
+    const open = this.repo.listTasks({ assignee: 'claude-code' }).find((t) => t.title === title && t.status !== 'done')
+    if (open) {
+      this.repo.addNote(open.id, `Flaky again while merging #${task.id} (\`${mergeCommit}\`).`, 'claude-code')
+      return
+    }
+    this.repo.createTask({
+      parentId: task.parentId,
+      level: task.level,
+      title,
+      assignee: 'claude-code',
+      priority: 'low',
+      description:
+        `\`${command}\` (a verification command from this repo's CLAUDE.md) failed and then passed when re-run, unchanged, ` +
+        `while merging #${task.id} “${task.title}” (\`${mergeCommit}\`). Find what makes it nondeterministic (timing, ordering, ` +
+        `shared state, network, …) and make it pass or fail reliably. Verification commands must pass. Commit and hand back.`
+    })
+  }
+
+  /**
+   * Bump the minor version in the merged tree and amend it into the merge commit, so there is one
+   * merge commit. Returns the new version, or null when the repo has no package.json version or the
+   * amend failed (then the files are restored).
+   */
+  private bumpVersion(dir: string, plan: MergePlan, runs: CommandRun[], step: (args: string[]) => boolean): string | null {
     if (!plan.versionBump) return null
     let bump: VersionBump | null
     try {
-      bump = bumpRepoVersion(repoPath)
+      bump = bumpRepoVersion(dir)
     } catch (err) {
       runs.push({ command: 'bump version', ok: false, exitCode: null, output: (err as Error).message })
       return null
@@ -378,13 +470,14 @@ export class ReviewService {
     if (!bump) return null
     runs.push({ command: `bump version ${bump.from} → ${bump.to} (${bump.files.join(', ')})`, ok: true, exitCode: 0, output: '' })
     if (step(['add', '--', ...bump.files]) && step(['commit', '--amend', '--no-edit'])) return bump.to
-    git(repoPath, ['checkout', 'HEAD', '--', ...bump.files])
+    git(dir, ['checkout', 'HEAD', '--', ...bump.files])
     return null
   }
 
   /**
-   * Take back a merge made here whose checks failed: only while the base branch is checked out,
-   * HEAD is still that merge commit and the tree is clean. `git reset --keep HEAD^1`.
+   * Take back a merge made by an older build, whose failed checks left it on the base branch: only
+   * while the base branch is checked out, HEAD is still that merge commit and the tree is clean.
+   * `git reset --keep HEAD^1`. (Since Forge #298 a failing merge never reaches the base branch.)
    */
   undoMerge(taskId: number, mergeCommit: string): CommandRun {
     const item = this.item(taskId)

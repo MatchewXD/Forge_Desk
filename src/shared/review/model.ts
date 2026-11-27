@@ -67,6 +67,23 @@ export interface ReviewBranchStatus {
   queueBusy: string | null
   /** Verification commands from the repo's CLAUDE.md, run after the merge */
   verification: string[]
+  /** One-line merge state for the Review page (Forge #298); null when there is nothing to merge */
+  mergeState: MergeState | null
+}
+
+/**
+ * Where an item stands (Forge #298): `ready` = merges cleanly, `conflicts` = merging now would
+ * conflict, `autofix` = a "Fix and re-hand-back" task is queued for Claude Code, `waiting` = auto-merge
+ * stopped and it waits for Matt (the reason in `text`).
+ */
+export type MergeStateKind = 'ready' | 'conflicts' | 'autofix' | 'waiting'
+
+export interface MergeState {
+  kind: MergeStateKind
+  /** "Ready to merge" / "Conflicts in: a.ts, b.ts" / "Auto-fix queued (#312)" / "Waiting for Matt: …" */
+  text: string
+  conflicts: string[]
+  fixTaskId: number | null
 }
 
 export interface ReviewDiff {
@@ -95,7 +112,9 @@ export interface MergePlan {
    * commit, from the base branch's version; null when the repo has no package.json version.
    */
   versionBump: VersionBump | null
-  /** Reasons merging is refused right now (dirty tree, queue busy, …) */
+  /** The separate worktree the merge and its checks run in (Forge #298); the repo folder isn't touched */
+  worktree: string
+  /** Reasons merging is refused right now (another merge running, already merged, …) */
   blockers: string[]
   /** Things to know before confirming (unmerged branches it was built on, …) */
   warnings: string[]
@@ -108,6 +127,8 @@ export interface CommandRun {
   output: string
   /** Not run because an earlier step failed */
   skipped?: boolean
+  /** The second try of a check that failed once (Forge #298) */
+  retry?: boolean
 }
 
 export type MergeOutcome = 'merged' | 'conflict' | 'refused' | 'verify-failed' | 'failed'
@@ -127,6 +148,8 @@ export interface MergeResult {
   runs: CommandRun[]
   /** Follow-up commands from the report, to offer (each only after asking) */
   followUps: string[]
+  /** Checks that failed once and passed when re-run (Forge #298: "flaky check") */
+  flaky: string[]
 }
 
 /** Longest diff the page loads, in characters. */

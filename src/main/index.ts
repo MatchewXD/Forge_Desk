@@ -1227,7 +1227,7 @@ app.whenReady().then(() => {
   calendars = new CalendarService()
   email = new EmailService(db, { credentials: new DpapiCredentialStore() })
   autoMerge = new AutoMergeStore(db, repo)
-  review = new ReviewService(repo, { autoMergeRunning: () => autoMerge.running() })
+  review = new ReviewService(repo, { autoMergeRunning: () => autoMerge.running(), autoMergeLog: () => autoMerge.log() })
   autoMergePipeline = new AutoMergePipeline({ store: autoMerge, review, tasks: repo, dbPath })
   // Only the installed app offers a rebuild; a dev run is the checkout itself.
   updates = new UpdateService({
