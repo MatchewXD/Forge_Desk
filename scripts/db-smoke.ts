@@ -519,8 +519,9 @@ try {
   // 21 (Forge #200) = Watch List hot topics (watch_topics, watch_topic_videos, watch_api_usage.purpose).
   // 22 (Forge #202, its branch's "20") = Health autopilot (integration branch Forge #206).
   // 23 (Forge #209) = Video Stats followed channels (video_channels, video_stats.is_short / source).
+  // 24 (Forge #299) = sync groundwork (uid on synced tables, sync_outbox / sync_state / sync_conflicts).
   {
-    assert.equal(SCHEMA_VERSION, 23)
+    assert.equal(SCHEMA_VERSION, 24)
     const tableExists = (d: DatabaseSync, name: string): boolean =>
       d.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name) !== undefined
     const columnExists = (d: DatabaseSync, table: string, col: string): boolean =>
@@ -631,6 +632,13 @@ try {
           assert.ok(columnExists(d, 'watch_channels', 'removed_at'), `${v.name}: migration 20`)
           assert.ok(tableExists(d, 'health_exercises') && tableExists(d, 'health_measurements'), `${v.name}: migration 22`)
           assert.ok(columnExists(d, 'video_stats', 'is_short') && columnExists(d, 'video_stats', 'source'), `${v.name}: migration 23`)
+          assert.ok(tableExists(d, 'sync_outbox') && columnExists(d, 'tasks', 'uid'), `${v.name}: migration 24`)
+          assert.equal(
+            (d.prepare('SELECT count(*) AS n FROM tasks WHERE uid IS NULL').get() as { n: number }).n +
+              (d.prepare('SELECT count(*) AS n FROM task_notes WHERE uid IS NULL').get() as { n: number }).n,
+            0,
+            `${v.name}: every task and note has a uid`
+          )
           assert.deepEqual(
             (d.prepare('SELECT notes, source, is_short FROM video_stats').all() as { notes: string; source: string; is_short: number | null }[]).map(
               (x) => [x.notes, x.source, x.is_short]

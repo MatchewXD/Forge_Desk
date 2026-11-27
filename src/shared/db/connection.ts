@@ -3,6 +3,7 @@ import { mkdirSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { homedir } from 'node:os'
 import { migrate } from './schema.ts'
+import { installSyncTriggers } from '../sync/triggers.ts'
 
 /**
  * Default database location, shared by the app and the MCP server.
@@ -26,6 +27,9 @@ export function openDatabase(path: string = defaultDbPath()): DatabaseSync {
   db.exec('PRAGMA foreign_keys = ON')
   db.exec('PRAGMA synchronous = NORMAL')
   migrate(db)
+  // Sync groundwork (Forge #299): the sync triggers (plain SQL; re-installed only when the column
+  // map changed). With sync off they only give new rows a uid and record nothing.
+  installSyncTriggers(db)
   return db
 }
 

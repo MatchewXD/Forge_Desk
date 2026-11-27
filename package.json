@@ -1,6 +1,6 @@
 {
   "name": "forge-desk",
-  "version": "0.13.0",
+  "version": "0.14.0",
   "description": "Forge Desk — a personal desktop app for managing projects and tasks.",
   "private": true,
   "main": "./out/main/index.js",
@@ -35,7 +35,8 @@
     "test:update": "node scripts/update-smoke.ts",
     "test:automerge": "node scripts/automerge-smoke.ts",
     "test:launch": "node scripts/launch-smoke.ts",
-    "install:shortcuts": "powershell -NoProfile -ExecutionPolicy Bypass -File tools/shortcuts/install-shortcuts.ps1"
+    "install:shortcuts": "powershell -NoProfile -ExecutionPolicy Bypass -File tools/shortcuts/install-shortcuts.ps1",
+    "test:sync": "node scripts/sync-smoke.ts"
   },
   "devDependencies": {
     "@types/node": "^26.6.6",

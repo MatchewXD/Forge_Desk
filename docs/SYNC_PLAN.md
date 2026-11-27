@@ -104,7 +104,7 @@ SQLite assigns them with AUTOINCREMENT. The phone can't safely invent the next i
 
 ### On each device (SQLite)
 
-New local tables (one migration, "20"):
+New local tables (one migration; built as **migration 24** in Forge #299):
 
 - `sync_outbox` (`id`, `table_name`, `uid`, `op` insert/update/delete, `columns` JSON array of
   changed columns, `hlc`) — written by triggers, emptied after a successful push.
@@ -124,14 +124,18 @@ and completions), which is what we want. Covered by tests.
 **Every writer is covered:** the app, the MCP server and `queue.ts` all write the same file through
 `openDatabase()`, so their changes land in the outbox without any of them knowing about sync.
 
-**Applying pulled changes must not echo them back.** The triggers have
-`WHEN NOT sync_applying()`, a per-connection SQL function registered by `openDatabase()`
-(`DatabaseSync.function()` in Node ≥ 22.13; `create_function` in sqlite-wasm). The sync engine flips
-it on only inside its own apply transaction. (A temp table can't be used: triggers on main tables
-can't see temp tables.)
+**Applying pulled changes must not echo them back.** *As built (Forge #299):* the triggers are plain
+SQL and read `sync_state.enabled` / `sync_state.applying` themselves instead of calling per-connection
+SQL functions. The engine sets `applying = 1` only inside its own write transaction and back to 0
+before it commits, so no other connection ever sees it (SQLite allows one writer at a time). This
+way a connection without any sync code (an older installed Forge Desk, an MCP server started before
+the update, the sqlite3 shell) can still write and is recorded, instead of failing with "no such
+function". Recording is off until sync is switched on, so nothing piles up before Settings › Sync.
 
 **Clock:** each change is stamped with a hybrid logical clock (wall time + counter + device id),
-never behind the last server time the device has seen. That keeps "later edit wins" sane even if the
+never behind the last server time the device has seen. *As built:* the trigger writes the wall-clock
+part (`<ms>.0000.<device id>`, `sync/hlc.ts` text format); the engine makes it a proper HLC at push
+time (ties broken by outbox order, raised past `hlc_last`). That keeps "later edit wins" sane even if the
 phone's clock is a few minutes off.
 
 ### In Supabase (Postgres)
@@ -373,7 +377,7 @@ screen will say so).
 
 Each task: own branch, tests in the repo's style, no network in tests, verification line kept green.
 
-1. **Sync groundwork in SQLite.** Migration 20 (`uid` columns + backfill, `sync_outbox`,
+1. **Sync groundwork in SQLite.** Migration 24 (`uid` columns + backfill, `sync_outbox`,
    `sync_state`, `sync_conflicts`), `src/shared/sync/tables.ts` (column map, local-only list,
    `SYNC_SCHEMA_VERSION`), trigger installer + `sync_applying()` registered in `openDatabase()`, HLC.
    New `npm run test:sync`: outbox contents for app/MCP-style writes, cascades, no echo while

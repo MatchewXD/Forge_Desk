@@ -1,3 +1,4 @@
+import { SYNCED_TABLES, UUID_SQL } from '../sync/tables.ts'
 import type { DatabaseSync } from 'node:sqlite'
 
 /**
@@ -18,6 +19,10 @@ const hasColumn = (db: DatabaseSync, table: string, column: string): boolean =>
 
 // Append-only list of migrations. PRAGMA user_version records how many have run.
 // Never edit a migration once it has shipped — add a new one.
+
+/** Synced tables (sync/tables.ts) that migration 24 gives a uid. */
+const SYNC_UID_TABLES = SYNCED_TABLES.map((t) => t.name)
+
 const MIGRATIONS: (string | Migration)[] = [
   `
   CREATE TABLE tasks (
@@ -712,6 +717,57 @@ const MIGRATIONS: (string | Migration)[] = [
   ALTER TABLE video_stats ADD COLUMN is_short INTEGER;
   ALTER TABLE video_stats ADD COLUMN source TEXT NOT NULL DEFAULT 'manual' CHECK (source IN ('manual','channel'));
   CREATE INDEX idx_video_stats_channel ON video_stats(channel_id);
+  `
+  },
+  // 24: sync groundwork (Forge #299, docs/SYNC_PLAN.md): a uid on every synced table (tables.ts),
+  // backfilled with random UUIDs; the outbox the triggers write to, the single sync_state row and the
+  // conflicts log. The triggers themselves are installed by openDatabase() (sync/triggers.ts). Notes
+  // stay append-only, except the one-time fill of a missing uid. Carries a present() check because
+  // other review branches may be open.
+  {
+    present: (db) => hasTable(db, 'sync_outbox') && hasColumn(db, 'tasks', 'uid'),
+    sql: `
+${SYNC_UID_TABLES.map((t) => `  ALTER TABLE ${t} ADD COLUMN uid TEXT;`).join('\n')}
+  DROP TRIGGER IF EXISTS task_notes_no_update;
+  CREATE TRIGGER task_notes_no_update BEFORE UPDATE ON task_notes
+  WHEN NOT (OLD.uid IS NULL AND NEW.uid IS NOT NULL AND OLD.id IS NEW.id AND OLD.task_id IS NEW.task_id
+            AND OLD.created_at IS NEW.created_at AND OLD.author IS NEW.author AND OLD.text IS NEW.text)
+  BEGIN SELECT RAISE(ABORT, 'Notes are append-only'); END;
+${SYNC_UID_TABLES.map((t) => `  UPDATE ${t} SET uid = ${UUID_SQL} WHERE uid IS NULL;\n  CREATE UNIQUE INDEX idx_${t}_uid ON ${t}(uid);`).join('\n')}
+  CREATE TABLE sync_outbox (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    table_name  TEXT NOT NULL,
+    uid         TEXT NOT NULL,
+    op          TEXT NOT NULL CHECK (op IN ('insert','update','delete')),
+    columns     TEXT,
+    hlc         TEXT NOT NULL,
+    created_at  TEXT NOT NULL
+  );
+  CREATE TABLE sync_state (
+    id                     INTEGER PRIMARY KEY CHECK (id = 1),
+    enabled                INTEGER NOT NULL DEFAULT 0,
+    applying               INTEGER NOT NULL DEFAULT 0,
+    device_id              TEXT NOT NULL,
+    last_pull_seq          INTEGER NOT NULL DEFAULT 0,
+    hlc_last               TEXT,
+    lease_holder           TEXT,
+    lease_until            TEXT,
+    last_push_at           TEXT,
+    last_pull_at           TEXT,
+    last_error             TEXT,
+    server_schema_version  INTEGER,
+    triggers_version       TEXT
+  );
+  INSERT INTO sync_state (id, device_id) VALUES (1, ${UUID_SQL});
+  CREATE TABLE sync_conflicts (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    at          TEXT NOT NULL,
+    table_name  TEXT NOT NULL,
+    uid         TEXT NOT NULL,
+    kind        TEXT NOT NULL,
+    lost        TEXT,
+    note        TEXT
+  );
   `
   }
 ]
