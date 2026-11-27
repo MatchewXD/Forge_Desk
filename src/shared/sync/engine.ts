@@ -327,7 +327,13 @@ export class SyncEngine {
       since = page.next_seq
       if (!page.more) break
     }
-    if (!rows.length) return 0
+    if (!rows.length) {
+      // Nothing new, but rows that failed before may apply now.
+      const before = result.pulled
+      const upTo = (this.db.prepare('SELECT coalesce(max(id), 0) AS n FROM sync_conflicts').get() as { n: number }).n
+      withSyncApplying(this.db, () => this.retryFailed(new Map(), upTo, result))
+      return result.pulled - before
+    }
     // Fields changed here after the push (still in the outbox) win or lose at the server next round.
     const pending = new Map<string, Set<string>>()
     for (const e of this.db.prepare('SELECT uid, op, columns FROM sync_outbox').all() as { uid: string; op: string; columns: string | null }[]) {
@@ -343,10 +349,15 @@ export class SyncEngine {
       const tb = SYNCED_TABLES.findIndex((t) => t.name === b.table)
       if (ta !== tb) return ta - tb
       if (a.table === 'tasks') return LEVELS.indexOf(String(a.row.level)) - LEVELS.indexOf(String(b.row.level)) || a.seq - b.seq
+      // Stopped timers before running ones: a running entry never meets a local one that the server
+      // already stopped (one running timer, enforced by a unique index here).
+      if (a.table === 'time_entries') return Number(a.row.ended_at == null) - Number(b.row.ended_at == null) || a.seq - b.seq
       return a.seq - b.seq
     })
     let last = this.clockLast()
     const device = this.state().device_id
+    // Failures logged before this pull are retried after it (not the ones this pull logs).
+    const earlier = (this.db.prepare('SELECT coalesce(max(id), 0) AS n FROM sync_conflicts').get() as { n: number }).n
     withSyncApplying(this.db, () => {
       // Deletes children-first, so a cascade never runs into a row that is applied later.
       for (const r of [...ordered].reverse()) {
@@ -368,6 +379,7 @@ export class SyncEngine {
           result.conflicts++
         }
       }
+      this.retryFailed(latest, earlier, result)
       for (const r of ordered) {
         for (const v of Object.values((r.row.field_clocks ?? {}) as Record<string, string>)) {
           const h = typeof v === 'string' ? parseHlc(v) : null
@@ -377,6 +389,39 @@ export class SyncEngine {
       this.setState({ last_pull_seq: since, ...(last ? { hlc_last: formatHlc(last) } : {}) })
     })
     return ordered.length
+  }
+
+  /**
+   * Rows that failed to apply earlier (logged as `apply-failed`, not resolved) are retried after each
+   * pull, since last_pull_seq has moved past them: resolved when they apply now, or when this pull
+   * brought a newer version of the same row (applied above).
+   */
+  private retryFailed(latest: Map<string, PulledRow>, upTo: number, result: SyncRunResult): void {
+    const failed = this.db
+      .prepare("SELECT id, table_name, uid, lost FROM sync_conflicts WHERE kind = 'apply-failed' AND resolved_at IS NULL AND id <= ? ORDER BY id")
+      .all(upTo) as { id: number; table_name: string; uid: string; lost: string }[]
+    const resolve = this.db.prepare('UPDATE sync_conflicts SET resolved_at = ? WHERE id = ?')
+    const now = this.o.now().toISOString()
+    const seen = new Set<string>()
+    for (const f of failed) {
+      const key = `${f.table_name}:${f.uid}`
+      const t = syncTable(f.table_name)
+      if (!t || latest.has(key) || seen.has(key)) {
+        resolve.run(now, f.id) // superseded by a newer version (applied above, or logged again)
+        continue
+      }
+      seen.add(key)
+      this.db.exec('SAVEPOINT sync_retry')
+      try {
+        this.applyRow(t, JSON.parse(f.lost) as Row, new Set())
+        this.db.exec('RELEASE sync_retry')
+        resolve.run(now, f.id)
+        result.pulled++
+      } catch {
+        this.db.exec('ROLLBACK TO sync_retry')
+        this.db.exec('RELEASE sync_retry')
+      }
+    }
   }
 
   /** Apply one server row (server column names) locally. Writes are not recorded (applying). */
@@ -408,9 +453,10 @@ export class SyncEngine {
     const insertCols = ['uid', ...cols]
     const params: unknown[] = [uid, ...cols.map((c) => vals[c])]
     // Tasks keep their #number as the local id where it is free (always on the PC, which assigned it).
+    let numberTaken = false
     if (t.name === 'tasks' && typeof row.number === 'number') {
-      const taken = this.db.prepare('SELECT 1 FROM tasks WHERE id = ?').get(row.number)
-      if (!taken) {
+      numberTaken = Boolean(this.db.prepare('SELECT 1 FROM tasks WHERE id = ?').get(row.number))
+      if (!numberTaken) {
         insertCols.push('id')
         params.push(row.number)
       }
@@ -418,14 +464,23 @@ export class SyncEngine {
     try {
       this.db.prepare(`INSERT INTO ${t.name} (${insertCols.join(', ')}) VALUES (${insertCols.map(() => '?').join(', ')})`).run(...(params as never[]))
     } catch (err) {
-      // Same natural key here already (e.g. the seeded work types): adopt the server's row.
+      // Same natural key here already (e.g. the seeded work types): adopt the server's row. Never on
+      // an empty key (time entries without a Clockify import key): that would match any of them.
       if (!t.natural || !/UNIQUE|PRIMARY KEY/i.test((err as Error).message)) throw err
+      if (t.natural.some((k) => vals[k] == null)) throw err
       const where = t.natural.map((k) => `${k} IS ?`).join(' AND ')
       const local = this.db.prepare(`SELECT rowid AS id FROM ${t.name} WHERE ${where}`).get(...t.natural.map((k) => vals[k] as never)) as { id: number } | undefined
       if (!local) throw err
       this.db
         .prepare(`UPDATE ${t.name} SET uid = ?${cols.length ? `, ${cols.map((c) => `${c} = ?`).join(', ')}` : ''} WHERE rowid = ?`)
         .run(uid, ...cols.map((c) => vals[c] as never), local.id)
+      return
+    }
+    if (numberTaken) {
+      // Another item here already has that #number (e.g. the PC's database was restored from an old
+      // copy): the PC gives this one a new number; elsewhere it keeps its own id.
+      this.conflict('tasks', uid, 'number-taken', { number: row.number }, `#${row.number} is another item here`)
+      if (this.o.numberAuthority) this.unnumbered.push(uid)
     }
   }
 
@@ -487,6 +542,9 @@ export class SyncEngine {
    * and pull from the start again. Rows go parents first. Returns how many were queued.
    */
   uploadAll(): number {
+    if (!this.o.numberAuthority) {
+      throw new Error('Only the PC uploads everything; another device pulls the board instead.')
+    }
     const now = this.o.now().getTime()
     const device = this.state().device_id
     const stamp = `${String(now).padStart(13, '0')}.0000.${device}`

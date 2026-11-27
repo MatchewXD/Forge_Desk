@@ -521,8 +521,9 @@ try {
   // 23 (Forge #209) = Video Stats followed channels (video_channels, video_stats.is_short / source).
   // 24 (Forge #299) = sync groundwork (uid on synced tables, sync_outbox / sync_state / sync_conflicts).
   // 25 (Forge #301) = notes may move with their item while the sync engine applies pulled changes.
+  // 26 (Forge #301) = sync_conflicts.resolved_at (failed rows are retried).
   {
-    assert.equal(SCHEMA_VERSION, 25)
+    assert.equal(SCHEMA_VERSION, 26)
     const tableExists = (d: DatabaseSync, name: string): boolean =>
       d.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name) !== undefined
     const columnExists = (d: DatabaseSync, table: string, col: string): boolean =>

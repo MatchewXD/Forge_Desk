@@ -39,6 +39,8 @@ export interface SyncConflict {
   /** The change that lost (JSON) */
   lost: unknown
   note: string | null
+  /** Set when it no longer needs attention (a failed row applied on a later sync) */
+  resolvedAt: string | null
 }
 
 interface StateRow {
@@ -113,6 +115,7 @@ export function listConflicts(db: DatabaseSync): SyncConflict[] {
     kind: string
     lost: string | null
     note: string | null
+    resolved_at: string | null
   }[]
   return rows.map((r) => ({
     id: r.id,
@@ -121,6 +124,7 @@ export function listConflicts(db: DatabaseSync): SyncConflict[] {
     uid: r.uid,
     kind: r.kind,
     lost: r.lost ? JSON.parse(r.lost) : null,
-    note: r.note
+    note: r.note,
+    resolvedAt: r.resolved_at
   }))
 }

@@ -127,9 +127,7 @@ try {
     assert.ok(onPc.id < 1_000_000_000)
     const serverRow = (await server.pg.query<{ number: number }>('select number from public.tasks where uid = $1', [onPc.uid])).rows[0]
     assert.equal(Number(serverRow.number), onPc.id)
-    const rr = await phone.engine.sync()
-    if (rr.status !== 'ok') console.log(rr, listConflicts(phone.db), phone.db.prepare('PRAGMA foreign_key_check').all())
-    assert.equal(rr.status, 'ok')
+    await ok(phone.engine)
     const onPhone = byTitle(phone.db, 'Made on the phone')!
     assert.equal(onPhone.id, onPc.id, 'same #number on both devices')
     assert.deepEqual(phone.tasks.listNotes(onPhone.id).map((n) => n.text), ['Phone note'], 'its note moved with it')
@@ -218,6 +216,63 @@ try {
     assert.equal(pc.tasks.getTask(task.id)!.priority, 'urgent')
     assert.equal(getSyncState(phone.db).lastError, null)
     assert.equal(getSyncState(phone.db).leaseHolder, null, 'the lease is released')
+  })
+
+  await test('time entries without an import key are never "adopted" by each other (review fix)', async () => {
+    for (const d of [pc, phone]) d.time.stopTimer()
+    await ok(pc.engine)
+    await ok(phone.engine)
+    await ok(pc.engine)
+    // Both devices start a timer (no Clockify keys, import_key NULL) before hearing of the other's.
+    pc.time.start({ taskId: task.id, note: 'PC work' }, new Date('2026-11-28T08:00:00Z'))
+    phone.time.start({ taskId: milestone.id, note: 'Phone work' }, new Date('2026-11-28T08:20:00Z'))
+    await ok(phone.engine)
+    await ok(pc.engine) // the server stopped the PC's entry; the PC pulls both
+    await ok(phone.engine)
+    for (const d of [pc, phone]) {
+      const rows = d.db
+        .prepare("SELECT note, started_at, ended_at FROM time_entries WHERE started_at >= '2026-11-28' ORDER BY started_at")
+        .all() as { note: string; started_at: string; ended_at: string | null }[]
+      assert.deepEqual(
+        rows.map((r) => [r.note, r.started_at, r.ended_at]),
+        [
+          ['PC work', '2026-11-28T08:00:00.000Z', '2026-11-28T08:20:00.000Z'],
+          ['Phone work', '2026-11-28T08:20:00.000Z', null]
+        ],
+        'both entries kept, nothing overwritten'
+      )
+    }
+  })
+
+  await test('a row that fails to apply is logged, retried on the next sync and resolved', async () => {
+    phone.db.exec("CREATE TRIGGER block_countdowns BEFORE INSERT ON countdowns BEGIN SELECT RAISE(ABORT, 'temporarily broken'); END")
+    pc.db.prepare("INSERT INTO countdowns (title, root_id, created_at, updated_at) VALUES ('Go Public', ?, 'x', 'x')").run(project.id)
+    await ok(pc.engine)
+    const r = await ok(phone.engine)
+    assert.ok(r.conflicts >= 1)
+    const failed = listConflicts(phone.db).find((c) => c.kind === 'apply-failed' && c.table === 'countdowns')!
+    assert.equal(failed.resolvedAt, null)
+    assert.equal((phone.db.prepare('SELECT count(*) AS n FROM countdowns').get() as { n: number }).n, 0)
+    phone.db.exec('DROP TRIGGER block_countdowns')
+    await ok(phone.engine) // nothing new on the server, but the failed row is retried
+    assert.equal((phone.db.prepare('SELECT title FROM countdowns').get() as { title: string }).title, 'Go Public')
+    assert.ok(listConflicts(phone.db).find((c) => c.id === failed.id)!.resolvedAt)
+  })
+
+  await test('only the PC uploads everything; a #number already taken on the PC gets a new number', async () => {
+    assert.throws(() => phone.engine.uploadAll(), /Only the PC/)
+    // The server says #9999 for an item the PC doesn't have yet, but the PC's #9999 is another item.
+    const local = pc.tasks.createTask({ parentId: milestone.id, title: 'PC item' })
+    pc.db.exec(`UPDATE tasks SET id = 9999 WHERE id = ${local.id}`)
+    phone.tasks.createTask({ parentId: milestone.id, title: 'Claims 9999' })
+    await ok(phone.engine)
+    await server.pg.query("update public.tasks set number = 9999 where title = 'Claims 9999'")
+    await ok(pc.engine)
+    const there = byTitle(pc.db, 'Claims 9999')!
+    assert.notEqual(there.id, 9999)
+    assert.ok(listConflicts(pc.db).some((c) => c.kind === 'number-taken'))
+    const n = (await server.pg.query<{ number: number }>("select number from public.tasks where title = 'Claims 9999'")).rows[0]
+    assert.equal(Number(n.number), there.id, 'the PC pushed the new number')
   })
 
   console.log(`sync-engine-smoke: ${passed} passed`)

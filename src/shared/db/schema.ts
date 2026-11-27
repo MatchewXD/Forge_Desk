@@ -787,6 +787,14 @@ ${SYNC_UID_TABLES.map((t) => `  UPDATE ${t} SET uid = ${UUID_SQL} WHERE uid IS N
             AND OLD.author IS NEW.author AND OLD.text IS NEW.text)
   BEGIN SELECT RAISE(ABORT, 'Notes are append-only'); END;
   `
+  },
+  // 26: sync conflicts can be resolved (Forge #301): a row that failed to apply is retried on later
+  // syncs and marked resolved once it applies or a newer version replaces it.
+  {
+    present: (db) => hasColumn(db, 'sync_conflicts', 'resolved_at'),
+    sql: `
+  ALTER TABLE sync_conflicts ADD COLUMN resolved_at TEXT;
+  `
   }
 ]
 
