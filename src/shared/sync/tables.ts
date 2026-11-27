@@ -26,13 +26,19 @@ export interface SyncTable {
   localOnly: string[]
   /** Rows are never updated (notes, completion log): the server enforces it too. */
   appendOnly?: boolean
+  /**
+   * The table's own unique key on a device (besides uid). Two devices can each have a row with the
+   * same key (e.g. the seeded work types): the sync engine then adopts the server's row by re-keying
+   * the local one to the server's uid instead of failing on the UNIQUE constraint.
+   */
+  natural?: string[]
 }
 
 const col = (name: string, ref?: string, as?: string): SyncColumn => (ref ? { name, ref, as } : { name })
 
 /** Parents before children: the order changes are pushed and applied in. */
 export const SYNCED_TABLES: readonly SyncTable[] = [
-  { name: 'work_types', key: ['rowid'], columns: ['name', 'color', 'sort_order', 'created_at'].map((c) => col(c)), localOnly: ['id'] },
+  { name: 'work_types', key: ['rowid'], columns: ['name', 'color', 'sort_order', 'created_at'].map((c) => col(c)), localOnly: ['id'], natural: ['name'] },
   {
     name: 'tasks',
     key: ['rowid'],
@@ -65,7 +71,8 @@ export const SYNCED_TABLES: readonly SyncTable[] = [
     name: 'time_categories',
     key: ['rowid'],
     columns: [col('client'), col('name'), col('task_id', 'tasks', 'task_uid'), col('source'), col('created_at')],
-    localOnly: ['id']
+    localOnly: ['id'],
+    natural: ['client', 'name']
   },
   {
     name: 'time_entries',
@@ -77,9 +84,10 @@ export const SYNCED_TABLES: readonly SyncTable[] = [
       col('category_id', 'time_categories', 'category_uid'),
       ...['tags', 'billable', 'import_project', 'import_client', 'import_task', 'import_key', 'created_at', 'updated_at'].map((c) => col(c))
     ],
-    localOnly: ['id']
+    localOnly: ['id'],
+    natural: ['import_key']
   },
-  { name: 'up_next', key: ['rowid'], columns: [col('task_id', 'tasks', 'task_uid'), col('position'), col('added_at')], localOnly: [] },
+  { name: 'up_next', key: ['rowid'], columns: [col('task_id', 'tasks', 'task_uid'), col('position'), col('added_at')], localOnly: [], natural: ['task_id'] },
   {
     name: 'countdowns',
     key: ['rowid'],
@@ -103,7 +111,7 @@ export const SYNCED_TABLES: readonly SyncTable[] = [
     localOnly: ['id']
   },
   // WITHOUT ROWID: identified by (idea_id, tag).
-  { name: 'idea_tags', key: ['idea_id', 'tag'], columns: [col('idea_id', 'ideas', 'idea_uid'), col('tag')], localOnly: [] }
+  { name: 'idea_tags', key: ['idea_id', 'tag'], columns: [col('idea_id', 'ideas', 'idea_uid'), col('tag')], localOnly: [], natural: ['idea_id', 'tag'] }
 ]
 
 /**

@@ -36,7 +36,7 @@
     "test:automerge": "node scripts/automerge-smoke.ts",
     "test:launch": "node scripts/launch-smoke.ts",
     "install:shortcuts": "powershell -NoProfile -ExecutionPolicy Bypass -File tools/shortcuts/install-shortcuts.ps1",
-    "test:sync": "node scripts/sync-smoke.ts",
+    "test:sync": "node scripts/sync-smoke.ts && node scripts/sync-engine-smoke.ts",
     "test:supabase": "node scripts/supabase-smoke.ts"
   },
   "devDependencies": {
