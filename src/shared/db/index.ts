@@ -6,6 +6,16 @@ export { openDatabase, defaultDbPath, dataVersion } from './connection.ts'
 export * from './recap.ts'
 export { SCHEMA_VERSION } from './schema.ts'
 export {
+  takeDailySnapshot,
+  listDailyBackups,
+  dailyBackupPath,
+  backupsDir,
+  DAILY_BACKUPS_KEPT,
+  DAILY_BACKUP_RE,
+  type BackupFile,
+  type SnapshotResult
+} from './backups.ts'
+export {
   TaskRepository,
   TaskError,
   normalizeRepoPath,

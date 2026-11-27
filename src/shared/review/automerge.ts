@@ -14,6 +14,7 @@ import { dirname, join, resolve } from 'node:path'
 import { TaskError, normalizeRepoPath, type TaskRepository } from '../db/repository.ts'
 import type { Note, Task } from '../db/model.ts'
 import { toLocalDateString } from '../db/dates.ts'
+import { DAILY_BACKUP_RE } from '../db/backups.ts'
 import { DEFAULT_CHECKOUT } from '../update/service.ts'
 import { bumpRepoVersion, packageVersion, withVersion } from '../update/package-version.ts'
 import type { ReviewService } from './service.ts'
@@ -358,7 +359,9 @@ const RESTORE_MARKER = 'restore-pending.json'
 export function requestRestore(dbPath: string, backupPath: string): void {
   const dir = resolve(backupDirFor(dbPath))
   const file = resolve(backupPath)
-  if (dirname(file).toLowerCase() !== dir.toLowerCase() || !BACKUP_RE.test(file.slice(dir.length + 1))) {
+  const name = file.slice(dir.length + 1)
+  // An auto-merge backup or a daily snapshot (Forge #309).
+  if (dirname(file).toLowerCase() !== dir.toLowerCase() || !(BACKUP_RE.test(name) || DAILY_BACKUP_RE.test(name))) {
     throw new TaskError('Only a backup from Forge Desk’s backups folder can be restored')
   }
   if (!existsSync(file)) throw new TaskError(`The backup ${file} doesn’t exist any more`)
