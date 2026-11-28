@@ -6618,3 +6618,15 @@ a.brief-line-link:hover {
 .policy-table { border-collapse: collapse; margin-top: 10px; }
 .policy-table td { padding: 4px 12px 4px 0; vertical-align: middle; }
 .error-text { color: var(--danger); }
+
+/* Merge queue (Forge #325) */
+.merge-queue-badge { width: 100%; text-align: left; cursor: pointer; font: inherit; background: transparent; margin-top: 4px; }
+.merge-queue-panel { margin-bottom: 16px; }
+.merge-queue-list { list-style: none; margin: 6px 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
+.merge-queue-line { display: flex; flex-wrap: wrap; gap: 8px; align-items: baseline; }
+.merge-queue-line .merge-queue-label { color: var(--text-2); }
+.merge-queue-line.status-running .merge-queue-label { color: var(--accent); }
+.merge-queue-line.status-stopped .merge-queue-label { color: var(--warning); }
+.merge-queue-line.status-merged .merge-queue-label { color: var(--success); }
+.merge-queue-state { display: flex; gap: 12px; align-items: baseline; }
+.merge-queue-cancel { margin-left: auto; }

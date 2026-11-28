@@ -18,6 +18,8 @@ import { DAILY_BACKUP_RE } from '../db/backups.ts'
 import { DEFAULT_CHECKOUT } from '../update/service.ts'
 import { bumpRepoVersion, packageVersion, withVersion } from '../update/package-version.ts'
 import type { ReviewService } from './service.ts'
+import type { MergeQueue } from './merge-queue.ts'
+import type { MergeResult } from './model.ts'
 import type { ReviewItem } from './model.ts'
 import { advanceBranch, baseBranch, conflictedFiles, containedBranches, diffText, git, gitOut, isAncestor, prepareMergeWorktree, runCommand } from './git.ts'
 import {
@@ -467,6 +469,8 @@ export interface AutoMergePipelineOptions {
   /** Progress lines (the queue writes them to its log file) */
   log?: (line: string) => void
   now?: () => Date
+  /** The merge queue (Forge #325): the merge step waits for its turn behind the Review page's merges */
+  mergeQueue?: MergeQueue | null
 }
 
 export type AutoMergeRunResult =
@@ -474,7 +478,11 @@ export type AutoMergeRunResult =
   | { outcome: 'merged' | 'manual'; taskId: number; entry: AutoMergeEntry }
 
 export class AutoMergePipeline {
-  private readonly o: Required<Omit<AutoMergePipelineOptions, 'dbPath' | 'backupDir'>> & { dbPath: string | null; backupDir: string | null }
+  private readonly o: Required<Omit<AutoMergePipelineOptions, 'dbPath' | 'backupDir' | 'mergeQueue'>> & {
+    dbPath: string | null
+    backupDir: string | null
+    mergeQueue: MergeQueue | null
+  }
 
   constructor(opts: AutoMergePipelineOptions) {
     const dbPath = opts.dbPath && opts.dbPath !== ':memory:' ? opts.dbPath : null
@@ -488,7 +496,30 @@ export class AutoMergePipeline {
       forgeDeskRepo: opts.forgeDeskRepo ?? (process.env.FORGE_DESK_CHECKOUT || DEFAULT_CHECKOUT),
       distCommand: opts.distCommand ?? 'npm run dist',
       log: opts.log ?? (() => undefined),
-      now: opts.now ?? (() => new Date())
+      now: opts.now ?? (() => new Date()),
+      mergeQueue: opts.mergeQueue ?? null
+    }
+  }
+
+  /**
+   * The merge step, through the merge queue when there is one (Forge #325): wait for this repo's
+   * earlier merges (running Review-page merges ahead of it right here), merge, record the result.
+   */
+  private async queuedMerge(taskId: number, tip: string, log: (line: string) => void): Promise<MergeResult> {
+    const q = this.o.mergeQueue
+    if (!q) return this.o.review.merge(taskId, tip, { auto: true })
+    let entry: { id: number } | null = null
+    try {
+      if (q.active(this.o.review.item(taskId).repoPath ?? '').length) log('merge: waiting for its turn in the merge queue')
+      entry = await q.acquire(taskId, tip)
+      const id = entry.id
+      const m = await this.o.review.merge(taskId, tip, { auto: true, queued: true, onProgress: (step) => q.progress(id, step) })
+      q.done(id, m)
+      return m
+    } catch (err) {
+      const message = `the merge queue: ${(err as Error).message}`
+      if (entry) q.done(entry.id, null, message)
+      return { taskId, outcome: 'failed', message, baseBranch: null, branch: null, mergeCommit: null, version: null, conflicts: [], runs: [], followUps: [], flaky: [] }
     }
   }
 
@@ -685,7 +716,7 @@ export class AutoMergePipeline {
 
     // b + e. Merge (--no-ff + minor version bump), then every verification command on the merged main.
     log('merge: starting (verification commands run after it)')
-    const m = await review.merge(taskId, status.tip ?? '', { auto: true })
+    const m = await this.queuedMerge(taskId, status.tip ?? '', log)
     log(`merge: ${m.outcome} ${m.message}`)
     if (m.outcome === 'conflict') {
       return fallback([

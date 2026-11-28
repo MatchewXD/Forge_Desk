@@ -40,6 +40,8 @@ export function UpdateBanner(): React.JSX.Element | null {
 
   const building = running || Boolean(status?.building)
   if (!status?.enabled || !status.available || !status.checkoutVersion) return null
+  // Forge #325: never offer a rebuild in the middle of the merge queue; it shows once the queue is empty.
+  if ((status.mergesPending ?? 0) > 0 && !building && !log) return null
   if (dismissed === status.checkoutVersion && !building && !log) return null
 
   const rebuild = async (): Promise<void> => {

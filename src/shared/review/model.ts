@@ -154,3 +154,59 @@ export interface MergeResult {
 
 /** Longest diff the page loads, in characters. */
 export const REVIEW_DIFF_MAX_CHARS = 400_000
+
+// ---------- merge queue (Forge #325) ----------
+
+export type MergeQueueSource = 'manual' | 'auto'
+export type MergeQueueStatus = 'queued' | 'running' | 'merged' | 'stopped' | 'cancelled'
+
+/**
+ * One merge in the queue (app_settings `mergeQueue`): one at a time per repo, in click order; different
+ * repos run in parallel. Manual entries (Review page clicks) are run by whichever process gets to
+ * them first (the app, or an auto-merge pipeline waiting behind them); an auto entry is run by its own
+ * pipeline process (`ownerPid`).
+ */
+export interface MergeQueueEntry {
+  id: number
+  taskId: number
+  taskTitle: string
+  repoPath: string
+  /** The branch tip Matt confirmed (the merge refuses if it moved) */
+  tip: string
+  source: MergeQueueSource
+  status: MergeQueueStatus
+  addedAt: string
+  startedAt: string | null
+  finishedAt: string | null
+  /** Process running it (running) or waiting for its turn (an auto entry) */
+  ownerPid: number | null
+  /** What it is doing now ("merging", "running npm run test:db", …) */
+  step: string | null
+  /** Result line (merged / stopped / cancelled) */
+  message: string | null
+  /** The merge result (runs trimmed), for the result dialog */
+  result: MergeResult | null
+}
+
+export interface MergeQueueView {
+  entries: MergeQueueEntry[]
+  /** queued + running */
+  active: number
+}
+
+/** "Queued (2nd)", "Merging… (running checks)", "Merged ✓", "Stopped: …" for a card / list line. */
+export function mergeQueueLabel(e: MergeQueueEntry, all: MergeQueueEntry[]): string {
+  if (e.status === 'running') return `Merging… (${e.step ?? 'starting'})`
+  if (e.status === 'merged') return 'Merged ✓'
+  if (e.status === 'cancelled') return 'Cancelled'
+  if (e.status === 'stopped') return `Stopped: ${e.message ?? 'see the task'}`
+  const ahead = all.filter((x) => (x.status === 'queued' || x.status === 'running') && x.id < e.id && sameRepo(x.repoPath, e.repoPath)).length
+  const n = ahead + 1
+  const ord = n === 1 ? '1st' : n === 2 ? '2nd' : n === 3 ? '3rd' : `${n}th`
+  return `Queued (${ord})`
+}
+
+function sameRepo(a: string, b: string): boolean {
+  const n = (p: string): string => p.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+  return n(a) === n(b)
+}

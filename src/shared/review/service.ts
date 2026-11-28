@@ -48,6 +48,11 @@ export interface MergeOptions {
   /** The auto-merge pipeline: it *is* the work queue, so the queue-busy check is skipped, the note says
    * "auto-merge", and the task is left in Review (the pipeline completes it after its own steps). */
   auto?: boolean
+  /** Run from the merge queue (Forge #325): the queue keeps merges in a repo one at a time, so a
+   * pipeline busy in this repo (reviewing, waiting its turn) doesn't refuse the merge. */
+  queued?: boolean
+  /** Called with what the merge is doing now ("merging", "running <check>", …) */
+  onProgress?: (step: string) => void
 }
 
 export interface ReviewServiceOptions {
@@ -240,7 +245,7 @@ export class ReviewService {
       else if (s.ahead === 0) blockers.push(`${branch} has no commits that aren’t on ${base}.`)
       // The repo folder's own state (a task branch, uncommitted changes, the queue working there)
       // doesn't block anything: the merge runs in its own worktree (Forge #298).
-      const pipeline = opts.auto ? null : this.autoMergeRunning(repoPath)
+      const pipeline = opts.auto || opts.queued ? null : this.autoMergeRunning(repoPath)
       if (pipeline && normalizeRepoPath(pipeline.repoPath) === normalizeRepoPath(repoPath)) {
         blockers.push(`Not now: auto-merge is working on #${pipeline.taskId} in this repo; wait until it finishes.`)
       }
@@ -345,6 +350,8 @@ export class ReviewService {
         runs.push({ command: showGit(wt, args), ok: r.ok, exitCode: r.code, output: `${r.stdout}${r.stderr}`.trim() })
         return r.ok
       }
+      const progress = opts.onProgress ?? (() => undefined)
+      progress('merging')
       const merged = step(['merge', '--no-ff', '--no-edit', '-m', this.mergeMessage(item.task, plan.branch), plan.branch])
       if (!merged) {
         const conflicts = conflictedFiles(wt)
@@ -376,10 +383,12 @@ export class ReviewService {
           runs.push({ command, ok: false, exitCode: null, output: '', skipped: true })
           continue
         }
+        progress(`running ${command}`)
         const first = await runCommand(command, wt)
         runs.push(first)
         if (first.ok) continue
         // Re-run a failing check once: passing the second time = flaky, not broken (Forge #298).
+        progress(`re-running ${command}`)
         const again: CommandRun = { ...(await runCommand(command, wt)), retry: true }
         runs.push(again)
         if (again.ok) flaky.push(command)

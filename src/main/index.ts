@@ -113,6 +113,7 @@ import {
 } from '../shared/money/index.ts'
 import {
   AutoMergePipeline,
+  MergeQueue,
   AutoMergeStore,
   ReviewService,
   applyPendingRestore,
@@ -173,6 +174,8 @@ let autoMergePipeline: AutoMergePipeline
 let brief: BriefService
 /** Phone alerts (Forge #315): ntfy push when work gets stuck; server + topic in Credential Manager only. */
 let alerts: AlertService
+/** The merge queue (Forge #325): Review-page merges run in the background, one at a time per repo. */
+let mergeQueue: MergeQueue
 let updates: UpdateService
 let lastUpdate: UpdateStatus | null = null
 let summarizer: WatchSummarizer
@@ -465,6 +468,22 @@ async function refreshFoodFromUsda(foodId: number, fdcId?: number): Promise<unkn
  * Gentle desktop notifications (Forge #202): "Eat now" at each meal time (he forgets to eat during long
  * flow stretches), and the next morning's workout the evening before. Each fires once.
  */
+// ---- Merge queue (Forge #325): start each repo's next Review-page merge in the background ----
+function pumpMergeQueue(): void {
+  try {
+    for (const run of mergeQueue.pump()) void run.catch(() => undefined)
+  } catch {
+    // the next pump tries again
+  }
+}
+
+function scheduleMergeQueue(): void {
+  // A merge that was mid-run when the app closed is checked first, then the rest resume.
+  mergeQueue.recover()
+  pumpMergeQueue()
+  setInterval(pumpMergeQueue, 5_000)
+}
+
 // ---- Phone alerts (Forge #315): scan the board and send what's new every 30 s ----
 function schedulePhoneAlerts(): void {
   let busy = false
@@ -532,7 +551,8 @@ function scheduleDailyBackups(dbPath: string): void {
 
 // ---- "A newer Forge Desk is ready" (Forge #175): installed version vs the checkout's base branch ----
 function checkForUpdate(): UpdateStatus {
-  lastUpdate = updates.status()
+  // Forge #325: the banner waits while merges are queued / running in the checkout's repo.
+  lastUpdate = { ...updates.status(), mergesPending: mergeQueue ? mergeQueue.active(updates.status().checkoutPath).length : 0 }
   mainWindow?.webContents.send(CHANNELS.updateChanged, lastUpdate)
   return lastUpdate
 }
@@ -907,12 +927,14 @@ function registerIpc(dbPath: string): void {
   handle(CHANNELS.reviewStatus, (id: number) => review.status(id))
   handle(CHANNELS.reviewDiff, (id: number) => review.diff(id))
   handle(CHANNELS.reviewPlan, (id: number) => review.planMerge(id))
-  handle(CHANNELS.reviewMerge, async (id: number, tip: string) => {
-    const result = await review.merge(id, tip)
-    // A merge bumps the version, so the "newer Forge Desk" banner may apply now.
-    if (result.mergeCommit) checkForUpdate()
-    return changed(result)
+  // Forge #325: Merge only queues it and returns; the queue runs merges in the background.
+  handle(CHANNELS.reviewMerge, (id: number, tip: string) => {
+    const entry = mergeQueue.enqueue(id, tip)
+    pumpMergeQueue()
+    return entry
   })
+  handle(CHANNELS.mergeQueueGet, () => mergeQueue.view())
+  handle(CHANNELS.mergeQueueCancel, (entryId: number) => mergeQueue.cancel(entryId))
   handle(CHANNELS.updateStatus, () => lastUpdate ?? checkForUpdate())
   handle(CHANNELS.updateCheck, () => checkForUpdate())
   handle(CHANNELS.updateRebuild, () => rebuildAndInstall())
@@ -1277,6 +1299,19 @@ app.whenReady().then(() => {
   autoMerge = new AutoMergeStore(db, repo)
   review = new ReviewService(repo, { autoMergeRunning: (repoPath) => autoMerge.runningIn(repoPath), autoMergeLog: () => autoMerge.log() })
   autoMergePipeline = new AutoMergePipeline({ store: autoMerge, review, tasks: repo, dbPath })
+  mergeQueue = new MergeQueue({
+    db,
+    tasks: repo,
+    review,
+    onChange: () => {
+      mainWindow?.webContents.send(CHANNELS.mergeQueueChanged)
+      mainWindow?.webContents.send(CHANNELS.dbChanged)
+    },
+    // A merge bumps the version: once the queue is empty, the "newer Forge Desk" banner may apply.
+    onFinished: () => {
+      if (mergeQueue.active().length === 0) checkForUpdate()
+    }
+  })
   alerts = new AlertService({
     db,
     tasks: repo,
@@ -1357,6 +1392,7 @@ app.whenReady().then(() => {
     scheduleHealthReminders()
     scheduleDailyBackups(dbPath)
     schedulePhoneAlerts()
+    scheduleMergeQueue()
   }
 
   app.on('activate', () => {
