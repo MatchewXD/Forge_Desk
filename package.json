@@ -25,6 +25,7 @@
     "test:email": "node scripts/email-smoke.ts",
     "test:money": "node scripts/money-smoke.ts && node scripts/subscriptions-smoke.ts",
     "test:brief": "node scripts/brief-smoke.ts",
+    "test:alerts": "node scripts/alerts-smoke.ts",
     "dist": "npm run build && electron-builder --win",
     "install:next-task": "node scripts/install-commands.ts",
     "queue": "node scripts/queue.ts",

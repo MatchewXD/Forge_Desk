@@ -641,7 +641,10 @@ export class AutoMergePipeline {
         'claude-code'
       )
       if (fix?.task) this.afterAutoFixQueued(task, fix.task, fix.round)
-      const entry = store.addEntry({ ...base, outcome: 'manual', reasons: why, autoFixTaskId: fix?.task?.id ?? null }, this.o.now())
+      const entry = store.addEntry(
+        { ...base, outcome: 'manual', reasons: why, shortReasons: stops.map((r) => r.short), autoFixTaskId: fix?.task?.id ?? null },
+        this.o.now()
+      )
       log(`manual: ${why.join('; ')}${fix?.task ? ` (auto-fix #${fix.task.id})` : ''}`)
       return { outcome: 'manual', taskId, entry }
     }
