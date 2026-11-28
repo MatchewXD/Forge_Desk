@@ -769,6 +769,32 @@ ${SYNC_UID_TABLES.map((t) => `  UPDATE ${t} SET uid = ${UUID_SQL} WHERE uid IS N
     note        TEXT
   );
   `
+  },
+  // 25: notes stay append-only, except while the sync engine applies pulled changes (Forge #301): it
+  // must be able to move a note with its item when the item gets its #number from the PC (re-key).
+  // sync_state.applying is only ever 1 inside the engine's own write transaction.
+  {
+    present: (db) =>
+      /applying/.test(
+        (db.prepare("SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'task_notes_no_update'").get() as { sql: string } | undefined)?.sql ?? ''
+      ),
+    sql: `
+  DROP TRIGGER IF EXISTS task_notes_no_update;
+  CREATE TRIGGER task_notes_no_update BEFORE UPDATE ON task_notes
+  WHEN NOT (OLD.uid IS NULL AND NEW.uid IS NOT NULL AND OLD.id IS NEW.id AND OLD.task_id IS NEW.task_id
+            AND OLD.created_at IS NEW.created_at AND OLD.author IS NEW.author AND OLD.text IS NEW.text)
+   AND NOT ((SELECT applying FROM sync_state WHERE id = 1) = 1 AND OLD.uid IS NEW.uid AND OLD.created_at IS NEW.created_at
+            AND OLD.author IS NEW.author AND OLD.text IS NEW.text)
+  BEGIN SELECT RAISE(ABORT, 'Notes are append-only'); END;
+  `
+  },
+  // 26: sync conflicts can be resolved (Forge #301): a row that failed to apply is retried on later
+  // syncs and marked resolved once it applies or a newer version replaces it.
+  {
+    present: (db) => hasColumn(db, 'sync_conflicts', 'resolved_at'),
+    sql: `
+  ALTER TABLE sync_conflicts ADD COLUMN resolved_at TEXT;
+  `
   }
 ]
 

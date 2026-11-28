@@ -9,16 +9,17 @@
 // It never pushes. Anything doubtful falls back to manual review with the reason written on the task.
 import { spawn } from 'node:child_process'
 import { DatabaseSync } from 'node:sqlite'
-import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { TaskError, normalizeRepoPath, type TaskRepository } from '../db/repository.ts'
-import type { Note, Task } from '../db/model.ts'
+import { PRIORITIES, type Note, type Priority, type Task } from '../db/model.ts'
 import { toLocalDateString } from '../db/dates.ts'
 import { DAILY_BACKUP_RE } from '../db/backups.ts'
 import { DEFAULT_CHECKOUT } from '../update/service.ts'
 import { bumpRepoVersion, packageVersion, withVersion } from '../update/package-version.ts'
 import type { ReviewService } from './service.ts'
-import { baseBranch, conflictedFiles, currentBranch, diffText, dirtyFiles, git, gitOut, isAncestor, runCommand, shortHash } from './git.ts'
+import type { ReviewItem } from './model.ts'
+import { advanceBranch, baseBranch, conflictedFiles, containedBranches, diffText, git, gitOut, isAncestor, prepareMergeWorktree, runCommand } from './git.ts'
 import {
   AUTO_MERGE_BACKUPS_KEPT,
   AUTO_MERGE_ENABLED_KEY,
@@ -27,7 +28,12 @@ import {
   AUTO_MERGE_PAUSED_KEY,
   AUTO_MERGE_RUNNING_KEY,
   AUTO_MERGE_STALE_SECONDS,
+  AUTO_FIX_MAX_ROUNDS,
+  AUTO_FIX_TITLE_PREFIX,
   MERGE_POLICY_KEY_PREFIX,
+  applySafetyAnswers,
+  autoFixOrigin,
+  isAlwaysManual,
   defaultMergePolicy,
   detectStopConditions,
   hasMigration,
@@ -39,7 +45,8 @@ import {
   type AutoMergeUndoResult,
   type MergePolicy,
   type ProjectMergePolicy,
-  type ReviewerVerdict
+  type ReviewerVerdict,
+  type StopCondition
 } from './policy.ts'
 
 // ---------- settings + log ----------
@@ -72,6 +79,7 @@ export class AutoMergeStore {
   private projectPolicy(project: Task): ProjectMergePolicy {
     const saved = this.get(`${MERGE_POLICY_KEY_PREFIX}${project.id}`)
     const repoPath = project.repoPath ?? ''
+    if (isAlwaysManual(repoPath)) return { projectId: project.id, title: project.title, repoPath, policy: 'manual', isDefault: true, locked: true }
     return isMergePolicy(saved)
       ? { projectId: project.id, title: project.title, repoPath, policy: saved, isDefault: false }
       : { projectId: project.id, title: project.title, repoPath, policy: defaultMergePolicy(project.repoPath), isDefault: true }
@@ -103,6 +111,9 @@ export class AutoMergeStore {
     if (!p || p.level !== 'project') throw new TaskError(`Project ${projectId} not found`)
     if (!p.repoPath) throw new TaskError(`“${p.title}” has no Repo path, so there is nothing to merge`)
     if (policy !== null && !isMergePolicy(policy)) throw new TaskError('policy must be "auto" or "manual"')
+    if (policy === 'auto' && isAlwaysManual(p.repoPath)) {
+      throw new TaskError(`“${p.title}” is always merged by Matt (its main deploys the live website); it can’t be set to auto`)
+    }
     this.set(`${MERGE_POLICY_KEY_PREFIX}${projectId}`, policy)
     return this.projectPolicy(p)
   }
@@ -227,7 +238,32 @@ export function buildReviewerPrompt(input: {
   files: string[]
   diff: string
   policy: MergePolicy
+  /** Keyword safety hits the reviewer must confirm or clear (Forge #313) */
+  safetyFlags?: StopCondition[]
+  /** Unmerged branches contained in this one, merged along with it (Forge #313) */
+  contained?: string[]
 }): string {
+  const flags = (input.safetyFlags ?? []).filter((f) => f.confirmable)
+  const safety = flags.length
+    ? [
+        '',
+        'The automatic keyword safety check flagged this change. Keyword checks give false alarms (a',
+        '"stripe" of colour, `DELETE FROM … WHERE id = ?`, pruning old backups), so decide for each flag',
+        'whether the change really does it. Real = money: handles real payments (Stripe or another payment',
+        'API, checkout, charges, refunds, prices) or Matt’s finances; delete-data: deletes or drops user data',
+        '(user tables, the live database, user folders; pruning the app’s own backups / caches / temp files',
+        'is not). Flags:',
+        ...flags.map((f) => `- ${f.category}: ${f.reason}`),
+        'For each flag add one line before SUMMARY, exactly: SAFETY: <flag>: yes   or   SAFETY: <flag>: no',
+        '(e.g. `SAFETY: money: no`), with a few words why. A flag you don’t answer stops the merge.'
+      ]
+    : []
+  const contained = input.contained?.length
+    ? [
+        '',
+        `This branch also contains the unmerged branch(es) ${input.contained.join(', ')}; their changes are in the diff and are merged with it.`
+      ]
+    : []
   const diff =
     input.diff.length > REVIEWER_DIFF_MAX_CHARS
       ? `${input.diff.slice(0, REVIEWER_DIFF_MAX_CHARS)}\n[… diff cut at ${REVIEWER_DIFF_MAX_CHARS} characters]`
@@ -248,6 +284,8 @@ export function buildReviewerPrompt(input: {
     input.policy === 'manual'
       ? 'Matt will decide whether to merge this himself; write for him in plain language: is it safe to merge?'
       : 'If you pass it, it will be merged automatically, so only pass work you would merge yourself.',
+    ...safety,
+    ...contained,
     '',
     'Answer in short Markdown (at most ~15 lines), then end with exactly these two lines:',
     'SUMMARY: <one plain-language line saying what the change gives Matt, e.g. "Day-job timer: starts at 6 AM, report on the Time page">',
@@ -466,25 +504,51 @@ export class AutoMergePipeline {
     const policy = store.getPolicy(project.id).policy
     const settings = store.settings()
     const status = review.status(taskId)
-    const reasons: string[] = []
+    const reasons: StopReason[] = []
+    /** Fixable: the auto-fix task can deal with it (Forge #298). Everything else waits for Matt. */
+    const stop = (text: string, short: string, fixable = false): void => {
+      reasons.push({ text, short, fixable })
+    }
+    let reviewerBody: string | null = null
+    let failure: string | null = null
     let verdict: ReviewerVerdict | null = null
     let summary: string | null = null
     let reviewerNoteId: number | null = null
     let files: string[] = []
+    /** Unmerged branches fully contained in this one: merged with it, their tasks marked done (Forge #313) */
+    let contained: string[] = []
     log(`#${taskId} ${task.title}: policy ${policy}, branch ${branch}`)
 
-    if (status.error || !status.baseBranch) reasons.push(status.error ?? 'no base branch')
+    if (status.error || !status.baseBranch) stop(status.error ?? 'no base branch', 'repo problem')
     else {
       files = status.files.map((f) => f.path)
       let diff = ''
       try {
         diff = diffText(repoPath, status.baseBranch, branch)
       } catch (err) {
-        reasons.push(`couldn’t read the diff: ${(err as Error).message}`)
+        stop(`couldn’t read the diff: ${(err as Error).message}`, 'diff unreadable')
+      }
+      // Keyword safety checks first: the reviewer confirms or clears the money / delete-data hits.
+      const hits = detectStopConditions({
+        files,
+        diff,
+        title: task.title,
+        description: task.description,
+        notes: tasks.listNotes(taskId).filter((n) => n.author !== 'claude-code').map((n) => n.text),
+        repoPath
+      })
+      if (!status.merged && status.dependsOn.length) {
+        try {
+          contained = containedBranches(repoPath, status.baseBranch, branch)
+        } catch {
+          contained = [...status.dependsOn]
+        }
       }
       // a. The independent reviewer (also for manual repos: Matt gets a "safe to merge?" summary).
       log('reviewer: starting')
       const prompt = buildReviewerPrompt({
+        safetyFlags: hits,
+        contained,
         task,
         notes: tasks.listNotes(taskId),
         project: project.title,
@@ -509,26 +573,38 @@ export class AutoMergePipeline {
         'claude-code'
       )
       reviewerNoteId = note.id
+      reviewerBody = body
       log(`reviewer: ${verdict}`)
 
-      // c. Stop conditions.
-      if (verdict === 'CONCERN') reasons.push('the reviewer raised a concern (see the reviewer note)')
-      for (const c of detectStopConditions({
-        files,
-        diff,
-        title: task.title,
-        description: task.description,
-        notes: tasks.listNotes(taskId).filter((n) => n.author !== 'claude-code').map((n) => n.text)
-      })) {
-        reasons.push(c.reason)
+      // c. Stop conditions. Safety stops always wait for Matt; the rest can be auto-fixed.
+      if (verdict === 'CONCERN') {
+        if (out.ok) stop('the reviewer raised a concern (see the reviewer note)', 'reviewer concern', true)
+        else stop('the reviewer session failed, so it counts as a concern (see the reviewer note)', 'reviewer failed')
       }
-      if (status.merged) reasons.push(`${branch} is already merged into ${status.baseBranch}`)
-      else if (status.ahead === 0) reasons.push(`${branch} has no commits that aren’t on ${status.baseBranch}`)
-      if (status.dependsOn.length) reasons.push(`it is built on unmerged branch(es) ${status.dependsOn.join(', ')}; merge those first`)
-      if (status.dirty.length) reasons.push(`the repo has uncommitted changes (${status.dirty.slice(0, 5).join(', ')})`)
+      // A confirmable hit stops only when the reviewer confirmed it or didn't answer (Forge #313).
+      const safety = applySafetyAnswers(hits, out.ok ? parsed.safety : {})
+      for (const c of safety.stops) {
+        stop(c.confirmable ? `${c.reason}; the reviewer ${parsed.safety[c.category] ? 'confirmed it' : 'didn’t clear it'}` : c.reason, c.category)
+      }
+      if (safety.cleared.length) log(`safety: cleared by the reviewer: ${safety.cleared.map((c) => c.category).join(', ')}`)
+      if (status.merged) stop(`${branch} is already merged into ${status.baseBranch}`, 'already merged')
+      else if (status.ahead === 0) stop(`${branch} has no commits that aren’t on ${status.baseBranch}`, 'nothing to merge')
+      // Built on unmerged branches: they are all inside this branch (it was built on them) and the
+      // reviewer saw their changes in the diff, so they merge with it (Forge #313). Only a branch
+      // that isn't fully contained (can't happen for git's --merged list, but checked) stops it.
+      const loose = status.dependsOn.filter((d) => !contained.includes(d))
+      if (loose.length) stop(`it is built on unmerged branch(es) ${loose.join(', ')} that aren’t fully contained in it; merge those first`, `built on unmerged ${loose.join(', ')}`, true)
+      // Uncommitted changes in the repo folder don't matter any more: the merge runs in its own worktree.
     }
-    if (policy === 'manual') reasons.unshift(`the merge policy for ${project.title} is manual: Matt merges it from the Review page`)
-    else if (settings.paused) reasons.unshift('auto-merge is paused')
+    if (policy === 'manual') {
+      reasons.unshift({
+        text: isAlwaysManual(repoPath)
+          ? `${project.title} is always merged by Matt (its main deploys the live website)`
+          : `the merge policy for ${project.title} is manual: Matt merges it from the Review page`,
+        short: 'manual policy',
+        fixable: false
+      })
+    } else if (settings.paused) reasons.unshift({ text: 'auto-merge is paused', short: 'paused', fixable: false })
 
     const base = {
       taskId,
@@ -544,33 +620,47 @@ export class AutoMergePipeline {
       backupPath: null as string | null,
       mergeCommit: null as string | null,
       version: null as string | null,
-      build: null as string | null
+      build: null as string | null,
+      flaky: [] as string[]
     }
-    const fallback = (why: string[]): AutoMergeRunResult => {
+    const fallback = (stops: StopReason[]): AutoMergeRunResult => {
+      const why = stops.map((r) => r.text)
       const manualPolicy = policy === 'manual'
+      // Fixable reasons only (in an auto repo, not paused): queue a "Fix and re-hand-back" task
+      // instead of waiting for Matt, at most AUTO_FIX_MAX_ROUNDS times per task (Forge #298).
+      const fix =
+        !manualPolicy && stops.every((r) => r.fixable)
+          ? this.queueAutoFix(task, item, status.baseBranch, stops, { reviewerBody: verdict === 'CONCERN' ? reviewerBody : null, failure })
+          : null
       tasks.addNote(
         taskId,
         manualPolicy
           ? `**Left in Review for Matt** (merge policy: manual). Reviewer verdict: ${verdict ?? 'none'}.` +
               (why.length > 1 ? `\n\nAlso:\n${why.slice(1).map((r) => `- ${r}`).join('\n')}` : '')
-          : `**Auto-merge stopped; left in Review for Matt.**\n\n${why.map((r) => `- ${r}`).join('\n')}`,
+          : fix?.task
+            ? `**Auto-merge stopped; auto-fix queued: #${fix.task.id}** (round ${fix.round} of ${AUTO_FIX_MAX_ROUNDS}). ` +
+              `Claude Code fixes it on \`${branch}\` and hands back; auto-merge then runs again.\n\n${why.map((r) => `- ${r}`).join('\n')}`
+            : `**Auto-merge stopped; left in Review for Matt.**${fix ? ` ${fix.note}` : ''}\n\n${why.map((r) => `- ${r}`).join('\n')}`,
         'claude-code'
       )
-      const entry = store.addEntry({ ...base, outcome: 'manual', reasons: why }, this.o.now())
-      log(`manual: ${why.join('; ')}`)
+      if (fix?.task) this.afterAutoFixQueued(task, fix.task, fix.round)
+      const entry = store.addEntry({ ...base, outcome: 'manual', reasons: why, autoFixTaskId: fix?.task?.id ?? null }, this.o.now())
+      log(`manual: ${why.join('; ')}${fix?.task ? ` (auto-fix #${fix.task.id})` : ''}`)
       return { outcome: 'manual', taskId, entry }
     }
     if (reasons.length) return fallback(reasons)
 
     // d. Backup of the real DB before a Forge Desk merge that adds a migration.
     if (base.hadMigration && this.isForgeDesk(repoPath)) {
-      if (!this.o.dbPath || !this.o.backupDir) return fallback(['the change adds a migration, but there is no database file to back up first'])
+      if (!this.o.dbPath || !this.o.backupDir) {
+        return fallback([{ text: 'the change adds a migration, but there is no database file to back up first', short: 'no backup', fixable: false }])
+      }
       try {
         base.backupPath = backupDatabase(this.o.dbPath, this.o.backupDir, this.o.now())
         log(`backup: ${base.backupPath}`)
         tasks.addNote(taskId, `Database backed up before merging a migration: \`${base.backupPath}\``, 'claude-code')
       } catch (err) {
-        return fallback([`the database backup before the migration failed: ${(err as Error).message}`])
+        return fallback([{ text: `the database backup before the migration failed: ${(err as Error).message}`, short: 'backup failed', fixable: false }])
       }
     }
 
@@ -578,26 +668,32 @@ export class AutoMergePipeline {
     log('merge: starting (verification commands run after it)')
     const m = await review.merge(taskId, status.tip ?? '', { auto: true })
     log(`merge: ${m.outcome} ${m.message}`)
-    if (m.outcome === 'conflict') return fallback([`merge conflicts in ${m.conflicts.join(', ')} (the merge was aborted)`])
-    if (m.outcome === 'refused' || m.outcome === 'failed') return fallback([`the merge didn’t run: ${m.message}`])
+    if (m.outcome === 'conflict') {
+      return fallback([
+        { text: `merge conflicts in ${m.conflicts.join(', ')} (the merge was aborted; main is unchanged)`, short: `merge conflicts in ${m.conflicts.slice(0, 3).join(', ')}`, fixable: true }
+      ])
+    }
+    if (m.outcome === 'refused' || m.outcome === 'failed') return fallback([{ text: `the merge didn’t run: ${m.message}`, short: 'merge failed', fixable: false }])
     if (m.outcome === 'verify-failed') {
-      const failed = m.runs.find((r) => !r.ok && !r.skipped)
-      let undone = 'it was taken back out'
-      try {
-        review.undoMerge(taskId, m.mergeCommit!)
-      } catch (err) {
-        undone = `taking it back out failed (${(err as Error).message}); undo it by hand`
-      }
-      return fallback([`\`${failed?.command ?? 'a check'}\` failed after merging (exit ${failed?.exitCode ?? '?'}); ${undone}`])
+      const failed = [...m.runs].reverse().find((r) => !r.ok && !r.skipped)
+      failure = failed ? `$ ${failed.command}\n${failed.output.split(/\r?\n/).slice(-60).join('\n')}` : null
+      return fallback([
+        {
+          text: `\`${failed?.command ?? 'a check'}\` failed after merging, also on the re-run (exit ${failed?.exitCode ?? '?'}); ${status.baseBranch} was not changed`,
+          short: `failing check ${failed?.command ?? ''}`.trim(),
+          fixable: true
+        }
+      ])
     }
     base.mergeCommit = m.mergeCommit
     base.version = m.version
+    base.flaky = m.flaky
 
     // 4. Build the installer (Forge Desk); the app shows "Update ready – Install". Never installs by itself.
     if (this.isForgeDesk(repoPath)) {
       log(`build: ${this.o.distCommand}`)
-      const b = await runCommand(this.o.distCommand, repoPath, 30 * 60_000)
-      base.build = b.ok ? `built (${this.o.distCommand})` : `${this.o.distCommand} failed (exit ${b.exitCode ?? '?'})`
+      const b = await this.buildInstaller(repoPath, status.baseBranch!)
+      base.build = b.ok ? `built (${this.o.distCommand})` : `${this.o.distCommand} failed (${b.message})`
       log(`build: ${base.build}`)
     }
 
@@ -609,7 +705,8 @@ export class AutoMergePipeline {
         `## Auto-merged`,
         `\`${branch}\` → \`${status.baseBranch}\` as \`${m.mergeCommit}\` (local, not pushed)${m.version ? `, version ${m.version}` : ''}.`,
         `- Reviewer: ${verdict}${summary ? ` · ${summary}` : ''}`,
-        `- Checks: every verification command from CLAUDE.md passed on the merged \`${status.baseBranch}\`.`,
+        `- Checks: every verification command from CLAUDE.md passed on the merged \`${status.baseBranch}\`` +
+          (m.flaky.length ? ` (flaky, passed on the re-run: ${m.flaky.map((c) => `\`${c}\``).join(', ')}; a task to fix that is queued).` : '.'),
         `- Backup: ${base.backupPath ? `\`${base.backupPath}\`` : 'none (no migration)'}`,
         ...(base.build ? [`- Installer: ${base.build}${base.build.startsWith('built') ? '; install it from the “Update ready” banner' : ''}`] : []),
         `- Undo: the Undo button on the Review page or the Brief (auto-merge #${entry.id}), or by hand: ` +
@@ -619,8 +716,145 @@ export class AutoMergePipeline {
       'claude-code'
     )
     tasks.completeTask(taskId)
+    this.completeFixedOrigin(task, m.mergeCommit)
+    this.completeContained(taskId, repoPath, contained, m.mergeCommit)
     log(`done: auto-merge #${entry.id}`)
     return { outcome: 'merged', taskId, entry }
+  }
+
+  /**
+   * Tasks in Review whose branch was merged along with this one (fully contained in it): note
+   * "merged via #N" and mark them done (Forge #313).
+   */
+  private completeContained(taskId: number, repoPath: string, contained: string[], mergeCommit: string | null): void {
+    if (!contained.length) return
+    const { tasks, review } = this.o
+    for (const t of tasks.listTasks({ status: 'review' })) {
+      if (t.id === taskId) continue
+      const it = review.item(t)
+      const b = it.branch
+      if (!b || !contained.includes(b) || !it.repoPath || normalizeRepoPath(it.repoPath) !== normalizeRepoPath(repoPath)) continue
+      tasks.addNote(t.id, `Merged via #${taskId}: \`${b}\` was fully contained in its branch (merge commit \`${mergeCommit ?? '?'}\`).`, 'claude-code')
+      tasks.completeTask(t.id)
+      this.o.log(`contained: #${t.id} (${b}) done, merged via #${taskId}`)
+    }
+  }
+
+  // ---------- auto-fix (Forge #298) ----------
+
+  /** Every "Fix and re-hand-back" task made for `origin` (any status), oldest first. */
+  autoFixTasks(origin: number): Task[] {
+    const prefix = `${AUTO_FIX_TITLE_PREFIX}${origin}:`
+    return this.o.tasks
+      .listTasks({ assignee: 'claude-code' })
+      .filter((t) => t.title.startsWith(prefix))
+      .sort((a, b) => a.id - b.id)
+  }
+
+  /**
+   * Queue a claude-code task right after `task` (same parent) to fix what stopped the merge on the
+   * same branch and hand back again. Null task (with a note) once AUTO_FIX_MAX_ROUNDS were used.
+   */
+  private queueAutoFix(
+    task: Task,
+    item: ReviewItem,
+    base: string | null,
+    stops: StopReason[],
+    details: { reviewerBody: string | null; failure: string | null }
+  ): { task: Task | null; round: number; note: string } {
+    const { tasks } = this.o
+    const origin = autoFixOrigin(task.title) ?? task.id
+    const used = this.autoFixTasks(origin).length
+    if (used >= AUTO_FIX_MAX_ROUNDS) {
+      return { task: null, round: used, note: `Auto-fix already tried ${used} round${used === 1 ? '' : 's'}, so it waits for Matt now.` }
+    }
+    if (task.parentId == null) return { task: null, round: used, note: 'No auto-fix: the item has no parent to add it under.' }
+    const originTask = tasks.getTask(origin) ?? task
+    const round = used + 1
+    const branch = item.branch ?? '?'
+    const baseName = base ?? 'main'
+    const short = stops.map((r) => r.short).join('; ')
+    const title = `${AUTO_FIX_TITLE_PREFIX}${origin}: ${short.length > 110 ? `${short.slice(0, 109)}…` : short}`
+    const dependsOn = stops.some((r) => r.short.startsWith('built on unmerged'))
+    const description = [
+      `Auto-merge of #${origin} “${originTask.title}” stopped (auto-fix round ${round} of ${AUTO_FIX_MAX_ROUNDS}). ` +
+        'Fix it on the same branch and hand back; auto-merge then runs again by itself.',
+      '',
+      `**Work on the existing branch \`${branch}\`** in \`${item.repoPath ?? '?'}\` (base \`${baseName}\`); don't create a new branch.`,
+      '',
+      '### Why it stopped',
+      ...stops.map((r) => `- ${r.text}`),
+      ...(details.reviewerBody ? ['', '### The reviewer’s note', details.reviewerBody] : []),
+      ...(details.failure ? ['', '### Failing output', '```', details.failure, '```'] : []),
+      '',
+      '### What to do',
+      `1. \`git switch ${branch}\`, then merge the latest \`${baseName}\` into it and resolve any conflicts, keeping both sides' intent.`,
+      ...(dependsOn
+        ? [
+            `2. It was built on another unmerged branch: rebuild it on \`${baseName}\` so it only carries #${origin}'s own commits ` +
+              `(e.g. \`git rebase --onto ${baseName} <that branch> ${branch}\`), and note the dependency instead.`
+          ]
+        : []),
+      `${dependsOn ? 3 : 2}. Fix each point above. The spec is #${origin} (description + notes); read it with get_task.`,
+      `${dependsOn ? 4 : 3}. Run every verification command from CLAUDE.md and make them pass.`,
+      `${dependsOn ? 5 : 4}. Commit on \`${branch}\` and hand back with the usual report (**Branch:** \`${branch}\`), status review. Don't merge or push.`
+    ].join('\n')
+    const fix = tasks.createTask({
+      parentId: task.parentId,
+      level: task.level,
+      title,
+      assignee: 'claude-code',
+      priority: higherPriority(originTask.priority, 'high'),
+      description
+    })
+    // Right after the current one among its siblings.
+    const siblings = tasks
+      .listTasks({ parentId: task.parentId })
+      .filter((t) => t.id !== fix.id)
+      .sort((a, b) => a.sortOrder - b.sortOrder || a.id - b.id)
+    const at = siblings.findIndex((t) => t.id === task.id)
+    if (at >= 0) tasks.moveTask(fix.id, task.parentId, at + 1)
+    return { task: fix, round, note: '' }
+  }
+
+  /** Notes on the original task; an earlier fix task that didn't pass is closed in favour of the new one. */
+  private afterAutoFixQueued(task: Task, fix: Task, round: number): void {
+    const { tasks } = this.o
+    const origin = autoFixOrigin(task.title)
+    if (origin != null && origin !== task.id) {
+      if (tasks.getTask(origin)) tasks.addNote(origin, `Auto-fix round ${round - 1} (#${task.id}) didn’t pass auto-merge; round ${round} queued: #${fix.id}.`, 'claude-code')
+      tasks.addNote(task.id, `Continued in #${fix.id} (auto-fix round ${round} of ${AUTO_FIX_MAX_ROUNDS}).`, 'claude-code')
+      tasks.completeTask(task.id)
+    }
+  }
+
+  /** A fix task merged: its original task (and any older fix rounds still open) are done too. */
+  private completeFixedOrigin(task: Task, mergeCommit: string | null): void {
+    const { tasks } = this.o
+    const origin = autoFixOrigin(task.title)
+    if (origin == null || origin === task.id) return
+    for (const t of [tasks.getTask(origin), ...this.autoFixTasks(origin)]) {
+      if (!t || t.id === task.id || t.status === 'done') continue
+      tasks.addNote(t.id, `Merged through auto-fix #${task.id}${mergeCommit ? ` as \`${mergeCommit}\`` : ''}.`, 'claude-code')
+      tasks.completeTask(t.id)
+    }
+  }
+
+  /**
+   * `npm run dist` (Forge Desk) on the freshly merged base branch, in the merge worktree, then the
+   * installers are copied into the checkout's dist/ (where the app's "Update ready" banner looks).
+   */
+  private async buildInstaller(repoPath: string, base: string): Promise<{ ok: boolean; message: string }> {
+    let wt: string
+    try {
+      wt = prepareMergeWorktree(repoPath, base)
+    } catch (err) {
+      return { ok: false, message: (err as Error).message }
+    }
+    const b = await runCommand(this.o.distCommand, wt, 30 * 60_000)
+    if (!b.ok) return { ok: false, message: `exit ${b.exitCode ?? '?'}` }
+    copyDistFiles(wt, repoPath)
+    return { ok: true, message: 'built' }
   }
 
   /**
@@ -637,22 +871,19 @@ export class AutoMergePipeline {
     const repoPath = entry.repoPath
     const base = baseBranch(repoPath)
     if (!base) throw new TaskError('No base branch in the repo')
-    const dirty = dirtyFiles(repoPath)
-    if (dirty.length) throw new TaskError(`The repo has uncommitted changes (${dirty.slice(0, 5).join(', ')}); not undoing`)
     if (!isAncestor(repoPath, entry.mergeCommit, base)) throw new TaskError(`${entry.mergeCommit} isn’t on ${base} any more`)
     const parents = gitOut(repoPath, ['rev-list', '--parents', '-n', '1', entry.mergeCommit]).split(' ')
     if (parents.length !== 3) throw new TaskError(`${entry.mergeCommit} isn’t a merge commit`)
-    if (currentBranch(repoPath) !== base) {
-      const sw = git(repoPath, ['switch', base])
-      if (!sw.ok) throw new TaskError(`Couldn’t switch to ${base}: ${sw.stderr.trim()}`)
-    }
-    const versionFiles = ['package.json', 'package-lock.json'].filter((f) => git(repoPath, ['cat-file', '-e', `HEAD:${f}`]).ok)
-    const r = git(repoPath, ['revert', '-m', '1', '--no-commit', entry.mergeCommit])
+    // The revert is made in the merge worktree (Forge #298), then the base branch is moved to it.
+    const from = gitOut(repoPath, ['rev-parse', `refs/heads/${base}`])
+    const wt = prepareMergeWorktree(repoPath, base)
+    const versionFiles = ['package.json', 'package-lock.json'].filter((f) => git(wt, ['cat-file', '-e', `HEAD:${f}`]).ok)
+    const r = git(wt, ['revert', '-m', '1', '--no-commit', entry.mergeCommit])
     if (!r.ok) {
-      const conflicts = conflictedFiles(repoPath)
+      const conflicts = conflictedFiles(wt)
       const other = conflicts.filter((f) => !versionFiles.includes(f))
       if (!conflicts.length || other.length) {
-        git(repoPath, ['revert', '--abort'])
+        git(wt, ['revert', '--abort'])
         throw new TaskError(
           `Undo hit conflicts${other.length ? ` in ${other.join(', ')}` : ''}; nothing changed. ` +
             `Revert by hand: git -C "${repoPath}" revert -m 1 ${entry.mergeCommit}`
@@ -661,30 +892,33 @@ export class AutoMergePipeline {
     }
     // Keep HEAD's version (a later merge may have bumped it again), then bump it: newer than installed.
     for (const f of versionFiles) {
-      if (conflictedFiles(repoPath).includes(f)) {
-        git(repoPath, ['checkout', 'HEAD', '--', f])
+      if (conflictedFiles(wt).includes(f)) {
+        git(wt, ['checkout', 'HEAD', '--', f])
         continue
       }
-      const headVersion = packageVersion(git(repoPath, ['show', `HEAD:${f === 'package-lock.json' ? 'package.json' : f}`]).stdout)
-      const file = join(repoPath, f)
+      const headVersion = packageVersion(git(wt, ['show', `HEAD:${f === 'package-lock.json' ? 'package.json' : f}`]).stdout)
+      const file = join(wt, f)
       if (headVersion && existsSync(file)) writeFileSync(file, withVersion(readFileSync(file, 'utf8'), headVersion, f === 'package-lock.json'))
     }
-    const bump = versionFiles.length ? bumpRepoVersion(repoPath) : null
-    if (versionFiles.length) git(repoPath, ['add', '--', ...versionFiles])
+    const bump = versionFiles.length ? bumpRepoVersion(wt) : null
+    if (versionFiles.length) git(wt, ['add', '--', ...versionFiles])
     const task = tasks.getTask(entry.taskId)
     const msg = `Revert auto-merge of ${entry.branch} (Forge #${entry.taskId}${task ? `: ${task.title}` : ''})`
-    const c = git(repoPath, ['commit', '--no-edit', '-m', msg])
+    const c = git(wt, ['commit', '--no-edit', '-m', msg])
     if (!c.ok) {
-      git(repoPath, ['revert', '--abort'])
-      git(repoPath, ['reset', '--merge'])
+      git(wt, ['revert', '--abort'])
+      git(wt, ['reset', '--merge'])
       throw new TaskError(`Undo couldn’t commit the revert: ${(c.stderr || c.stdout).trim()}`)
     }
-    const revertCommit = shortHash(repoPath, 'HEAD') ?? ''
+    const revertSha = gitOut(wt, ['rev-parse', 'HEAD'])
+    const moved = advanceBranch(repoPath, base, from, revertSha)
+    if (moved) throw new TaskError(`Undo: the revert was made in the merge worktree, but ${moved}`)
+    const revertCommit = gitOut(wt, ['rev-parse', '--short', 'HEAD'])
     const updated = store.updateEntry(entryId, { undoneAt: this.o.now().toISOString(), undoCommit: revertCommit })
     let build: AutoMergeUndoResult['build'] = null
     if ((opts.rebuild ?? true) && this.isForgeDesk(repoPath)) {
-      const b = await runCommand(this.o.distCommand, repoPath, 30 * 60_000)
-      build = { ok: b.ok, message: b.ok ? `Rebuilt (${this.o.distCommand}).` : `${this.o.distCommand} failed (exit ${b.exitCode ?? '?'}).` }
+      const b = await this.buildInstaller(repoPath, base)
+      build = { ok: b.ok, message: b.ok ? `Rebuilt (${this.o.distCommand}).` : `${this.o.distCommand} failed (${b.message}).` }
     }
     if (task) {
       tasks.addNote(
@@ -698,6 +932,30 @@ export class AutoMergePipeline {
       if (task.status !== 'review') tasks.updateTask(entry.taskId, { status: 'review' })
     }
     return { entry: updated, revertCommit, version: bump?.to ?? null, backupPath: entry.backupPath, build }
+  }
+}
+
+/** A reason the pipeline didn't merge. `fixable` = an auto-fix task can deal with it (Forge #298). */
+interface StopReason {
+  text: string
+  /** A few words for the fix task's title */
+  short: string
+  fixable: boolean
+}
+
+function higherPriority(a: Priority, b: Priority): Priority {
+  return PRIORITIES.indexOf(a) >= PRIORITIES.indexOf(b) ? a : b
+}
+
+/** Copy the build's top-level files (installers) from `<from>/dist` into `<to>/dist`. */
+function copyDistFiles(from: string, to: string): void {
+  const src = join(from, 'dist')
+  if (!existsSync(src)) return
+  const dest = join(to, 'dist')
+  mkdirSync(dest, { recursive: true })
+  for (const f of readdirSync(src)) {
+    const file = join(src, f)
+    if (statSync(file).isFile()) copyFileSync(file, join(dest, f))
   }
 }
 

@@ -197,6 +197,20 @@ function ReviewCard(props: {
 
       {status?.error && <div className="review-flag bad">{status.error}</div>}
       {status?.merged && <div className="review-flag ok">Already merged into {status.baseBranch}. Mark it done.</div>}
+      {status?.mergeState && (
+        <div
+          className={`review-flag merge-state ${status.mergeState.kind === 'ready' ? 'ok' : status.mergeState.kind === 'autofix' ? 'info' : 'warn'}`}
+          title={status.mergeState.conflicts.length ? status.mergeState.conflicts.join('\n') : undefined}
+        >
+          {status.mergeState.kind === 'autofix' && status.mergeState.fixTaskId != null ? (
+            <button type="button" className="link-btn" onClick={() => props.onOpenTask(status.mergeState!.fixTaskId!)}>
+              {status.mergeState.text}
+            </button>
+          ) : (
+            status.mergeState.text
+          )}
+        </div>
+      )}
       {deps.length > 0 && (
         <div className="review-flag warn">
           Built on unmerged {deps.length === 1 ? 'branch' : 'branches'}{' '}

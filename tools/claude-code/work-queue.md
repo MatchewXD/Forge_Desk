@@ -70,6 +70,10 @@ think between waits. Read its JSON:
 > - Never push and never merge.
 > - A task whose title starts with `[setup]` may run in a repo with no CLAUDE.md: its job is to create
 >   one. Follow the brief's [setup] rules (discover commands, read-only checks only, commit only CLAUDE.md).
+> - Before handing back: re-read the task's notes and apply anything added while you worked, merge the
+>   latest base branch into the task branch (resolve conflicts), and re-run every verification command
+>   (the brief's step 8b). Always branch from the base branch, never from another task's unmerged
+>   branch; an auto-fix task ("Fix and re-hand-back #N: …") works on the existing branch it names.
 >
 > - If a tool or command you need is denied, don't work around it: note it on the task (if you can) and
 >   say exactly which tool/command was denied in your final paragraph.
@@ -81,7 +85,11 @@ think between waits. Read its JSON:
 it with a note so it isn't picked up again). One line to Matt: "#<taskId> → <taskStatus>" plus the
 subagent's branch/commit if it gave one. If the JSON's `autoMerge` says `"started": true`, add
 "auto-merge running" (it runs in the background; `Q wait` holds the next task until it finishes and
-its result is a note on the task). If the JSON says `"next": "stop"`, go to **3**.
+its result is a note on the task). If auto-merge stops for a fixable reason (reviewer concern,
+failing check, conflicts, built on an unmerged branch), it queues a "Fix and re-hand-back #N" task
+for claude-code right after it (at most 2 rounds per task), which `Q wait` hands out like any other;
+safety stops (money, credentials, deleting data, PC control, `[manual]`, manual repos
+such as TFWebsite_2) wait for Matt. If the JSON says `"next": "stop"`, go to **3**.
 If the subagent said a tool or permission was **denied**, every task will fail the same way: run
 `Q stop "permission denied: <what>"`, go to **3**, and tell Matt exactly what to allow. Otherwise go
 back to **a**.

@@ -3096,6 +3096,13 @@ input[type='date']::-webkit-calendar-picker-indicator {
   background: rgba(63, 191, 127, 0.12);
   border-color: rgba(63, 191, 127, 0.35);
 }
+.review-flag.info {
+  background: rgba(96, 150, 230, 0.12);
+  border-color: rgba(96, 150, 230, 0.35);
+}
+.review-flag.merge-state {
+  font-weight: 600;
+}
 .review-attention {
   border-left: 3px solid var(--warning);
   background: rgba(231, 179, 67, 0.08);

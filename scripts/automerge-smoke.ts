@@ -25,6 +25,7 @@ import {
   backupDatabase,
   defaultMergePolicy,
   detectStopConditions,
+  applySafetyAnswers,
   hasMigration,
   parseReviewerVerdict,
   requestRestore,
@@ -115,14 +116,95 @@ try {
     assert.deepEqual(stops(['src/kill.ts'], diffOf('src/kill.ts', 'process.kill(pid)')), ['pc-control'])
     assert.deepEqual(stops(['src/boot.ts'], diffOf('src/boot.ts', 'app.setLoginItemSettings({ openAtLogin: true })')), ['pc-control'])
     assert.deepEqual(stops(['src/a.ts'], diffOf('src/a.ts', 'x'), { title: '[manual] Change the rules' }), ['manual-tag'])
-    assert.deepEqual(stops(['src/a.ts'], diffOf('src/a.ts', 'x'), { description: 'Build it. Matt reviews this one.' }), ['matt-reviews'])
-    assert.deepEqual(stops(['src/a.ts'], diffOf('src/a.ts', 'x'), { notes: ['This task itself is manual: leave it in Review for Matt.'] }), ['matt-reviews'])
+    // Forge #313: words in the spec never stop a merge; only the title tag or a [manual] note.
+    assert.deepEqual(stops(['src/a.ts'], diffOf('src/a.ts', 'x'), { description: 'Build it. Matt reviews this one.' }), [])
+    assert.deepEqual(stops(['src/a.ts'], diffOf('src/a.ts', 'x'), { notes: ['This task itself is manual: leave it in Review for Matt.'] }), [])
+    assert.deepEqual(stops(['src/a.ts'], diffOf('src/a.ts', 'x'), { notes: ['[manual] I merge this one myself.'] }), ['matt-reviews'])
     assert.deepEqual(stops(['src/feature.ts'], diffOf('src/feature.ts', 'export const add = (a, b) => a + b')), [])
     // Docs and tests may mention these words without counting.
     assert.deepEqual(stops(['README.md', 'scripts/x-smoke.ts'], diffOf('README.md', 'Use shutdown /s to …') + diffOf('scripts/x-smoke.ts', 'DROP TABLE t')), [])
     assert.equal(hasMigration(['src/shared/db/schema.ts']), true)
     assert.equal(hasMigration(['db/migrations/004_add.sql']), true)
     assert.equal(hasMigration(['src/feature.ts', 'README.md']), false)
+  })
+
+  await test('Forge #313: the five false alarms of Nov 27 no longer stop a merge', () => {
+    // #298: its spec lists the stop conditions ("Matt reviews", [manual]) as text.
+    assert.deepEqual(
+      stops(['src/shared/review/policy.ts'], diffOf('src/shared/review/policy.ts', 'export const x = 1'), {
+        description: 'Stop conditions: money, credentials, deleting data, PC control, [manual], "Matt reviews". Matt reviews it if any fires.'
+      }),
+      []
+    )
+    // #301: a narrow DELETE (one row by key) and the engine applying a remote delete by uid.
+    assert.deepEqual(
+      stops(
+        ['src/shared/db/ideas.ts', 'src/shared/sync/engine.ts'],
+        diffOf('src/shared/db/ideas.ts', "    const del = this.db.prepare('DELETE FROM idea_tags WHERE idea_id = ? AND tag = ?')") +
+          diffOf(
+            'src/shared/sync/engine.ts',
+            '      this.db.prepare(`DELETE FROM ${t.name} WHERE uid = ?`).run(r.uid)',
+            "      this.db.prepare('DELETE FROM sync_outbox WHERE id <= ?').run(id)",
+            '  DROP TRIGGER IF EXISTS task_notes_no_update;'
+          )
+      ),
+      []
+    )
+    // #309: pruning daily snapshots older than 14 days in the backups folder, and a .partial file.
+    assert.deepEqual(
+      stops(
+        ['src/shared/db/backups.ts'],
+        diffOf('src/shared/db/backups.ts', "import { unlinkSync } from 'node:fs'", '    if (existsSync(partial)) unlinkSync(partial)', '  for (const old of list.slice(14)) {', '    unlinkSync(old.path)')
+      ),
+      []
+    )
+    // Magus #311: a coloured stripe in game code (and a stripe texture asset).
+    assert.deepEqual(
+      stops(['ui/aim_bar.gd', 'ui/stripe.png'], diffOf('ui/aim_bar.gd', '# a coloured stripe marks the sweet spot', 'var stripe_color := Color(1, 0.8, 0.2)', 'draw_rect(stripe, stripe_color)')),
+      []
+    )
+    // Magus #296 (built on the branches it contains) is covered by the pipeline test below.
+  })
+
+  await test('Forge #313: real payment code, user-data deletion and [manual] still stop', () => {
+    const cats = (files: string[], diff: string, repoPath?: string) =>
+      detectStopConditions({ files, diff, title: 'A task', description: '', notes: [], repoPath })
+    // Stripe SDK import + call: money, for the reviewer to confirm.
+    const s = cats(['src/pay.ts'], diffOf('src/pay.ts', "import Stripe from 'stripe'", 'await stripe.paymentIntents.create({ amount })'))
+    assert.deepEqual(s.map((c) => [c.category, c.confirmable]), [['money', true]])
+    assert.deepEqual(cats(['api/x.ts'], diffOf('api/x.ts', "app.post('/api/checkout', handler)")).map((c) => c.category), ['money'])
+    assert.deepEqual(cats(['api/x.py'], diffOf('api/x.py', 'import stripe')).map((c) => c.category), ['money'])
+    assert.deepEqual(cats(['src/payments/refund.ts'], diffOf('src/payments/refund.ts', 'x')).map((c) => c.category), ['money'], 'a payments folder')
+    // DROP TABLE on a user table, DELETE without WHERE, deleting the live DB / a user folder: delete-data.
+    for (const line of [
+      'DROP TABLE tasks;',
+      "db.exec('DELETE FROM tasks')",
+      'ALTER TABLE ideas DROP COLUMN body',
+      'TRUNCATE TABLE notes',
+      'unlinkSync(dbPath)',
+      "rmSync(join(homedir(), 'Pictures'), { recursive: true })"
+    ]) {
+      assert.deepEqual(cats(['src/db.ts'], diffOf('src/db.ts', line)).map((c) => [c.category, c.confirmable]), [['delete-data', true]], line)
+    }
+    // …but a table rebuild's scratch table, a cache and a DROP INDEX are fine.
+    assert.deepEqual(cats(['src/db.ts'], diffOf('src/db.ts', 'DROP TABLE IF EXISTS tasks_new;', 'DROP INDEX idx_x;', "db.exec('DELETE FROM thumb_cache')")), [])
+    // Deleting something that names the live DB is a stop even in a backups file.
+    assert.deepEqual(cats(['src/backups.ts'], diffOf('src/backups.ts', 'unlinkSync(dbPath)')).map((c) => c.category), ['delete-data'])
+    // TFWebsite_2: a money stop no reviewer can clear.
+    const tf = cats(['a.ts'], diffOf('a.ts', 'x'), 'E:\\Coding\\TFWebsite_2')
+    assert.deepEqual(tf.map((c) => [c.category, Boolean(c.confirmable)]), [['money', false]])
+    // Credentials and PC control stay hard stops.
+    assert.deepEqual(
+      cats(['src/k.ts'], diffOf('src/k.ts', "CredWrite('x')", 'process.kill(pid)')).map((c) => [c.category, Boolean(c.confirmable)]),
+      [['credentials', false], ['pc-control', false]]
+    )
+    // The reviewer's answers: "no" clears a confirmable hit, "yes" or no answer keeps it, hard stops stay.
+    const both = cats(['src/pay.ts'], diffOf('src/pay.ts', 'new Stripe(key)', "db.exec('DELETE FROM tasks')", "CredWrite('x')"))
+    assert.deepEqual(applySafetyAnswers(both, { money: false, 'delete-data': true }).stops.map((c) => c.category), ['credentials', 'delete-data'])
+    assert.deepEqual(applySafetyAnswers(both, {}).stops.map((c) => c.category), ['money', 'credentials', 'delete-data'])
+    const p = parseReviewerVerdict('Fine.\nSAFETY: money: no (a colour stripe)\n**SAFETY:** delete-data: yes\nSUMMARY: x\nVERDICT: PASS')
+    assert.deepEqual(p.safety, { money: false, 'delete-data': true })
+    assert.match(p.body, /SAFETY: money: no/, 'the answers stay in the reviewer note')
   })
 
   await test('reviewer verdict: PASS / CONCERN, summary, anything unclear = CONCERN', () => {
@@ -176,10 +258,12 @@ try {
   }
 
   let verdict = 'PASS'
+  /** Extra lines the stub reviewer writes before SUMMARY (SAFETY answers, Forge #313) */
+  let safetyLines = ''
   const prompts: string[] = []
   const reviewer: Reviewer = async ({ prompt }) => {
     prompts.push(prompt)
-    return { ok: true, output: `Checked the diff.\nSUMMARY: Plain summary ${prompts.length}\nVERDICT: ${verdict}` }
+    return { ok: true, output: `Checked the diff.\n${safetyLines}SUMMARY: Plain summary ${prompts.length}\nVERDICT: ${verdict}` }
   }
   const review = new ReviewService(repo)
   const pipeline = new AutoMergePipeline({ store, review, tasks: repo, reviewer, dbPath, backupDir, forgeDeskRepo: work, distCommand: 'node dist.mjs' })
@@ -223,47 +307,189 @@ try {
     assert.match(merges[1], /Add feature A/)
   })
 
-  await test('reviewer CONCERN → manual: nothing merged, task stays in Review with the reason', async () => {
+  /** The open "Fix and re-hand-back" tasks for `origin`. */
+  const fixTasksOf = (origin: number) =>
+    repo.listTasks({ assignee: 'claude-code' }).filter((t) => t.title.startsWith(`Fix and re-hand-back #${origin}:`))
+  /** A fix task done by "Claude Code": one more commit on the same branch, handed back with a report. */
+  const handBackFix = (fixId: number, branch: string, files: Record<string, string>): void => {
+    g(work, 'switch', '-q', branch)
+    for (const [f, text] of Object.entries(files)) write(work, f, text)
+    commitAll(work, `Forge #${fixId}: fix`)
+    const commit = g(work, 'rev-parse', '--short', 'HEAD')
+    g(work, 'switch', '-q', 'main')
+    repo.addNote(fixId, `## Done: fix\n**Repo:** \`${work}\` · **Branch:** \`${branch}\` · **Commit:** \`${commit}\`\n\n### Needs your attention\n- Nothing.\n`, 'claude-code')
+    repo.updateTask(fixId, { status: 'review' })
+  }
+
+  await test('reviewer CONCERN → exactly one auto-fix task, right after it, on the same branch; 2 rounds, then Matt', async () => {
     verdict = 'CONCERN'
     const before = g(work, 'rev-parse', 'main')
     const t = finished('Risky change', { 'c.txt': 'c\n' })
     const r = await pipeline.run(t.id)
-    verdict = 'PASS'
     assert.equal(r.outcome, 'manual')
     assert.equal(g(work, 'rev-parse', 'main'), before)
     assert.equal(repo.getTask(t.id)!.status, 'review')
-    if (r.outcome === 'manual') assert.match(r.entry.reasons.join(' '), /reviewer raised a concern/)
-    assert.ok(notesOf(t.id).some((n) => n.startsWith('**Auto-merge stopped; left in Review for Matt.**')))
+    if (r.outcome !== 'manual') return
+    assert.match(r.entry.reasons.join(' '), /reviewer raised a concern/)
+    const fixes = fixTasksOf(t.id)
+    assert.equal(fixes.length, 1, 'exactly one fix task')
+    const fix = fixes[0]
+    assert.equal(r.entry.autoFixTaskId, fix.id)
+    assert.match(fix.title, new RegExp(`^Fix and re-hand-back #${t.id}: reviewer concern$`))
+    assert.deepEqual([fix.assignee, fix.status, fix.parentId, fix.priority], ['claude-code', 'todo', ms.id, 'high'])
+    assert.match(fix.description, new RegExp(`Work on the existing branch \`${t.branch}\``))
+    assert.match(fix.description, /Checked the diff\./, 'the reviewer note is in the fix task')
+    assert.match(fix.description, /round 1 of 2/)
+    const order = repo.listTasks({ parentId: ms.id }).sort((a, b) => a.sortOrder - b.sortOrder).map((x) => x.id)
+    assert.equal(order[order.indexOf(t.id) + 1], fix.id, 'right after the current one')
+    assert.ok(notesOf(t.id).some((n) => n.startsWith(`**Auto-merge stopped; auto-fix queued: #${fix.id}**`)))
+    // The Review page shows it.
+    const reviewWithLog = new ReviewService(repo, { autoMergeLog: () => store.log() })
+    assert.deepEqual(reviewWithLog.status(t.id).mergeState, { kind: 'autofix', text: `Auto-fix queued (#${fix.id})`, conflicts: [], fixTaskId: fix.id })
+    // Round 1 hands back; the reviewer still has a concern → round 2, round 1 closed.
+    handBackFix(fix.id, t.branch, { 'c.txt': 'c, renamed\n' })
+    const r2 = await pipeline.run(fix.id)
+    assert.equal(r2.outcome, 'manual')
+    const after2 = fixTasksOf(t.id)
+    assert.equal(after2.length, 2)
+    const fix2 = after2.find((x) => x.id !== fix.id)!
+    assert.match(fix2.title, new RegExp(`^Fix and re-hand-back #${t.id}:`), 'still named after the original task')
+    assert.match(fix2.description, /round 2 of 2/)
+    assert.equal(repo.getTask(fix.id)!.status, 'done', 'round 1 is closed in favour of round 2')
+    assert.equal(reviewWithLog.status(t.id).mergeState?.fixTaskId, fix2.id)
+    // Round 2 hands back, still a concern → no third round: waits for Matt with a clear note.
+    handBackFix(fix2.id, t.branch, { 'c.txt': 'c, renamed again\n' })
+    const r3 = await pipeline.run(fix2.id)
+    verdict = 'PASS'
+    assert.equal(r3.outcome, 'manual')
+    assert.equal(fixTasksOf(t.id).length, 2, 'stops after 2 rounds')
+    if (r3.outcome === 'manual') assert.equal(r3.entry.autoFixTaskId, null)
+    assert.ok(notesOf(fix2.id).some((n) => n.includes('Auto-fix already tried 2 rounds, so it waits for Matt now.')))
+    assert.match(reviewWithLog.status(fix2.id).mergeState?.text ?? '', /^Waiting for Matt: the reviewer raised a concern/)
+    assert.equal(g(work, 'rev-parse', 'main'), before)
+    for (const id of [t.id, fix2.id]) repo.updateTask(id, { status: 'blocked' }) // out of the way
   })
 
-  await test('a failing check → manual: the merge is taken back out', async () => {
+  await test('auto-fix that passes: the fix merges, and the original task is done too', async () => {
+    verdict = 'CONCERN'
+    const t = finished('Easy rename left undone', { 'r.txt': 'old name\n' })
+    await pipeline.run(t.id)
+    verdict = 'PASS'
+    const [fix] = fixTasksOf(t.id)
+    assert.ok(fix)
+    handBackFix(fix.id, t.branch, { 'r.txt': 'new name\n' })
+    const r = await pipeline.run(fix.id)
+    assert.equal(r.outcome, 'merged')
+    assert.equal(readFileSync(join(work, 'r.txt'), 'utf8'), 'new name\n')
+    assert.equal(repo.getTask(fix.id)!.status, 'done')
+    assert.equal(repo.getTask(t.id)!.status, 'done')
+    assert.ok(notesOf(t.id).some((n) => n.startsWith(`Merged through auto-fix #${fix.id}`)))
+  })
+
+  await test('a failing check → auto-fix with the failing output; main never changed', async () => {
     const before = g(work, 'rev-parse', 'main')
+    const v = version(work)
     const t = finished('Breaks the checks', { BREAK: 'x\n' })
     const r = await pipeline.run(t.id)
     assert.equal(r.outcome, 'manual')
-    if (r.outcome === 'manual') assert.match(r.entry.reasons[0], /node check\.mjs.*failed/)
-    assert.equal(g(work, 'rev-parse', 'main'), before, 'main is back where it was')
-    assert.equal(version(work), '0.3.0')
+    if (r.outcome === 'manual') assert.match(r.entry.reasons[0], /node check\.mjs.*failed after merging, also on the re-run/)
+    assert.equal(g(work, 'rev-parse', 'main'), before, 'main is where it was')
+    assert.equal(version(work), v)
     assert.equal(repo.getTask(t.id)!.status, 'review')
     assert.deepEqual(g(work, 'status', '--porcelain'), '')
+    const [fix] = fixTasksOf(t.id)
+    assert.ok(fix, 'a fix task')
+    assert.match(fix.title, /failing check node check\.mjs/)
+    assert.match(fix.description, /check failed: BREAK exists/, 'the failing output is in the fix task')
+    repo.updateTask(t.id, { status: 'blocked' })
+    repo.updateTask(fix.id, { status: 'blocked' })
   })
 
-  await test('a stop condition in the diff (PC control) → manual', async () => {
+  await test('a stop condition in the diff (PC control) → manual, never auto-fixed', async () => {
     const before = g(work, 'rev-parse', 'main')
     const t = finished('Power button', { 'src/power.mjs': "run('shutdown /s /t 0')\n" })
     const r = await pipeline.run(t.id)
     assert.equal(r.outcome, 'manual')
     if (r.outcome === 'manual') assert.match(r.entry.reasons.join(' '), /controls the PC/)
     assert.equal(g(work, 'rev-parse', 'main'), before)
+    assert.equal(fixTasksOf(t.id).length, 0)
+    assert.ok(notesOf(t.id).some((n) => n.startsWith('**Auto-merge stopped; left in Review for Matt.**')))
   })
 
-  await test('a [manual] task / "Matt reviews" spec → manual', async () => {
+  await test('a safety stop plus a reviewer concern → still waits for Matt (no auto-fix)', async () => {
+    verdict = 'CONCERN'
+    const t = finished('Stores a key', { 'src/k.mjs': "CredWrite('x')\n" })
+    const r = await pipeline.run(t.id)
+    verdict = 'PASS'
+    assert.equal(r.outcome, 'manual')
+    assert.equal(fixTasksOf(t.id).length, 0)
+  })
+
+  await test('TFWebsite_2 is always manual: can’t be set to auto, a saved "auto" is ignored', () => {
+    const tf = repo.createTask({ parentId: v.id, title: 'TF Website', repoPath: 'E:\\Coding\\TFWebsite_2' })
+    assert.throws(() => store.setPolicy(tf.id, 'auto'), /always merged by Matt/)
+    db.prepare("INSERT INTO app_settings (key, value) VALUES (?, 'auto') ON CONFLICT(key) DO UPDATE SET value = 'auto'").run(`mergePolicy.${tf.id}`)
+    const p = store.getPolicy(tf.id)
+    assert.deepEqual([p.policy, p.locked], ['manual', true])
+    assert.equal(store.policyForRepo('e:/coding/tfwebsite_2'), 'manual')
+    repo.updateTask(tf.id, { repoPath: null })
+  })
+
+  await test('a [manual] title / [manual] note → manual; "Matt reviews" in the spec text merges (Forge #313)', async () => {
     const t1 = finished('[manual] Change merge rules', { 'd.txt': 'd\n' })
     assert.equal((await pipeline.run(t1.id)).outcome, 'manual')
-    const t2 = finished('Spec says so', { 'e.txt': 'e\n' }, 'Do it. Matt reviews this one himself.')
-    const r = await pipeline.run(t2.id)
+    const t2 = finished('Spec mentions it', { 'e.txt': 'e\n' }, 'Do it. Stop conditions: money, [manual], "Matt reviews".')
+    assert.equal((await pipeline.run(t2.id)).outcome, 'merged', 'words in the description are not a flag')
+    const t3 = finished('Flagged by a note', { 'e3.txt': 'e3\n' })
+    repo.addNote(t3.id, '[manual] I want to look at this one.', 'me')
+    const r = await pipeline.run(t3.id)
     assert.equal(r.outcome, 'manual')
-    if (r.outcome === 'manual') assert.match(r.entry.reasons.join(' '), /Matt reviews/)
+    if (r.outcome === 'manual') assert.match(r.entry.reasons.join(' '), /\[manual\] note/)
+    assert.equal(fixTasksOf(t1.id).length + fixTasksOf(t3.id).length, 0, 'safety stops never auto-fix')
+  })
+
+  await test('keyword hits go to the reviewer: cleared → merged, confirmed or unanswered → Matt (Forge #313)', async () => {
+    const t1 = finished('Pay button', { 'src/pay.mjs': "import Stripe from 'stripe'\nawait stripe.paymentIntents.create({ amount })\n" })
+    safetyLines = 'SAFETY: money: yes (a real Stripe call)\n'
+    const r1 = await pipeline.run(t1.id)
+    assert.equal(r1.outcome, 'manual')
+    if (r1.outcome === 'manual') assert.match(r1.entry.reasons.join(' '), /money.*reviewer confirmed it/)
+    assert.match(prompts[prompts.length - 1], /SAFETY: <flag>: yes/, 'the reviewer was asked about the flag')
+    assert.match(prompts[prompts.length - 1], /- money: /)
+    const t2 = finished('Drop a table', { 'src/db.mjs': 'DROP TABLE tasks;\n' })
+    safetyLines = ''
+    const r2 = await pipeline.run(t2.id)
+    assert.equal(r2.outcome, 'manual', 'an unanswered flag stops the merge')
+    if (r2.outcome === 'manual') assert.match(r2.entry.reasons.join(' '), /deletes user data.*didn’t clear it/)
+    // A hit the keyword check can't tell apart (a game shop's "payments" folder): the reviewer clears it.
+    const t3 = finished('Shop UI', { 'ui/payments/panel.mjs': 'export const panel = 1\n' })
+    safetyLines = 'SAFETY: money: no (a game shop panel, no real payments)\n'
+    const r3 = await pipeline.run(t3.id)
+    safetyLines = ''
+    assert.equal(r3.outcome, 'merged')
+    assert.equal(fixTasksOf(t1.id).length + fixTasksOf(t2.id).length, 0)
+    for (const t of [t1, t2]) repo.updateTask(t.id, { status: 'blocked' })
+  })
+
+  await test('built on unmerged branches it fully contains → merged, the contained tasks done (Forge #313)', async () => {
+    const a = finished('Chain A', { 'chain-a.txt': 'a\n' })
+    // B is built on A (the integration-branch shape): A's tip is inside B.
+    const tb = repo.createTask({ parentId: ms.id, title: 'Chain B', assignee: 'claude-code', description: 'Builds on A.' })
+    const bBranch = `claude/task-${tb.id}-x`
+    g(work, 'switch', '-q', '-c', bBranch, a.branch)
+    write(work, 'chain-b.txt', 'b\n')
+    commitAll(work, `Forge #${tb.id}: Chain B`)
+    const bCommit = g(work, 'rev-parse', '--short', 'HEAD')
+    g(work, 'switch', '-q', 'main')
+    repo.addNote(tb.id, `## Done: Chain B\n**Repo:** \`${work}\` · **Branch:** \`${bBranch}\` · **Commit:** \`${bCommit}\`\n\n### Needs your attention\n- Nothing.\n`, 'claude-code')
+    repo.updateTask(tb.id, { status: 'review' })
+    const r = await pipeline.run(tb.id)
+    assert.equal(r.outcome, 'merged')
+    assert.ok(existsSync(join(work, 'chain-a.txt')) && existsSync(join(work, 'chain-b.txt')))
+    assert.ok(prompts[prompts.length - 1].includes(`contains the unmerged branch(es) ${a.branch}`), 'the reviewer is told')
+    assert.equal(repo.getTask(a.id)!.status, 'done', 'the contained task is done')
+    assert.ok(notesOf(a.id).some((n) => n.startsWith(`Merged via #${tb.id}`)))
+    assert.equal(repo.getTask(tb.id)!.status, 'done')
   })
 
   await test('manual policy: the reviewer still writes a "safe to merge?" note; Matt merges', async () => {
@@ -287,6 +513,7 @@ try {
     store.setPaused(false)
     assert.equal(r.outcome, 'manual')
     if (r.outcome === 'manual') assert.equal(r.entry.reasons[0], 'auto-merge is paused')
+    assert.equal(fixTasksOf(t.id).length, 0, 'paused: never auto-fixed')
     store.setEnabled(false)
     const t2 = finished('While off', { 'h.txt': 'h\n' })
     const notesBefore = notesOf(t2.id).length
@@ -326,18 +553,18 @@ try {
 
   await test('Undo: git revert -m 1 with a later merge on top, version moved forward, rebuild, back in Review', async () => {
     const entry = store.entry(first!.entryId)
-    const beforeVersion = version(work) // 0.4.0 after the migration merge
+    const beforeVersion = version(work) // 0.8.0 after the migration merge (Forge #313's tests merge three more)
     const r = await pipeline.undo(first!.entryId)
     assert.equal(g(work, 'rev-parse', '--abbrev-ref', 'HEAD'), 'main')
     assert.ok(!existsSync(join(work, 'a.txt')), 'feature A is reverted')
     assert.ok(existsSync(join(work, 'b.txt')), 'the later merge stays')
     assert.equal(g(work, 'rev-list', '--parents', '-n', '1', 'HEAD').split(' ').length, 2, 'a plain revert commit')
     assert.match(g(work, 'log', '-1', '--format=%s'), /^Revert auto-merge of claude\/task-\d+-x/)
-    assert.equal(beforeVersion, '0.4.0')
-    assert.equal(version(work), '0.5.0', 'version is newer than anything installed')
-    assert.equal(JSON.parse(readFileSync(join(work, 'package-lock.json'), 'utf8')).packages[''].version, '0.5.0')
-    assert.equal(r.version, '0.5.0')
-    assert.ok(r.build?.ok && existsSync(join(work, 'dist', 'built-0.5.0.txt')), 'rebuilt')
+    assert.equal(beforeVersion, '0.8.0')
+    assert.equal(version(work), '0.9.0', 'version is newer than anything installed')
+    assert.equal(JSON.parse(readFileSync(join(work, 'package-lock.json'), 'utf8')).packages[''].version, '0.9.0')
+    assert.equal(r.version, '0.9.0')
+    assert.ok(r.build?.ok && existsSync(join(work, 'dist', 'built-0.9.0.txt')), 'rebuilt')
     assert.equal(r.backupPath, null, 'that merge had no migration')
     assert.equal(repo.getTask(first!.id)!.status, 'review')
     assert.ok(store.entry(first!.entryId).undoneAt)
@@ -395,7 +622,10 @@ try {
 
   await test('Brief: "Merged today" lists merges (with Undo) and "Needs you: n (reason)"', () => {
     const today = toLocalDateString()
-    const ctx = { since: new Date(0).toISOString(), now: new Date(), today, tasks: repo, autoMerges: store.onDay(today) } as unknown as BriefContext
+    // A few merges plus every fallback (the card shows 6 lines; Forge #313's tests add merges).
+    const runs = store.onDay(today)
+    const sample = [...runs.filter((e) => e.outcome === 'merged').slice(0, 2), ...runs.filter((e) => e.outcome === 'manual' && repo.getTask(e.taskId)?.status === 'review').slice(0, 3)]
+    const ctx = { since: new Date(0).toISOString(), now: new Date(), today, tasks: repo, autoMerges: sample } as unknown as BriefContext
     const card = mergedTodayCard.build(ctx)!
     assert.ok(card)
     assert.equal(card.page, 'review')
