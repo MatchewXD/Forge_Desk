@@ -346,6 +346,38 @@ export class SyncService {
     return outboxCount(this.o.db) > 0 && since >= SYNC_DEBOUNCE_MS
   }
 
+  /**
+   * For processes that aren't the app (MCP server, queue.ts; Forge #304, SYNC_PLAN sections 8-9): one
+   * sync if the last pull is older than `maxAgeMs`, nobody else holds the lease and this process
+   * didn't just try; waits at most `timeoutMs` (then answers from local data; the run finishes in the
+   * background). Returns null without any I/O beyond a file check when sync isn't set up.
+   */
+  async syncIfStale(o: { maxAgeMs: number; timeoutMs: number }): Promise<SyncRunSummary | null> {
+    if (!existsSync(this.configPath)) return null
+    const c = this.readConfig()
+    if (!c || !c.email || !c.firstUploadAt) return null
+    const st = getSyncState(this.o.db)
+    if (!st.enabled || this.running) return null
+    const now = this.o.now().getTime()
+    if (st.lastPullAt && now - Date.parse(st.lastPullAt) < o.maxAgeMs) return null
+    // After a failed / slow try, don't retry on every call (a good run moves lastPullAt instead).
+    if (this.lastRun && this.lastRun.status !== 'ok' && this.lastAttemptAt != null && now - this.lastAttemptAt < o.maxAgeMs) return null
+    if (st.leaseHolder && st.leaseHolder !== this.o.holder && st.leaseUntil && Date.parse(st.leaseUntil) > now) return null
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const timeout = new Promise<SyncRunSummary>((resolve) => {
+      timer = setTimeout(
+        () => resolve({ status: 'skipped', reason: `no answer within ${o.timeoutMs / 1000} s; answering from local data`, pushed: 0, pulled: 0, conflicts: 0, at: new Date(now).toISOString() }),
+        o.timeoutMs
+      )
+      ;(timer as { unref?: () => void }).unref?.()
+    })
+    try {
+      return await Promise.race([this.syncNow(), timeout])
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
   /** The timer: sync when due (see due()). Returns the run, or null when it wasn't time. */
   async tick(now: Date = this.o.now()): Promise<SyncRunSummary | null> {
     return this.due(now) ? this.syncNow() : null
