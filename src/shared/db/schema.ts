@@ -821,6 +821,48 @@ ${SYNC_UID_TABLES.map((t) => `  UPDATE ${t} SET uid = ${UUID_SQL} WHERE uid IS N
   );
   ALTER TABLE queue_state ADD COLUMN runner_id TEXT;
   `
+  },
+  // 28: AI News (Forge #326): followed feeds, their articles, and the stories (cards) articles are
+  // grouped into. Local only. Carries a present() check because other review branches may be open.
+  {
+    present: (db) => hasTable(db, 'ai_news_feeds') && hasTable(db, 'ai_news_items') && hasTable(db, 'ai_news_topics'),
+    sql: `
+  CREATE TABLE ai_news_feeds (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    url              TEXT NOT NULL UNIQUE,
+    title            TEXT NOT NULL DEFAULT '',
+    added_at         TEXT NOT NULL,
+    last_checked_at  TEXT,
+    last_error       TEXT
+  );
+  CREATE TABLE ai_news_topics (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    title            TEXT NOT NULL,
+    summary          TEXT,
+    why              TEXT,
+    tags             TEXT NOT NULL DEFAULT '[]',
+    status           TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','archived','muted')),
+    saved            INTEGER NOT NULL DEFAULT 0,
+    idea_id          INTEGER REFERENCES ideas(id) ON DELETE SET NULL,
+    last_item_at     TEXT NOT NULL,
+    summarized_at    TEXT,
+    created_at       TEXT NOT NULL,
+    updated_at       TEXT NOT NULL
+  );
+  CREATE TABLE ai_news_items (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    feed_id          INTEGER NOT NULL REFERENCES ai_news_feeds(id) ON DELETE CASCADE,
+    guid             TEXT NOT NULL,
+    title            TEXT NOT NULL,
+    url              TEXT NOT NULL,
+    snippet          TEXT NOT NULL DEFAULT '',
+    published_at     TEXT NOT NULL,
+    first_seen_at    TEXT NOT NULL,
+    topic_id         INTEGER REFERENCES ai_news_topics(id) ON DELETE SET NULL,
+    UNIQUE (feed_id, guid)
+  );
+  CREATE INDEX idx_ai_news_items_topic ON ai_news_items(topic_id);
+  `
   }
 ]
 
