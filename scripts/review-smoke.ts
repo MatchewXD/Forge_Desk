@@ -20,6 +20,7 @@ import {
   startedBranch,
   verificationCommands
 } from '../src/shared/review/index.ts'
+import { reportBlocks } from '../src/shared/review/report-blocks.ts'
 
 // Commits made by the tests (and by the merges) need an identity that doesn't depend on the PC.
 Object.assign(process.env, {
@@ -79,6 +80,44 @@ try {
     assert.equal(latestReport([note(1, 'just a note')]), null)
     assert.equal(startedBranch([note(1, 'Started by Claude Code on branch `claude/task-9-y` in `E:/r`.')]), 'claude/task-9-y')
     assert.deepEqual(extractCommands('`git push origin main` `node x.mjs` `src/file.ts` `npx foo`'), ['node x.mjs', 'npx foo'])
+  })
+
+  await test('report Markdown blocks: never hangs (Forge #335), lists / tables / headings / code', () => {
+    // Magus #319's shape: a table inside a list item, then a list item indented 4 spaces.
+    const text = [
+      '### What was built',
+      '- **New word family.**',
+      '  - **Manere** is Linger.',
+      '    - It leaves a hazard:',
+      '',
+      '      | Element | Hazard |',
+      '      | --- | --- |',
+      '      | Fire | burning ground |',
+      '',
+      '    - Earth is refused.',
+      '1. `git switch x`',
+      '```',
+      'code',
+      '```',
+      'A paragraph.'
+    ].join('\n')
+    const blocks = reportBlocks(text)
+    assert.deepEqual(blocks.map((b) => b.kind), ['heading', 'list', 'table', 'list', 'code', 'para'])
+    assert.ok(blocks.some((b) => b.kind === 'list' && b.items.includes('`git switch x`')))
+    assert.ok(blocks.some((b) => b.kind === 'list' && b.items.includes('Earth is refused.')), 'the deep item is shown')
+    assert.ok(blocks.some((b) => b.kind === 'table' && b.text.includes('| Fire | burning ground |')))
+    // Any mix of list / table / blank / indented lines finishes (each step consumes a line).
+    const parts = ['- a', '    - b', '        - c', '| x |', '  text', '', '1. one', '```', '# h', 'plain']
+    let seed = 7
+    for (let n = 0; n < 2000; n++) {
+      const doc: string[] = []
+      for (let j = 0; j < 12; j++) {
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        doc.push(parts[seed % parts.length])
+      }
+      const out = reportBlocks(doc.join('\n'))
+      assert.ok(out.length <= doc.length, 'at most one block per line')
+    }
   })
 
   await test('CLAUDE.md verification commands', () => {
