@@ -41,7 +41,9 @@ Arguments: `$ARGUMENTS`
 ## 3. Pick the item
 
 - If `$ARGUMENTS` contains a task id: `get_task` it. It must be assigned to `claude-code`, have status
-  `todo`, and have the project from step 2 among its `ancestors`. Otherwise explain why and stop.
+  `todo` (or `in_progress` when the /work-queue runner handed it to you: the runner claims a task
+  before handing it out, Forge #310), and have the project from step 2 among its `ancestors`.
+  Otherwise explain why and stop.
 - Otherwise `list_tasks` with `{ "under_id": <project id>, "assignee": "claude-code", "status": "todo" }`
   and choose by:
   1. priority: urgent > high > medium > low

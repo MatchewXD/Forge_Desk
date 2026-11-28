@@ -38,6 +38,7 @@ import {
   hasMigration,
   isMergePolicy,
   parseReviewerVerdict,
+  samePath,
   type AutoMergeEntry,
   type AutoMergeRunning,
   type AutoMergeSettings,
@@ -133,34 +134,49 @@ export class AutoMergeStore {
     return this.settings()
   }
 
-  /** The pipeline running now (its process is alive and it isn't stale), else null. */
+  /**
+   * Running pipelines (Forge #310: one per repo, different repos in parallel): those whose process is
+   * alive and that aren't stale. Stored as a JSON array; the single object an older build wrote is
+   * read too.
+   */
+  runningAll(now: Date = new Date()): AutoMergeRunning[] {
+    return this.readRunning().filter(
+      (r) => (now.getTime() - Date.parse(r.startedAt)) / 1000 <= AUTO_MERGE_STALE_SECONDS && processAlive(r.pid)
+    )
+  }
+
+  /** A pipeline running now (the first one; see runningAll), else null. */
   running(now: Date = new Date()): AutoMergeRunning | null {
-    const raw = this.get(AUTO_MERGE_RUNNING_KEY)
-    if (!raw) return null
-    let r: AutoMergeRunning
-    try {
-      r = JSON.parse(raw) as AutoMergeRunning
-    } catch {
-      return null
-    }
-    if ((now.getTime() - Date.parse(r.startedAt)) / 1000 > AUTO_MERGE_STALE_SECONDS) return null
-    return processAlive(r.pid) ? r : null
+    return this.runningAll(now)[0] ?? null
   }
 
+  /** The pipeline running in `repoPath` now, else null. */
+  runningIn(repoPath: string, now: Date = new Date()): AutoMergeRunning | null {
+    return this.runningAll(now).find((r) => samePath(r.repoPath, repoPath)) ?? null
+  }
+
+  /** Record a run (replacing any marker for the same repo or pid); null clears every marker. */
   setRunning(r: AutoMergeRunning | null): void {
-    this.set(AUTO_MERGE_RUNNING_KEY, r ? JSON.stringify(r) : null)
+    if (!r) return this.set(AUTO_MERGE_RUNNING_KEY, null)
+    const rest = this.runningAll().filter((x) => x.pid !== r.pid && !samePath(x.repoPath, r.repoPath))
+    this.set(AUTO_MERGE_RUNNING_KEY, JSON.stringify([...rest, r]))
   }
 
-  /** Clear the marker only if it is this process's (a newer run may have replaced it). */
+  /** Clear only this process's marker (a newer run may have replaced it). */
   clearRunning(pid: number): void {
+    const rest = this.readRunning().filter((x) => x.pid !== pid)
+    this.set(AUTO_MERGE_RUNNING_KEY, rest.length ? JSON.stringify(rest) : null)
+  }
+
+  private readRunning(): AutoMergeRunning[] {
     const raw = this.get(AUTO_MERGE_RUNNING_KEY)
-    if (!raw) return
+    if (!raw) return []
     try {
-      if ((JSON.parse(raw) as AutoMergeRunning).pid !== pid) return
+      const v = JSON.parse(raw) as AutoMergeRunning | AutoMergeRunning[]
+      return (Array.isArray(v) ? v : [v]).filter((r) => r && typeof r.pid === 'number' && typeof r.startedAt === 'string')
     } catch {
-      // malformed: clear it
+      return []
     }
-    this.set(AUTO_MERGE_RUNNING_KEY, null)
   }
 
   // ----- log -----
@@ -864,7 +880,7 @@ export class AutoMergePipeline {
     const entry = store.entry(entryId)
     if (entry.outcome !== 'merged' || !entry.mergeCommit) throw new TaskError('That run didn’t merge anything')
     if (entry.undoneAt) throw new TaskError(`Already undone (${entry.undoCommit ?? ''})`)
-    if (store.running()) throw new TaskError('Auto-merge is running right now; try again when it finishes')
+    if (store.runningIn(entry.repoPath)) throw new TaskError('Auto-merge is running in this repo right now; try again when it finishes')
     const repoPath = entry.repoPath
     const base = baseBranch(repoPath)
     if (!base) throw new TaskError('No base branch in the repo')

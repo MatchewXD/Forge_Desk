@@ -121,6 +121,7 @@ export const SYNCED_TABLES: readonly SyncTable[] = [
 export const LOCAL_TABLES: readonly string[] = [
   'app_settings',
   'queue_state',
+  'queue_lanes',
   'assets',
   'asset_roots',
   'asset_tags',

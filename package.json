@@ -28,6 +28,7 @@
     "dist": "npm run build && electron-builder --win",
     "install:next-task": "node scripts/install-commands.ts",
     "queue": "node scripts/queue.ts",
+    "lanes": "node scripts/start-lanes.ts",
     "queue:wait": "node scripts/queue.ts wait",
     "install:commands": "node scripts/install-commands.ts",
     "test:queue": "node scripts/queue-smoke.ts",

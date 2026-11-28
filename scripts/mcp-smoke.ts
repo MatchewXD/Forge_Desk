@@ -380,6 +380,33 @@ try {
     new TaskRepository(qdb).queueStop('stopped by the test')
     qdb.close()
   }
+  // Lanes (Forge #310): get_queue_status lists every lane; `lane` picks one (title / repo / id);
+  // set_queue_paused with a lane pauses only that one, without a lane every lane.
+  {
+    const qdb = openDatabase(join(dir, 'test.db'))
+    const qr = new TaskRepository(qdb)
+    const lv = qr.createTask({ title: 'Lane vision' })
+    const lp = qr.createTask({ parentId: lv.id, title: 'Lane Project', repoPath: join(dir, 'lane-repo') })
+    qr.queueStart(1, { lane: lp.id })
+    qr.queueStart(1)
+    qdb.close()
+    qs = await call('get_queue_status')
+    assert.deepEqual(qs.lanes.map((l: any) => [l.projectId, l.projectTitle, l.status]), [[null, null, 'idle'], [lp.id, 'Lane Project', 'idle']])
+    assert.equal((await call('get_queue_status', { lane: 'Lane Project' })).projectId, lp.id)
+    qs = await call('set_queue_paused', { paused: true, lane: 'Lane Project' })
+    assert.deepEqual([qs.projectId, qs.paused, qs.lanes.map((l: any) => l.paused)], [lp.id, true, [false, true]])
+    qs = await call('set_queue_paused', { paused: true })
+    assert.deepEqual(qs.lanes.map((l: any) => l.status), ['paused', 'paused'])
+    qs = await call('set_queue_paused', { paused: false, lane: 'main' })
+    assert.deepEqual(qs.lanes.map((l: any) => l.status), ['idle', 'paused'])
+    await assert.rejects(call('get_queue_status', { lane: 'No such project' }), /No open project/)
+    const qdb2 = openDatabase(join(dir, 'test.db'))
+    const qr2 = new TaskRepository(qdb2)
+    qr2.queueStop('stopped by the test')
+    qr2.queueStop('stopped by the test', new Date(), lp.id)
+    qr2.deleteTask(lv.id)
+    qdb2.close()
+  }
 
   // AI asset library
   let found2 = await call('search_assets', {})

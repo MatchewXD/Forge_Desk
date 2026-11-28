@@ -64,6 +64,17 @@ Let a Claude Code session pick up queued work by itself while you only talk to C
 
 It never pushes or merges. It skips (blocks with a note) tasks whose repo has uncommitted changes, and stops after the time limit or after 3 tasks in a row end blocked.
 
+### Parallel lanes (one runner per project)
+
+One big project can keep the single runner busy for hours while everything else waits. Run a **lane** per project instead: each lane is its own Claude Code session that only takes that project's tasks, so several projects move at once.
+
+- One terminal per project, e.g. `cd E:\Coding\Hex_Arc` → `claude --remote-control "Magus lane"` → `/work-queue Magus Ascendant` (or `/work-queue 8 Magus Ascendant` for 8 hours). The lane is a project title, the repo's folder name or its repo path.
+- A plain `/work-queue` (the main lane) keeps working on every project that no running lane owns.
+- **Start several at once:** `npm run lanes -- "Magus Ascendant" "Forge Desk"` opens one Windows Terminal tab per lane in `E:\Coding` (`--hours N`, default 16; `--dir <folder>`; `--dry-run` only prints the commands). Lanes that are already running are skipped.
+- Rules: one runner per repo (a second lane for the same project refuses to start, and no lane takes a task in a repo another lane is working in); each task is claimed in one database transaction, so two runners never get the same task; auto-merges run one at a time per repo, different repos in parallel.
+- The sidebar badge lists every lane with **Pause** / **Stop**; Claude in chat sees them in `get_queue_status` (`lanes`) and can pause one (`set_queue_paused` with `lane`) or all (without).
+- **Usage:** every running lane uses your Claude plan at the same time. Two lanes use it about twice as fast as one, so more lanes = you reach the plan's limits sooner.
+
 ### Desktop shortcut: Forge Start
 
 Run `npm run install:shortcuts` once (or `npm run install:shortcuts -- -Hours 6` to change the queue length; default 16, max 16; add `-- -Shutdown` to shut the PC down when the run reaches its time limit, off by default). It puts one shortcut on the desktop, **Forge Start** (the Forge Desk icon with an amber play badge), and removes the old **Forge Workday** / **Forge Weekend** shortcuts if they are there. Forge Start opens the Claude desktop app and Forge Desk, then a Windows Terminal tab in `E:\Coding` running `claude --remote-control "Work queue" --permission-mode acceptEdits "/work-queue 16"`, on any day of the week.
