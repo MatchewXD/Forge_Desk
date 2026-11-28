@@ -60,6 +60,8 @@ try {
     ...(result.everFocused ? ['the window took focus'] : [])
   ]
   assert.ok(result.pages.length >= 10, `only ${result.pages.length} pages opened`)
+  // Forge #334: a broken page shows "Something went wrong on this page"; the app keeps working.
+  assert.deepEqual(result.boundary, { shown: true, sidebar: true, cleared: true }, 'error boundary')
   assert.deepEqual(problems, [], 'console errors or a visible window during the test launch')
   assert.equal(result.ok, true)
   // Forge #224: the Tasks page opens with only the visions showing, with fresh prefs and with a

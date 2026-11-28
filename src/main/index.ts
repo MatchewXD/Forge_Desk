@@ -2,7 +2,7 @@ import { app, BrowserWindow, dialog, ipcMain, Notification, powerMonitor, shell 
 import { spawn } from 'node:child_process'
 import { readFile } from 'node:fs/promises'
 import { basename } from 'node:path'
-import { existsSync, unlinkSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, unlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
@@ -143,7 +143,18 @@ import {
 import { BriefService } from '../shared/brief/index.ts'
 import { ALERTS_CREDENTIAL_TARGET, AlertService, type AlertConfig, type AlertSettings } from '../shared/alerts/index.ts'
 import { SYNC_REFRESH_TOKEN_TARGET, SyncService, type SyncConfig, type SyncRunSummary } from '../shared/sync/index.ts'
-import { UPDATE_CHECK_MINUTES, UpdateService, installerFileName, type UpdateStatus } from '../shared/update/index.ts'
+import {
+  CRASH_LOG_FILE,
+  UNRESPONSIVE_GRACE_MS,
+  UPDATE_CHECK_MINUTES,
+  UpdateService,
+  crashLogLine,
+  installerFileName,
+  shouldAutoReload,
+  type CrashEvent,
+  type RecoveryNotice,
+  type UpdateStatus
+} from '../shared/update/index.ts'
 import { AnthropicSummaryClient, validateApiKey } from '../shared/db/watch-anthropic.ts'
 import { CHANNELS, type IpcResult, type WatchSummarizerStatus } from '../preload/api'
 import { registerAssetScheme, setupAssets } from './assets'
@@ -731,6 +742,15 @@ function registerIpc(dbPath: string): void {
   )
   handle(CHANNELS.deleteTask, (id: number) => repo.deleteTask(id))
   handle(CHANNELS.dbPath, () => dbPath)
+  // Forge #334: error boundaries report page errors; the reloaded page asks for its notice once.
+  handle(CHANNELS.reportRendererError, (e: { page?: string; message?: string; stack?: string }) =>
+    logCrash({ kind: 'page-error', page: String(e?.page ?? ''), message: String(e?.message ?? ''), stack: e?.stack ? String(e.stack) : undefined })
+  )
+  handle(CHANNELS.takeRecoveryNotice, () => {
+    const n = recoveryNotice
+    recoveryNotice = null
+    return n
+  })
   handle(CHANNELS.getQueueStatus, () => repo.getQueueStatus())
   handle(CHANNELS.setQueueShutdownWhenDone, (on: boolean) => repo.setQueueShutdownWhenDone(on))
   handle(CHANNELS.setQueuePaused, (paused: boolean, lane: number | null) => {
@@ -1153,6 +1173,67 @@ function watchExternalChanges(): void {
   }, 1500)
 }
 
+// ---- Crash recovery (Forge #334) ----
+// The renderer dying (render-process-gone) or hanging (unresponsive for UNRESPONSIVE_GRACE_MS) used to
+// leave an empty, one-colour window that ignored clicks until Forge Desk was restarted. Now the main
+// process reloads it, at most once a minute, writes every event to logs/crash.log next to the DB (no
+// secrets), and the reloaded page shows "Forge Desk recovered from a crash" once. Not in test launches
+// (they must report a crash, not hide it).
+let crashLogDir = ''
+const autoReloads: number[] = []
+let recoveryNotice: RecoveryNotice | null = null
+
+function crashLogPath(): string {
+  return join(crashLogDir || app.getPath('userData'), CRASH_LOG_FILE)
+}
+
+function logCrash(e: CrashEvent): void {
+  try {
+    const file = crashLogPath()
+    mkdirSync(dirname(file), { recursive: true })
+    appendFileSync(file, `${crashLogLine(e, new Date())}\n`)
+  } catch (err) {
+    console.error('[crash-log] could not write:', err instanceof Error ? err.message : err)
+  }
+  console.error(`[crash] ${e.kind}${e.reason ? `: ${e.reason}` : ''}${e.page ? ` (${e.page})` : ''}${e.message ? ` ${e.message}` : ''}`)
+}
+
+function watchForCrashes(win: BrowserWindow): void {
+  let hung: ReturnType<typeof setTimeout> | null = null
+  const reload = (reason: string): void => {
+    const now = Date.now()
+    if (!shouldAutoReload(autoReloads, now)) {
+      logCrash({ kind: 'reloaded', reason: `not reloading again within a minute (${reason}); restart Forge Desk if it stays empty` })
+      return
+    }
+    autoReloads.push(now)
+    recoveryNotice = { at: new Date(now).toISOString(), reason, logPath: crashLogPath() }
+    logCrash({ kind: 'reloaded', reason })
+    if (!win.isDestroyed()) win.webContents.reload()
+  }
+  win.webContents.on('render-process-gone', (_e, d) => {
+    if (hung) clearTimeout(hung)
+    hung = null
+    logCrash({ kind: 'renderer-gone', reason: `${d.reason} (exit code ${d.exitCode})` })
+    if (d.reason !== 'clean-exit') reload(`the window's renderer ${d.reason === 'oom' ? 'ran out of memory' : d.reason}`)
+  })
+  win.on('unresponsive', () => {
+    logCrash({ kind: 'unresponsive', reason: `no response; ending it after ${UNRESPONSIVE_GRACE_MS / 1000} s if it stays stuck` })
+    if (hung) return
+    hung = setTimeout(() => {
+      hung = null
+      // A hung renderer can't reload itself: end it, and render-process-gone reloads the window.
+      if (!win.isDestroyed()) win.webContents.forcefullyCrashRenderer()
+    }, UNRESPONSIVE_GRACE_MS)
+  })
+  win.on('responsive', () => {
+    if (!hung) return
+    clearTimeout(hung)
+    hung = null
+    logCrash({ kind: 'responsive', reason: 'it recovered by itself' })
+  })
+}
+
 function createWindow(): void {
   const mode = windowModeOptions(testLaunch)
   mainWindow = new BrowserWindow({
@@ -1185,6 +1266,7 @@ function createWindow(): void {
   if (showWhenReady(testLaunch)) mainWindow.on('ready-to-show', () => mainWindow?.show())
   else void runTestLaunch(mainWindow)
   mainWindow.on('closed', () => (mainWindow = null))
+  if (!testLaunch) watchForCrashes(mainWindow)
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
     // Links (also from the sandboxed email frame) open in the default browser; web and mail links only.
     if (/^(https?:|mailto:)/i.test(url)) void shell.openExternal(url)
@@ -1263,6 +1345,22 @@ async function runTestLaunch(win: BrowserWindow): Promise<void> {
       entry.visible = win.isVisible()
       result.pages.push(entry)
     }
+    // Forge #334: a page that throws shows its error boundary, the app around it keeps working, and
+    // the next page is fine. The deliberate error's console output isn't counted as a failure.
+    current = []
+    const js = (code: string): Promise<unknown> => win.webContents.executeJavaScript(code)
+    const boundaryShown = "document.body.innerText.includes('Something went wrong on this page')"
+    await js(`window.__forgeTest.go('brief')`)
+    await sleep(800)
+    await js('window.__forgeTest.crash()')
+    await sleep(800)
+    const shown = Boolean(await js(boundaryShown))
+    const sidebar = Boolean(await js("Boolean(document.querySelector('.sidebar'))"))
+    await js(`window.__forgeTest.go('now')`)
+    await sleep(800)
+    const cleared = !(await js(boundaryShown))
+    result.boundary = { shown, sidebar, cleared }
+    if (!shown || !sidebar || !cleared) result.errors.push(`error boundary check failed: ${JSON.stringify(result.boundary)}`)
     current = result.errors
   } catch (err) {
     result.errors.push((err as Error).message)
@@ -1331,6 +1429,7 @@ app.whenReady().then(() => {
   removeStrayStartMenuShortcuts()
   repairStartMenuShortcut()
   const dbPath = defaultDbPath()
+  crashLogDir = dbPath === ':memory:' ? '' : dirname(dbPath)
   // A DB backup restore asked for from an auto-merge Undo happens here, before the DB is opened.
   if (!testLaunch && dbPath !== ':memory:') {
     try {

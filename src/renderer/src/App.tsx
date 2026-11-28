@@ -28,6 +28,7 @@ import { MapView } from './views/MapView'
 import { NowView } from './views/NowView'
 import { HealthView } from './views/HealthView'
 import { UpdateBanner } from './components/UpdateBanner'
+import { ErrorBoundary, TestCrash } from './components/ErrorBoundary'
 import { DayJobPrompt } from './components/DayJob'
 import { ancestorIds, countCompleted, indexTree, loadPref, savePref } from './lib'
 import type { AddTarget } from './components/TaskTree'
@@ -67,9 +68,21 @@ export default function App(): React.JSX.Element {
   const index = useMemo(() => indexTree(forge.tree), [forge.tree])
 
   // Test launches (Forge #207): the hidden `--test-launch` run opens every page through this hook.
+  // crash() (Forge #334) makes the current page throw once, to check its error boundary.
+  const [testCrash, setTestCrash] = useState<View | null>(null)
   useEffect(() => {
-    ;(window as unknown as { __forgeTest?: unknown }).__forgeTest = { pages: [...VIEWS], go: navigateTo }
+    ;(window as unknown as { __forgeTest?: unknown }).__forgeTest = { pages: [...VIEWS], go: navigateTo, crash: () => setTestCrash(view) }
   })
+
+  // Forge #334: after the main process reloaded a crashed / hung window, say so once.
+  useEffect(() => {
+    void window.forge
+      .takeRecoveryNotice()
+      .then((n) => {
+        if (n) forge.notify({ kind: 'error', text: `Forge Desk recovered from a crash (${n.reason}). Details: ${n.logPath}` })
+      })
+      .catch(() => undefined)
+  }, [])
 
   // First run with no saved expansion (and "starts collapsed" off): open visions and projects.
   useEffect(() => {
@@ -173,6 +186,10 @@ export default function App(): React.JSX.Element {
           onFocus={() => setFocus(true)}
         />
         <main className="content">
+          {/* Forge #334: each page has its own error boundary (a new one per page), so one broken page
+              never blanks the app. */}
+          <ErrorBoundary key={view} name={view}>
+          {testCrash === view && <TestCrash />}
           {!forge.loaded ? null : view === 'brief' ? (
             <BriefView onOpenTask={openTask} onNavigate={navigateTo} today={today} onOpenUpNext={() => navigate('upnext')} />
           ) : view === 'now' ? (
@@ -234,6 +251,7 @@ export default function App(): React.JSX.Element {
               setAddTarget={setAddTarget}
             />
           )}
+          </ErrorBoundary>
         </main>
         <UpdateBanner />
         {focus && forge.loaded && <FocusView onExit={() => setFocus(false)} />}
