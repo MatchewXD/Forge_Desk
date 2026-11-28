@@ -419,6 +419,10 @@ Each task: own branch, tests in the repo's style, no network in tests, verificat
 9. **Mobile: item detail, notes, timer.**
 10. **Deploy config.** `vercel.json` (SPA fallback, cache headers for the service worker, CSP allowing
     only the Supabase project URL), README section; Matt connects Vercel (section 14).
+    *As built (Forge #308):* `vercel.json` is generated from `src/mobile/deploy.ts`. vercel.json can't read
+    env vars, so its CSP header allows `https://*.supabase.co`, and the build adds a `<meta>` CSP that allows
+    only the project in `VITE_SUPABASE_URL` (the browser enforces both). README "Phone app: one-time
+    Supabase + Vercel setup" has the click-by-click steps.
 11. **Backups.** Daily `VACUUM INTO` snapshots with retention, "Download server copy" (or documented
     `supabase db dump`), restore steps in CLAUDE.md.
 
