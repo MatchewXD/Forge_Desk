@@ -28,6 +28,10 @@
 // another lane is working in, and skips repos with a running auto-merge (merges in different repos
 // run in parallel, one at a time per repo). `status` lists every lane under `lanes`.
 //
+// Phone sync (Forge #304, docs/SYNC_PLAN.md section 9): when Settings › Sync is set up, `wait` pulls
+// about every 5 minutes (same lease as the app, at most 60 s per try), so an item queued from the phone
+// is picked up even with the Forge Desk window closed. Not set up = one file check, nothing else.
+//
 // `npm run queue:wait` = `node scripts/queue.ts wait`. Uses the same DB as the app
 // (FORGE_DESK_DB to override). FORGE_DESK_QUEUE_POLL_SECONDS overrides the poll interval (tests).
 //
@@ -67,6 +71,7 @@ import { AutoMergePipeline, AutoMergeStore, ReviewService } from '../src/shared/
 import { WindowsCredentialStore } from '../src/shared/db/watch-keystore.ts'
 import { ALERTS_CREDENTIAL_TARGET, AlertService } from '../src/shared/alerts/index.ts'
 import { QUEUE_EMPTY_MESSAGE, notify, queueStoppedMessage } from './notify.ts'
+import { SYNC_REFRESH_TOKEN_TARGET, SyncService } from '../src/shared/sync/index.ts'
 
 const MAX_BLOCKED_IN_A_ROW = 3
 const args = process.argv.slice(2)
@@ -82,6 +87,23 @@ const dbPath = defaultDbPath()
 const db = openDatabase(dbPath)
 const repo = new TaskRepository(db)
 const autoMerge = new AutoMergeStore(db, repo)
+const credPrefix = process.env.FORGE_DESK_CRED_PREFIX
+const sync = new SyncService({
+  db,
+  dir: dbPath === ':memory:' ? tmpdir() : dirname(dbPath),
+  store: new WindowsCredentialStore(credPrefix ? `${credPrefix}/Sync refresh token` : SYNC_REFRESH_TOKEN_TARGET, 'Forge Desk sync sign-in (Supabase refresh token)'),
+  holder: `queue:${process.pid}`
+})
+/** Pull from the phone sync about every 5 minutes (Forge #304). Never throws; prints nothing. */
+async function syncTick(): Promise<void> {
+  if (dbPath === ':memory:') return
+  try {
+    await sync.syncIfStale({ maxAgeMs: QUEUE_SYNC_MINUTES * 60_000, timeoutMs: 60_000 })
+  } catch {
+    // offline / not signed in: the queue just works from local data
+  }
+}
+const QUEUE_SYNC_MINUTES = Number(process.env.FORGE_DESK_QUEUE_SYNC_MINUTES ?? 5)
 const alerts =
   process.env.FORGE_DESK_ALERTS === 'off'
     ? null
@@ -247,6 +269,7 @@ async function wait(): Promise<void> {
   const skipped: { taskId: number; title: string; reason: string }[] = []
   const notice: { notified?: string } = {}
   for (;;) {
+    await syncTick()
     const q = repo.queueHeartbeat(new Date(), lane)
     if (q.status === 'stopped') {
       return print({ event: 'stopped', reason: q.stoppedReason, skipped, ...shutdownIfDue(), ...stoppedNotice(q.stoppedReason) })
