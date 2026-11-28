@@ -1,6 +1,7 @@
 // A small, safe Markdown renderer for Review report notes (the Idea Vault uses Markdown.tsx): headings, lists, fenced code, paragraphs,
-// and inline `code`, **bold** and [links](url). Builds React elements (no innerHTML).
+// tables (as text), and inline `code`, **bold** and [links](url). Builds React elements (no innerHTML).
 import type { ReactNode } from 'react'
+import { reportBlocks } from '@shared/review/report-blocks.ts'
 
 function inline(text: string, keyBase: string): ReactNode[] {
   const out: ReactNode[] = []
@@ -26,60 +27,33 @@ function inline(text: string, keyBase: string): ReactNode[] {
   return out
 }
 
-const LIST_ITEM = /^(\s*)([-*+]|\d+[.)])\s+(.*)$/
-
 export function ReportMarkdown({ text, className }: { text: string; className?: string }): React.JSX.Element {
-  const lines = text.split(/\r?\n/)
-  const blocks: ReactNode[] = []
-  let i = 0
-  let key = 0
-  while (i < lines.length) {
-    const line = lines[i]
-    const k = `b${key++}`
-    if (!line.trim()) {
-      i++
-      continue
-    }
-    if (/^```/.test(line.trim())) {
-      const body: string[] = []
-      i++
-      while (i < lines.length && !/^```/.test(lines[i].trim())) body.push(lines[i++])
-      i++
-      blocks.push(
+  // The block structure comes from a pure parser that can't hang on any input (Forge #335).
+  const blocks = reportBlocks(text).map((b, n) => {
+    const k = `b${n}`
+    if (b.kind === 'code') {
+      return (
         <pre key={k} className="md-code">
-          {body.join('\n')}
+          {b.text}
         </pre>
       )
-      continue
     }
-    const h = /^(#{1,6})\s+(.*)$/.exec(line)
-    if (h) {
-      const level = Math.min(h[1].length + 2, 6)
-      const Tag = `h${level}` as 'h3' | 'h4' | 'h5' | 'h6'
-      blocks.push(<Tag key={k}>{inline(h[2], k)}</Tag>)
-      i++
-      continue
+    if (b.kind === 'table') {
+      return (
+        <pre key={k} className="md-code md-table">
+          {b.text}
+        </pre>
+      )
     }
-    const li = LIST_ITEM.exec(line)
-    if (li) {
-      const ordered = /\d/.test(li[2])
-      const items: string[] = []
-      while (i < lines.length) {
-        const m = LIST_ITEM.exec(lines[i])
-        if (m && m[1].length < 4) items.push(m[3])
-        else if (lines[i].trim() && /^\s+/.test(lines[i]) && items.length) items[items.length - 1] += ` ${lines[i].trim()}`
-        else break
-        i++
-      }
-      const children = items.map((t, j) => <li key={j}>{inline(t, `${k}-${j}`)}</li>)
-      blocks.push(ordered ? <ol key={k}>{children}</ol> : <ul key={k}>{children}</ul>)
-      continue
+    if (b.kind === 'heading') {
+      const Tag = `h${Math.min(b.level + 2, 6)}` as 'h3' | 'h4' | 'h5' | 'h6'
+      return <Tag key={k}>{inline(b.text, k)}</Tag>
     }
-    const para: string[] = []
-    while (i < lines.length && lines[i].trim() && !/^(#{1,6}\s|```)/.test(lines[i]) && !LIST_ITEM.test(lines[i])) {
-      para.push(lines[i++].trim())
+    if (b.kind === 'list') {
+      const children = b.items.map((t, j) => <li key={j}>{inline(t, `${k}-${j}`)}</li>)
+      return b.ordered ? <ol key={k}>{children}</ol> : <ul key={k}>{children}</ul>
     }
-    blocks.push(<p key={k}>{inline(para.join(' '), k)}</p>)
-  }
+    return <p key={k}>{inline(b.text, k)}</p>
+  })
   return <div className={`markdown${className ? ` ${className}` : ''}`}>{blocks}</div>
 }
