@@ -21,6 +21,8 @@ const api: ForgeApi = {
   addNote: (taskId, text, author) => call(CHANNELS.addNote, taskId, text, author),
   deleteTask: (id) => call(CHANNELS.deleteTask, id),
   dbPath: () => call(CHANNELS.dbPath),
+  reportRendererError: (e) => call(CHANNELS.reportRendererError, e),
+  takeRecoveryNotice: () => call(CHANNELS.takeRecoveryNotice),
   getQueueStatus: () => call(CHANNELS.getQueueStatus),
   setQueueShutdownWhenDone: (on) => call(CHANNELS.setQueueShutdownWhenDone, on),
   setQueuePaused: (paused, lane) => call(CHANNELS.setQueuePaused, paused, lane),
@@ -217,6 +219,35 @@ const api: ForgeApi = {
       const listener = (): void => cb()
       ipcRenderer.on(CHANNELS.syncChanged, listener)
       return () => ipcRenderer.removeListener(CHANNELS.syncChanged, listener)
+    }
+  },
+  watchLater: {
+    save: (videoId) => call(CHANNELS.watchLaterSave, videoId),
+    watched: (videoId) => call(CHANNELS.watchLaterWatched, videoId),
+    remove: (videoId) => call(CHANNELS.watchLaterRemove, videoId),
+    reorder: (videoIds) => call(CHANNELS.watchLaterReorder, videoIds),
+    retry: (videoId) => call(CHANNELS.watchLaterRetry, videoId),
+    youtubeStatus: () => call(CHANNELS.youtubePlaylistStatus),
+    youtubeSaveClient: (clientId, clientSecret) => call(CHANNELS.youtubePlaylistSaveClient, clientId, clientSecret),
+    youtubeConnect: () => call(CHANNELS.youtubePlaylistConnect),
+    youtubePlaylists: () => call(CHANNELS.youtubePlaylistList),
+    youtubeSetPlaylist: (p) => call(CHANNELS.youtubePlaylistSet, p),
+    youtubeDisconnect: () => call(CHANNELS.youtubePlaylistDisconnect)
+  },
+  aiNews: {
+    get: () => call(CHANNELS.aiNewsGet),
+    refresh: () => call(CHANNELS.aiNewsRefresh),
+    gotIt: (id) => call(CHANNELS.aiNewsGotIt, id),
+    mute: (id) => call(CHANNELS.aiNewsMute, id),
+    restore: (id) => call(CHANNELS.aiNewsRestore, id),
+    setSaved: (id, saved) => call(CHANNELS.aiNewsSetSaved, id, saved),
+    addToIdeas: (id) => call(CHANNELS.aiNewsAddToIdeas, id),
+    addFeed: (url, title) => call(CHANNELS.aiNewsAddFeed, url, title),
+    removeFeed: (id) => call(CHANNELS.aiNewsRemoveFeed, id),
+    onChanged: (cb) => {
+      const listener = (): void => cb()
+      ipcRenderer.on(CHANNELS.aiNewsChanged, listener)
+      return () => ipcRenderer.removeListener(CHANNELS.aiNewsChanged, listener)
     }
   },
   alerts: {

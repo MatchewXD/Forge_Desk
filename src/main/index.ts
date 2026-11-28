@@ -2,7 +2,7 @@ import { app, BrowserWindow, dialog, ipcMain, Notification, powerMonitor, shell 
 import { spawn } from 'node:child_process'
 import { readFile } from 'node:fs/promises'
 import { basename } from 'node:path'
-import { existsSync, unlinkSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, unlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
@@ -70,6 +70,12 @@ import {
   WatchSummarizer,
   HotTopicRepository,
   HotTopicsRunner,
+  YoutubePlaylistService,
+  YOUTUBE_OAUTH_CREDENTIAL_TARGET,
+  saveForLaterAndSync,
+  syncWatchLater,
+  AiNewsRepository,
+  AiNewsRunner,
   WindowsCredentialStore,
   findYtDlp,
   WATCH_CHECK_INTERVAL_MINUTES,
@@ -143,7 +149,18 @@ import {
 import { BriefService } from '../shared/brief/index.ts'
 import { ALERTS_CREDENTIAL_TARGET, AlertService, type AlertConfig, type AlertSettings } from '../shared/alerts/index.ts'
 import { SYNC_REFRESH_TOKEN_TARGET, SyncService, type SyncConfig, type SyncRunSummary } from '../shared/sync/index.ts'
-import { UPDATE_CHECK_MINUTES, UpdateService, installerFileName, type UpdateStatus } from '../shared/update/index.ts'
+import {
+  CRASH_LOG_FILE,
+  UNRESPONSIVE_GRACE_MS,
+  UPDATE_CHECK_MINUTES,
+  UpdateService,
+  crashLogLine,
+  installerFileName,
+  shouldAutoReload,
+  type CrashEvent,
+  type RecoveryNotice,
+  type UpdateStatus
+} from '../shared/update/index.ts'
 import { AnthropicSummaryClient, validateApiKey } from '../shared/db/watch-anthropic.ts'
 import { CHANNELS, type IpcResult, type WatchSummarizerStatus } from '../preload/api'
 import { registerAssetScheme, setupAssets } from './assets'
@@ -175,6 +192,8 @@ let autoMergePipeline: AutoMergePipeline
 let brief: BriefService
 /** Phone alerts (Forge #315): ntfy push when work gets stuck; server + topic in Credential Manager only. */
 let alerts: AlertService
+/** Watch later → Matt's YouTube playlist (Forge #328); sign-in in Credential Manager only */
+let youtubePlaylist: YoutubePlaylistService
 /** The merge queue (Forge #325): Review-page merges run in the background, one at a time per repo. */
 let mergeQueue: MergeQueue
 /** Settings › Sync (Forge #303): the phone-sync connection; refresh token in Credential Manager only. */
@@ -184,6 +203,9 @@ let lastUpdate: UpdateStatus | null = null
 let summarizer: WatchSummarizer
 let hotTopics: HotTopicRepository
 let hotRunner: HotTopicsRunner
+/** AI News (Forge #326): AI news feeds grouped into story cards, refreshed each morning */
+let aiNews: AiNewsRepository
+let aiNewsRunner: AiNewsRunner
 // The Anthropic API key lives in Windows Credential Manager; it's read once and kept only in this
 // process's memory (undefined = not read yet). It never goes to the renderer, the DB or a log.
 let keyStore: ApiKeyStore
@@ -528,6 +550,26 @@ function schedulePhoneAlerts(): void {
   setInterval(() => void tick(), 30_000)
 }
 
+// ---- AI News (Forge #326): refresh once each morning (checked every 15 min) and on Refresh now ----
+async function refreshAiNews(): Promise<void> {
+  try {
+    await aiNewsRunner.run()
+  } catch (err) {
+    console.error('[ai-news] refresh failed:', err instanceof Error ? err.message : err)
+  } finally {
+    mainWindow?.webContents.send(CHANNELS.aiNewsChanged)
+    mainWindow?.webContents.send(CHANNELS.dbChanged)
+  }
+}
+
+function scheduleAiNews(): void {
+  const tick = (): void => {
+    if (aiNews.dailyDue(new Date())) void refreshAiNews()
+  }
+  setTimeout(tick, 15_000)
+  setInterval(tick, 15 * 60_000)
+}
+
 function scheduleHealthReminders(): void {
   const fired = new Set<string>()
   const tick = (): void => {
@@ -731,6 +773,15 @@ function registerIpc(dbPath: string): void {
   )
   handle(CHANNELS.deleteTask, (id: number) => repo.deleteTask(id))
   handle(CHANNELS.dbPath, () => dbPath)
+  // Forge #334: error boundaries report page errors; the reloaded page asks for its notice once.
+  handle(CHANNELS.reportRendererError, (e: { page?: string; message?: string; stack?: string }) =>
+    logCrash({ kind: 'page-error', page: String(e?.page ?? ''), message: String(e?.message ?? ''), stack: e?.stack ? String(e.stack) : undefined })
+  )
+  handle(CHANNELS.takeRecoveryNotice, () => {
+    const n = recoveryNotice
+    recoveryNotice = null
+    return n
+  })
   handle(CHANNELS.getQueueStatus, () => repo.getQueueStatus())
   handle(CHANNELS.setQueueShutdownWhenDone, (on: boolean) => repo.setQueueShutdownWhenDone(on))
   handle(CHANNELS.setQueuePaused, (paused: boolean, lane: number | null) => {
@@ -747,6 +798,29 @@ function registerIpc(dbPath: string): void {
   handle(CHANNELS.getWebsiteTaskboard, (refresh?: boolean) => website.getTaskboard({ refresh }))
   handle(CHANNELS.getWatchList, () => watch.getWatchList())
   handle(CHANNELS.markWatched, (videoId: string) => watch.markWatched([videoId])[0])
+  // Watch later (Forge #328): saved locally first; a YouTube video then goes onto the playlist.
+  const laterChanged = <T>(out: T): T => {
+    mainWindow?.webContents.send(CHANNELS.dbChanged)
+    return out
+  }
+  handle(CHANNELS.watchLaterSave, async (videoId: string) => laterChanged(await saveForLaterAndSync(watch, youtubePlaylist, videoId)))
+  handle(CHANNELS.watchLaterWatched, (videoId: string) => laterChanged(void watch.watchLaterWatched(videoId)))
+  handle(CHANNELS.watchLaterRemove, (videoId: string) => laterChanged(watch.removeWatchLater(videoId)))
+  handle(CHANNELS.watchLaterReorder, (videoIds: string[]) => laterChanged(watch.reorderWatchLater(videoIds)))
+  handle(CHANNELS.watchLaterRetry, async (videoId: string) => {
+    const item = watch.listWatchLater().find((i) => i.video.videoId === videoId)
+    if (!item) throw new Error('That video isn’t on Watch later any more')
+    return laterChanged(await syncWatchLater(watch, youtubePlaylist, { ...item, youtube: 'none' }))
+  })
+  handle(CHANNELS.youtubePlaylistStatus, () => youtubePlaylist.status())
+  handle(CHANNELS.youtubePlaylistSaveClient, (clientId: string, clientSecret: string) => youtubePlaylist.saveClient(clientId, clientSecret))
+  handle(CHANNELS.youtubePlaylistConnect, () => youtubePlaylist.connect())
+  handle(CHANNELS.youtubePlaylistList, () => youtubePlaylist.listPlaylists())
+  handle(CHANNELS.youtubePlaylistSet, async (p: { id: string; title: string }) => {
+    youtubePlaylist.setPlaylist(p)
+    return youtubePlaylist.status()
+  })
+  handle(CHANNELS.youtubePlaylistDisconnect, () => youtubePlaylist.disconnect())
   handle(CHANNELS.markUnwatched, (videoId: string) => watch.markUnwatched(videoId))
   handle(CHANNELS.removeWatchChannel, (channelId: string) => watch.removeChannel(channelId))
   handle(CHANNELS.setWatchHideShorts, (channelId: string, hide: boolean) => watch.setHideShorts(channelId, hide))
@@ -1076,6 +1150,24 @@ function registerIpc(dbPath: string): void {
     runHotTopics()
     return changed(t)
   })
+  // AI News (Forge #326)
+  const newsChanged = <T>(out: T): T => {
+    mainWindow?.webContents.send(CHANNELS.aiNewsChanged)
+    mainWindow?.webContents.send(CHANNELS.dbChanged)
+    return out
+  }
+  handle(CHANNELS.aiNewsGet, () => aiNews.overview())
+  handle(CHANNELS.aiNewsRefresh, async () => {
+    await refreshAiNews()
+    return aiNews.overview()
+  })
+  handle(CHANNELS.aiNewsGotIt, (id: number) => newsChanged(aiNews.gotIt(id)))
+  handle(CHANNELS.aiNewsMute, (id: number) => newsChanged(aiNews.mute(id)))
+  handle(CHANNELS.aiNewsRestore, (id: number) => newsChanged(aiNews.restore(id)))
+  handle(CHANNELS.aiNewsSetSaved, (id: number, saved: boolean) => newsChanged(aiNews.setSaved(id, saved)))
+  handle(CHANNELS.aiNewsAddToIdeas, (id: number) => newsChanged(aiNews.addToIdeas(id, ideas)))
+  handle(CHANNELS.aiNewsAddFeed, (url: string, title?: string) => newsChanged(aiNews.addFeed(url, title ?? '')))
+  handle(CHANNELS.aiNewsRemoveFeed, (id: number) => newsChanged(aiNews.removeFeed(id)))
   handle(CHANNELS.retryHotTopicResearch, (id: number) => {
     const t = hotTopics.retryResearch(id)
     runHotTopics()
@@ -1153,6 +1245,67 @@ function watchExternalChanges(): void {
   }, 1500)
 }
 
+// ---- Crash recovery (Forge #334) ----
+// The renderer dying (render-process-gone) or hanging (unresponsive for UNRESPONSIVE_GRACE_MS) used to
+// leave an empty, one-colour window that ignored clicks until Forge Desk was restarted. Now the main
+// process reloads it, at most once a minute, writes every event to logs/crash.log next to the DB (no
+// secrets), and the reloaded page shows "Forge Desk recovered from a crash" once. Not in test launches
+// (they must report a crash, not hide it).
+let crashLogDir = ''
+const autoReloads: number[] = []
+let recoveryNotice: RecoveryNotice | null = null
+
+function crashLogPath(): string {
+  return join(crashLogDir || app.getPath('userData'), CRASH_LOG_FILE)
+}
+
+function logCrash(e: CrashEvent): void {
+  try {
+    const file = crashLogPath()
+    mkdirSync(dirname(file), { recursive: true })
+    appendFileSync(file, `${crashLogLine(e, new Date())}\n`)
+  } catch (err) {
+    console.error('[crash-log] could not write:', err instanceof Error ? err.message : err)
+  }
+  console.error(`[crash] ${e.kind}${e.reason ? `: ${e.reason}` : ''}${e.page ? ` (${e.page})` : ''}${e.message ? ` ${e.message}` : ''}`)
+}
+
+function watchForCrashes(win: BrowserWindow): void {
+  let hung: ReturnType<typeof setTimeout> | null = null
+  const reload = (reason: string): void => {
+    const now = Date.now()
+    if (!shouldAutoReload(autoReloads, now)) {
+      logCrash({ kind: 'reloaded', reason: `not reloading again within a minute (${reason}); restart Forge Desk if it stays empty` })
+      return
+    }
+    autoReloads.push(now)
+    recoveryNotice = { at: new Date(now).toISOString(), reason, logPath: crashLogPath() }
+    logCrash({ kind: 'reloaded', reason })
+    if (!win.isDestroyed()) win.webContents.reload()
+  }
+  win.webContents.on('render-process-gone', (_e, d) => {
+    if (hung) clearTimeout(hung)
+    hung = null
+    logCrash({ kind: 'renderer-gone', reason: `${d.reason} (exit code ${d.exitCode})` })
+    if (d.reason !== 'clean-exit') reload(`the window's renderer ${d.reason === 'oom' ? 'ran out of memory' : d.reason}`)
+  })
+  win.on('unresponsive', () => {
+    logCrash({ kind: 'unresponsive', reason: `no response; ending it after ${UNRESPONSIVE_GRACE_MS / 1000} s if it stays stuck` })
+    if (hung) return
+    hung = setTimeout(() => {
+      hung = null
+      // A hung renderer can't reload itself: end it, and render-process-gone reloads the window.
+      if (!win.isDestroyed()) win.webContents.forcefullyCrashRenderer()
+    }, UNRESPONSIVE_GRACE_MS)
+  })
+  win.on('responsive', () => {
+    if (!hung) return
+    clearTimeout(hung)
+    hung = null
+    logCrash({ kind: 'responsive', reason: 'it recovered by itself' })
+  })
+}
+
 function createWindow(): void {
   const mode = windowModeOptions(testLaunch)
   mainWindow = new BrowserWindow({
@@ -1185,6 +1338,7 @@ function createWindow(): void {
   if (showWhenReady(testLaunch)) mainWindow.on('ready-to-show', () => mainWindow?.show())
   else void runTestLaunch(mainWindow)
   mainWindow.on('closed', () => (mainWindow = null))
+  if (!testLaunch) watchForCrashes(mainWindow)
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
     // Links (also from the sandboxed email frame) open in the default browser; web and mail links only.
     if (/^(https?:|mailto:)/i.test(url)) void shell.openExternal(url)
@@ -1263,6 +1417,22 @@ async function runTestLaunch(win: BrowserWindow): Promise<void> {
       entry.visible = win.isVisible()
       result.pages.push(entry)
     }
+    // Forge #334: a page that throws shows its error boundary, the app around it keeps working, and
+    // the next page is fine. The deliberate error's console output isn't counted as a failure.
+    current = []
+    const js = (code: string): Promise<unknown> => win.webContents.executeJavaScript(code)
+    const boundaryShown = "document.body.innerText.includes('Something went wrong on this page')"
+    await js(`window.__forgeTest.go('brief')`)
+    await sleep(800)
+    await js('window.__forgeTest.crash()')
+    await sleep(800)
+    const shown = Boolean(await js(boundaryShown))
+    const sidebar = Boolean(await js("Boolean(document.querySelector('.sidebar'))"))
+    await js(`window.__forgeTest.go('now')`)
+    await sleep(800)
+    const cleared = !(await js(boundaryShown))
+    result.boundary = { shown, sidebar, cleared }
+    if (!shown || !sidebar || !cleared) result.errors.push(`error boundary check failed: ${JSON.stringify(result.boundary)}`)
     current = result.errors
   } catch (err) {
     result.errors.push((err as Error).message)
@@ -1331,6 +1501,7 @@ app.whenReady().then(() => {
   removeStrayStartMenuShortcuts()
   repairStartMenuShortcut()
   const dbPath = defaultDbPath()
+  crashLogDir = dbPath === ':memory:' ? '' : dirname(dbPath)
   // A DB backup restore asked for from an auto-merge Undo happens here, before the DB is opened.
   if (!testLaunch && dbPath !== ':memory:') {
     try {
@@ -1400,6 +1571,7 @@ app.whenReady().then(() => {
     ideas,
     dayJob,
     hotTopics: { listHot: (now: Date) => hotTopics.listHot(now) },
+    aiNews: { top: (n?: number) => aiNews.top(n) },
     health,
     autoMerges: { onDay: (day: string) => autoMerge.onDay(day) }
   })
@@ -1416,6 +1588,33 @@ app.whenReady().then(() => {
     onProgress: pushSummarizer
   })
   hotTopics = new HotTopicRepository(db, watch)
+  youtubePlaylist = new YoutubePlaylistService({
+    store: new WindowsCredentialStore(YOUTUBE_OAUTH_CREDENTIAL_TARGET, 'Forge Desk Watch later YouTube sign-in'),
+    settings: {
+      get: () => {
+        const row = db.prepare("SELECT value FROM app_settings WHERE key = 'watch.laterPlaylist'").get() as { value: string } | undefined
+        try {
+          return row ? (JSON.parse(row.value) as { id: string; title: string }) : null
+        } catch {
+          return null
+        }
+      },
+      set: (p) => {
+        if (!p) db.prepare("DELETE FROM app_settings WHERE key = 'watch.laterPlaylist'").run()
+        else db.prepare("INSERT INTO app_settings (key, value) VALUES ('watch.laterPlaylist', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").run(JSON.stringify(p))
+      }
+    },
+    openBrowser: (url) => shell.openExternal(url)
+  })
+  aiNews = new AiNewsRepository(db, watch)
+  aiNewsRunner = new AiNewsRunner({
+    repo: aiNews,
+    watch,
+    getClient: async () => {
+      const key = await loadApiKey()
+      return key ? new AnthropicSummaryClient(key) : null
+    }
+  })
   hotRunner = new HotTopicsRunner({
     topics: hotTopics,
     watch,
@@ -1446,6 +1645,7 @@ app.whenReady().then(() => {
     scheduleVideoRefresh()
     scheduleDayJob()
     scheduleHealthReminders()
+    scheduleAiNews()
     scheduleDailyBackups(dbPath)
     schedulePhoneAlerts()
     scheduleMergeQueue()

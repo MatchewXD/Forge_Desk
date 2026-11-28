@@ -3,7 +3,8 @@
 // How it works:
 // - scan() looks at the board and records what is new since the last scan: auto-merge runs that
 //   fell back to Matt (autoMerge.log), tasks that became blocked, the work queue stopping or going
-//   quiet for QUEUE_DEAD_MINUTES while todo tasks wait, and (optional) the evening summary. Each
+//   going quiet while todo tasks wait (QUEUE_DEAD_MINUTES while waiting or paused; on a task, past the
+//   repository's own liveness limit, Forge #327), and (optional) the evening summary. Each
 //   event is queued once (the "seen" markers live in app_settings `alerts.state`), so the app's
 //   timer and the queue runner can both scan without repeating an alert.
 // - flush() sends everything pending as ONE plain-text message (grouped), unless an alert went out
@@ -395,13 +396,12 @@ export class AlertService {
           else laneStopped[key] = l.startedAt
           add('queue', `${name} stopped: ${cut(scrubAlertText(l.stoppedReason ?? 'stopped'), 90)}`)
         }
-        if (
-          l.status !== 'stopped' &&
-          l.startedAt &&
-          l.heartbeatAgeSeconds !== null &&
-          l.heartbeatAgeSeconds > QUEUE_DEAD_MINUTES * 60 &&
-          deadFor !== l.startedAt
-        ) {
+        // Dead = the repository's own liveness for a runner on a task (its subagent can't heartbeat, so a
+        // long task is normal: QUEUE_STALE_RUNNING_SECONDS), QUEUE_DEAD_MINUTES of silence while waiting
+        // or paused (Forge #327: no false alarm during a task longer than 20 min).
+        const quiet = l.heartbeatAgeSeconds !== null && l.heartbeatAgeSeconds > QUEUE_DEAD_MINUTES * 60
+        const dead = l.status === 'running' ? !l.alive : quiet
+        if (l.status !== 'stopped' && l.startedAt && l.heartbeatAgeSeconds !== null && dead && deadFor !== l.startedAt) {
           const waiting = this.todoQueueCount()
           if (waiting > 0) {
             if (key == null) s.queueDeadFor = l.startedAt
@@ -445,8 +445,13 @@ export class AlertService {
   private todoQueueCount(): number {
     // Something the queue would hand out (nextQueueTask), then roughly how many todo claude-code items wait.
     if (!this.o.tasks.nextQueueTask()) return 0
-    const rows = this.o.db.prepare("SELECT COUNT(*) AS n FROM tasks WHERE status = 'todo' AND assignee = 'claude-code'").get() as { n: number }
-    return Math.max(1, rows.n)
+    // Only what a runner could hand out: todo claude-code items under open projects with a repo path.
+    let n = 0
+    for (const p of this.o.tasks.listTasks({ level: 'project' })) {
+      if (!p.repoPath || p.status === 'done') continue
+      n += this.o.tasks.listTasks({ underId: p.id, assignee: 'claude-code', status: 'todo' }).length
+    }
+    return Math.max(1, n)
   }
 
   /**

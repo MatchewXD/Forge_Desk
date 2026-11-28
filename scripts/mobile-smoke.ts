@@ -1,0 +1,760 @@
+// Test of the phone app shell (Forge #305, docs/SYNC_PLAN.md section 13 task 7): the sqlite-wasm
+// adapter and the shared migrations / repositories / sync engine running on sqlite-wasm under Node
+// (the same WASM build the phone runs, in memory instead of OPFS), the worker <-> page bridge over a
+// real MessageChannel, DbHost syncing against the PGlite "Supabase" (scripts/supabase-pglite.ts)
+// together with a PC on node:sqlite, the sync timer rules, the connection check, and the PWA pieces
+// (manifest, icons, the generated service worker run against fake caches). No network, no browser,
+// no Supabase project. `npm run test:mobile`.
+import assert from 'node:assert/strict'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+import { MessageChannel } from 'node:worker_threads'
+import vm from 'node:vm'
+import type { DatabaseSync } from 'node:sqlite'
+import sqlite3InitModule from '@sqlite.org/sqlite-wasm'
+import { TaskRepository, openDatabase } from '../src/shared/db/index.ts'
+import { migrate } from '../src/shared/db/schema.ts'
+import { RpcSyncTransport, SyncEngine, outboxCount, setSyncEnabled } from '../src/shared/sync/index.ts'
+import { installSyncTriggers } from '../src/shared/sync/triggers.ts'
+import { wrapWasmDb, WASM_PRAGMAS, type WasmDb } from '../src/mobile/db/wasm-db.ts'
+import { DbHost, HOST_METHODS, PHONE_USER_KEY, hostMethods, type ItemDetail, type PhoneStatus, type PhoneSyncResult } from '../src/mobile/db/host.ts'
+import type { Note, RunningTimer, Task, TaskNode, TimeEntryWithPath, TodayView } from '../src/shared/db/model.ts'
+import { TimeRepository } from '../src/shared/db/time.ts'
+import { DAY_JOB_SETTINGS_KEY } from '../src/shared/db/day-job.ts'
+import { clock, detailForm, detailPatch, elapsedSeconds, isDayJobRefusal, isEmptyPatch, noteAuthor, tracked } from '../src/mobile/app/detail.ts'
+import { addDays, toLocalDateString } from '../src/shared/db/dates.ts'
+import {
+  PHONE_ID_FLOOR,
+  defaultExpanded,
+  dueFromChoice,
+  dueLabel,
+  groupByDate,
+  itemNumber,
+  longDay,
+  openDescendants,
+  parentOptions,
+  percent,
+  pickParent,
+  quickAddInput,
+  todayCount,
+  treeRows
+} from '../src/mobile/app/board.ts'
+import { connectHost, serveHost, type PortLike } from '../src/mobile/db/protocol.ts'
+import { FOREGROUND_MIN_GAP_MS, initialSyncLoop, syncChip, syncDue, syncLoopReduce, type SyncLoopState } from '../src/mobile/app/sync-loop.ts'
+import { resolveConfig } from '../src/mobile/app/config.ts'
+import { friendly } from '../src/mobile/app/session.ts'
+import { ICONS, THEME, precacheList, serviceWorkerSource, webManifest } from '../src/mobile/pwa.ts'
+import { IMMUTABLE, NO_CACHE, SPA_REWRITE, SUPABASE_ANY, contentSecurityPolicy, metaContentSecurityPolicy, supabaseOrigin, vercelConfig } from '../src/mobile/deploy.ts'
+import { SYNC_DEBOUNCE_MS, SYNC_INTERVAL_MS, SYNC_RETRY_MS } from '../src/shared/sync/model.ts'
+import { createFakeSupabase } from './supabase-pglite.ts'
+
+const MATT = '33333333-3333-4333-8333-333333333333'
+const OTHER = '44444444-4444-4444-8444-444444444444'
+const root = mkdtempSync(join(tmpdir(), 'forge-mobile-'))
+const sqlite3 = await sqlite3InitModule()
+const server = await createFakeSupabase()
+const opened: { close(): void }[] = []
+let passed = 0
+const test = async (name: string, fn: () => Promise<void> | void): Promise<void> => {
+  await fn()
+  passed++
+  console.log(`  ok  ${name}`)
+}
+const wasmDb = (): WasmDb => {
+  const db = wrapWasmDb(sqlite3, new sqlite3.oo1.DB(':memory:', 'c'))
+  db.exec(WASM_PRAGMAS)
+  return db
+}
+/** What the PC does on open, on sqlite-wasm. */
+const migrated = (): WasmDb => {
+  const db = wasmDb()
+  migrate(db)
+  installSyncTriggers(db)
+  opened.push(db)
+  return db
+}
+const strip = (v: unknown): unknown =>
+  JSON.parse(JSON.stringify(v, (k, x) => (/At$|^uid$/.test(k) ? undefined : x)))
+
+try {
+  console.log('mobile-smoke')
+
+  await test('sqlite-wasm adapter: the DbLike calls behave like node:sqlite', () => {
+    const db = wasmDb()
+    db.exec('CREATE TABLE t (id INTEGER PRIMARY KEY AUTOINCREMENT, s TEXT UNIQUE, n REAL, b BLOB, big INTEGER)')
+    const ins = db.prepare('INSERT INTO t (s, n, b, big) VALUES (?, ?, ?, ?)')
+    const r1 = ins.run('a', 1.5, new Uint8Array([1, 2, 3]), 9007199254740993n)
+    assert.deepEqual([Number(r1.changes), r1.lastInsertRowid], [1, 1])
+    const r2 = ins.run('b', null, null, 7)
+    assert.equal(r2.lastInsertRowid, 2)
+    const a = db.prepare('SELECT * FROM t WHERE s = ?').get('a')!
+    assert.equal(a.n, 1.5)
+    assert.deepEqual(Array.from(a.b as Uint8Array), [1, 2, 3], 'blobs come back as bytes')
+    assert.equal(a.big, 9007199254740993n, 'integers beyond 2^53 stay exact (bigint)')
+    assert.equal(db.prepare('SELECT * FROM t WHERE s = ?').get('missing'), undefined)
+    assert.deepEqual(db.prepare('SELECT s FROM t ORDER BY id').all().map((x) => x.s), ['a', 'b'])
+    assert.equal(Number(db.prepare('UPDATE t SET n = 2 WHERE id > ?').run(0).changes), 2)
+    assert.throws(() => ins.run('a', 0, null, 0), /UNIQUE constraint failed/, 'the engine matches this text to adopt seeded rows')
+    // A failed statement is reset: the cached statement works again right away.
+    assert.equal(Number(ins.run('c', 0, null, 0).changes), 1)
+    assert.equal(db.isTransaction, false)
+    db.exec('BEGIN')
+    assert.equal(db.isTransaction, true)
+    db.exec('ROLLBACK')
+    assert.equal(db.isTransaction, false)
+    // prepare() inside a loop (as the repositories do) reuses one statement; many distinct ones still work.
+    for (let i = 0; i < 2000; i++) db.prepare('SELECT count(*) AS n FROM t').get()
+    for (let i = 0; i < 400; i++) assert.equal(db.prepare(`SELECT ${i} AS v`).get()!.v, i)
+    db.close()
+  })
+
+  await test('the shared migrations give the same schema on sqlite-wasm as on node:sqlite', () => {
+    const phone = migrated()
+    const pc = openDatabase(join(root, 'schema-pc.db'))
+    opened.push(pc)
+    const schema = (d: { prepare(s: string): { all(): Record<string, unknown>[] } }) =>
+      d.prepare("SELECT type, name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name").all().map((r) => `${r.type} ${r.name} ${r.sql}`)
+    assert.deepEqual(schema(phone), schema(pc))
+    assert.equal(phone.prepare('PRAGMA user_version').get()!.user_version, pc.prepare('PRAGMA user_version').get()!.user_version)
+    assert.equal(phone.prepare('PRAGMA foreign_key_check').all().length, 0)
+    assert.equal((phone.prepare('SELECT count(*) AS n FROM work_types').get() as { n: number }).n, 7, 'seeds ran')
+  })
+
+  await test('the shared repository rules give the same results on sqlite-wasm as on node:sqlite', () => {
+    const run = (db: DatabaseSync | WasmDb) => {
+      const r = new TaskRepository(db as never)
+      const v = r.createTask({ title: 'Vision' })
+      const p = r.createTask({ parentId: v.id, title: 'Project' })
+      const m = r.createTask({ parentId: p.id, title: 'Milestone', dailyMinimum: 1 })
+      const t = r.createTask({ parentId: m.id, title: 'Task', deadline: '2026-11-20' })
+      const daily = r.createTask({ parentId: m.id, title: 'Daily', recurrence: 'daily' })
+      r.createTask({ parentId: t.id, title: 'Micro' })
+      r.completeTask(t.id, { cascade: true })
+      r.completeTask(m.id)
+      r.reopenTask(t.id) // reopens the done milestone too
+      const rolled = r.completeTask(daily.id)
+      r.addNote(t.id, 'Note on the phone')
+      assert.throws(() => db.prepare('UPDATE task_notes SET text = ?').run('changed'), /append-only|not allowed|cannot|abort/i)
+      return { tree: r.getTree({ view: 'all' }), today: r.getToday('2026-11-27'), rolled: [rolled.status, rolled.deadline], notes: r.listNotes(t.id).map((n) => n.text) }
+    }
+    const pc = openDatabase(join(root, 'rules-pc.db'))
+    opened.push(pc)
+    const a = run(pc)
+    const b = run(migrated())
+    assert.deepEqual(strip(b), strip(a))
+    assert.equal(a.rolled[0], 'todo', 'a recurring task rolls over instead of staying done')
+  })
+
+  // ----- the worker bridge + DbHost against the PGlite "Supabase", with a PC on node:sqlite -----
+  const pcDb = openDatabase(join(root, 'pc.db'))
+  opened.push(pcDb)
+  const pcTasks = new TaskRepository(pcDb)
+  const pcEngine = new SyncEngine(pcDb, { transport: new RpcSyncTransport(server.client(MATT)), numberAuthority: true, holder: 'pc' })
+  const pcSync = async () => assert.equal((await pcEngine.sync()).status, 'ok')
+
+  let current: WasmDb | null = null
+  let erased = 0
+  const { port1, port2 } = new MessageChannel()
+  let signedInAs: string | null = MATT
+  const clients = new Map([MATT, OTHER].map((u) => [u, server.client(u)]))
+  const asPort = (p: typeof port1): PortLike => p as unknown as PortLike
+  const host = new DbHost({
+    open: () => (current = wasmDb()),
+    erase: async () => {
+      erased++
+    },
+    server: serveHost(asPort(port1), hostMethods(() => host))
+  })
+  // The page side: only the methods above, through messages; the server through "its" supabase-js.
+  const page = connectHost(asPort(port2), () => (signedInAs ? clients.get(signedInAs)! : null))
+  const phoneTasks = () => new TaskRepository(host.database)
+  const phoneSync = () => page.call<PhoneSyncResult>('sync')
+
+  await test('bridge: the page calls the worker; unknown and private methods are refused', async () => {
+    const s = await page.call<PhoneStatus>('open')
+    assert.deepEqual([s.enabled, s.userId, s.items, s.pending], [false, null, 0, 0])
+    await assert.rejects(page.call('database'), /Unknown method/)
+    await assert.rejects(page.call('nope'), /Unknown method/)
+    const r = await phoneSync()
+    assert.equal(r.result.status, 'skipped', 'not signed in on this phone yet: nothing is synced')
+  })
+
+  await test('first sign-in: the phone pulls the whole board the PC uploaded (#numbers kept, repo paths stay on the PC)', async () => {
+    const v = pcTasks.createTask({ title: 'Together Forge' })
+    const p = pcTasks.createTask({ parentId: v.id, title: 'Forge Desk', repoPath: join(root, 'repo') })
+    const m = pcTasks.createTask({ parentId: p.id, title: 'Phone app' })
+    const t = pcTasks.createTask({ parentId: m.id, title: 'Mobile shell' })
+    pcTasks.addNote(t.id, 'Written on the PC')
+    setSyncEnabled(pcDb, true)
+    pcEngine.uploadAll()
+    await pcSync()
+    const s = await page.call<PhoneStatus>('signedIn', MATT)
+    assert.deepEqual([s.enabled, s.userId], [true, MATT])
+    const r = await phoneSync()
+    assert.equal(r.result.status, 'ok', JSON.stringify(r.result))
+    assert.ok(r.result.pulled >= 5)
+    assert.equal(r.status.items, 4)
+    assert.equal(r.status.pending, 0, 'pulled rows are not echoed back')
+    assert.ok(r.status.lastPullAt)
+    const there = phoneTasks().getTask(t.id)!
+    assert.equal(there.title, 'Mobile shell', 'same #number on the phone')
+    assert.equal(phoneTasks().getTask(p.id)!.repoPath, null)
+    assert.deepEqual(phoneTasks().listNotes(t.id).map((n) => n.text), ['Written on the PC'])
+  })
+
+  await test('a change on the phone: queued, pushed, numbered by the PC, re-keyed on the phone', async () => {
+    const m = phoneTasks().getTree({ view: 'all' })[0].children[0].children[0]
+    const made = phoneTasks().createTask({ parentId: m.id, title: 'Made on the phone' })
+    assert.ok(made.id >= 1_000_000_000, 'phone-made items wait for their #number')
+    phoneTasks().addNote(made.id, 'Phone note')
+    const pending = (await page.call<PhoneStatus>('status')).pending
+    assert.ok(pending >= 2, 'the item and its note wait in the outbox')
+    assert.equal((await phoneSync()).result.pushed, pending)
+    await pcSync()
+    const onPc = pcDb.prepare('SELECT id FROM tasks WHERE title = ?').get('Made on the phone') as { id: number }
+    assert.ok(onPc.id < 1_000_000_000)
+    const r = await phoneSync()
+    assert.equal(r.status.pending, 0)
+    assert.equal(phoneTasks().getTask(onPc.id)!.title, 'Made on the phone', 're-keyed to the PC’s #number')
+    assert.deepEqual(phoneTasks().listNotes(onPc.id).map((n) => n.text), ['Phone note'])
+  })
+
+  await test('an edit on the PC reaches the phone; the phone’s edit reaches the PC', async () => {
+    const id = (pcDb.prepare('SELECT id FROM tasks WHERE title = ?').get('Mobile shell') as { id: number }).id
+    pcTasks.updateTask(id, { status: 'in_progress' })
+    await pcSync()
+    await phoneSync()
+    assert.equal(phoneTasks().getTask(id)!.status, 'in_progress')
+    phoneTasks().completeTask(id)
+    await phoneSync()
+    await pcSync()
+    assert.equal(pcTasks.getTask(id)!.status, 'done')
+  })
+
+  await test('offline or signed out: the run fails, changes wait, the next run sends them', async () => {
+    const vid = phoneTasks().getTree({ view: 'all' })[0].id
+    phoneTasks().updateTask(vid, { description: 'Edited offline' })
+    clients.get(MATT)!.offline = true
+    let r = await phoneSync()
+    assert.equal(r.result.status, 'error')
+    assert.match(r.status.lastError ?? '', /offline/i)
+    assert.equal(r.status.pending, 1)
+    signedInAs = null
+    r = await phoneSync()
+    assert.equal(r.result.status, 'error')
+    assert.match(r.status.lastError ?? '', /Signed out/)
+    signedInAs = MATT
+    clients.get(MATT)!.offline = false
+    r = await phoneSync()
+    assert.equal(r.result.status, 'ok')
+    assert.deepEqual([r.status.pending, r.status.lastError], [0, null])
+    await pcSync()
+    assert.equal(pcTasks.getTask(vid)!.description, 'Edited offline')
+  })
+
+  await test('another account signing in wipes this phone first; sign-out wipes everything', async () => {
+    const before = erased
+    let s = await page.call<PhoneStatus>('signedIn', MATT)
+    assert.equal(erased, before, 'same account: nothing wiped')
+    assert.ok(s.items > 0)
+    signedInAs = OTHER
+    s = await page.call<PhoneStatus>('signedIn', OTHER)
+    assert.equal(erased, before + 1)
+    assert.deepEqual([s.items, s.userId, s.enabled, s.pending], [0, OTHER, true, 0])
+    const r = await phoneSync()
+    assert.equal(r.result.status, 'ok')
+    assert.equal(r.status.items, 0, 'the other account sees nothing of Matt’s board (RLS)')
+    s = await page.call<PhoneStatus>('wipe')
+    assert.deepEqual([s.items, s.userId, s.enabled, s.lastPullAt], [0, null, false, null])
+    assert.equal(current!.prepare('SELECT value FROM app_settings WHERE key = ?').get(PHONE_USER_KEY), undefined)
+    signedInAs = MATT
+    await page.call('signedIn', MATT)
+    const back = await phoneSync()
+    assert.equal(back.status.items, 5, 'signing in again brings the board back')
+    assert.equal(outboxCount(pcDb), 0)
+  })
+  // ----- the board screens (Forge #306): Today, tree, quick add, complete / reopen -----
+  const today = toLocalDateString()
+  const findIn = (forest: TaskNode[], title: string): TaskNode | undefined => {
+    for (const n of forest) {
+      if (n.title === title) return n
+      const c = findIn(n.children, title)
+      if (c) return c
+    }
+    return undefined
+  }
+
+  await test('board: Today, the tree and quick add through the worker bridge (the shared rules, offline)', async () => {
+    assert.deepEqual(
+      [...HOST_METHODS].sort(),
+      ['addNote', 'complete', 'detail', 'open', 'quickAdd', 'reopen', 'signedIn', 'startTimer', 'status', 'stopTimer', 'sync', 'timer', 'today', 'tree', 'update', 'wipe']
+    )
+    clients.get(MATT)!.offline = true
+    const before = (await page.call<PhoneStatus>('status')).pending
+    const all = await page.call<TaskNode[]>('tree', 'all')
+    const milestone = findIn(all, 'Phone app')!
+    assert.equal(milestone.level, 'milestone')
+    const a = await page.call<Task>('quickAdd', { parentId: milestone.id, title: '  Due today on the phone ', deadline: today })
+    assert.deepEqual([a.title, a.level, a.deadline, a.status, a.assignee], ['Due today on the phone', 'task', today, 'todo', 'me'])
+    assert.ok(a.id >= PHONE_ID_FLOOR, 'no #number until the PC numbers it')
+    const late = await page.call<Task>('quickAdd', { parentId: milestone.id, title: 'Was due yesterday', deadline: addDays(today, -1), priority: 'high' })
+    await page.call<Task>('quickAdd', { parentId: milestone.id, title: 'Due in three days', deadline: addDays(today, 3) })
+    await page.call<Task>('quickAdd', { parentId: milestone.id, title: 'No date' })
+    const v = await page.call<TodayView>('today', today)
+    assert.deepEqual(v.dueToday.map((t) => t.title), ['Due today on the phone'])
+    assert.deepEqual(v.dueToday[0].path, ['Together Forge', 'Forge Desk', 'Phone app'])
+    assert.deepEqual([v.overdue.map((t) => t.title), v.overdue[0].priority], [['Was due yesterday'], 'high'])
+    assert.deepEqual(v.upcoming.map((t) => t.title), ['Due in three days'])
+    assert.equal(todayCount(v), 3, 'items without a date stay off Today')
+    const active = await page.call<TaskNode[]>('tree', 'active')
+    assert.equal(findIn(active, 'Mobile shell'), undefined, 'done items are hidden in the active tree')
+    assert.ok(findIn(await page.call<TaskNode[]>('tree', 'all'), 'Mobile shell'), 'and shown with Show done')
+    assert.ok(findIn(active, 'No date'))
+    await assert.rejects(page.call('quickAdd', { parentId: milestone.id, title: '   ' }), /Title is required/)
+    const micro = await page.call<Task>('quickAdd', { parentId: late.id, title: 'A micro-task' })
+    assert.equal(micro.level, 'microtask')
+    await assert.rejects(page.call('quickAdd', { parentId: micro.id, title: 'Too deep' }), /cannot have children/)
+    assert.equal((await page.call<PhoneStatus>('status')).pending - before, 5, 'every quick add waits in the outbox while offline')
+  })
+
+  await test('board: complete and reopen (cascade, done ancestors, recurring, daily minimums) offline, then reaching the PC', async () => {
+    let v = await page.call<TodayView>('today', today)
+    const item = v.dueToday[0]
+    let done = await page.call<Task>('complete', item.id)
+    assert.deepEqual([done.status, typeof done.completedAt], ['done', 'string'])
+    v = await page.call<TodayView>('today', today)
+    assert.equal(v.dueToday.length, 0, 'done items leave Today')
+    assert.equal((await page.call<Task>('reopen', item.id)).status, 'todo')
+    assert.equal((await page.call<TodayView>('today', today)).dueToday.length, 1, 'Undo puts it back')
+    // Cascade: completing a task with an open micro-task closes both; reopening the micro-task reopens its task.
+    const tree = await page.call<TaskNode[]>('tree', 'active')
+    const late = findIn(tree, 'Was due yesterday')!
+    assert.equal(openDescendants(late), 1)
+    await page.call<Task>('complete', late.id, true)
+    const micro = findIn(await page.call<TaskNode[]>('tree', 'all'), 'A micro-task')!
+    assert.equal(micro.status, 'done', 'cascade closes open sub-items')
+    assert.equal((await page.call<Task>('reopen', micro.id)).status, 'todo')
+    assert.equal(phoneTasks().getTask(late.id)!.status, 'todo', 'reopening reopens its done ancestors')
+    assert.equal((await page.call<Task>('reopen', micro.id)).status, 'todo', 'reopening an open item changes nothing')
+    // Recurring: completing logs the occurrence and rolls the deadline forward; it never stays done.
+    const milestone = findIn(tree, 'Phone app')!
+    const daily = phoneTasks().createTask({ parentId: milestone.id, title: 'Water the plants', recurrence: 'daily', deadline: today })
+    done = await page.call<Task>('complete', daily.id)
+    assert.deepEqual([done.status, done.deadline], ['todo', addDays(today, 1)])
+    assert.equal(phoneTasks().listCompletions(daily.id).length, 1)
+    // A daily-minimum goal: "Today's 2", ticking one off and back.
+    const goal = phoneTasks().createTask({ parentId: milestone.id, title: 'Write chapters', dailyMinimum: 2 })
+    for (const t of ['Ch 1', 'Ch 2', 'Ch 3']) phoneTasks().createTask({ parentId: goal.id, title: t })
+    v = await page.call<TodayView>('today', today)
+    const g = v.goals.find((x) => x.goal.id === goal.id)!
+    assert.deepEqual([g.todayItems.map((t) => t.title), g.doneToday, g.remaining], [['Ch 1', 'Ch 2'], 0, 3])
+    await page.call<Task>('complete', g.todayItems[0].id)
+    const g2 = (await page.call<TodayView>('today', today)).goals.find((x) => x.goal.id === goal.id)!
+    assert.deepEqual([g2.doneToday, g2.todayItems.map((t) => `${t.title}:${t.status}`)], [1, ['Ch 1:done', 'Ch 2:todo']])
+    await page.call<Task>('reopen', g.todayItems[0].id)
+    assert.equal((await page.call<TodayView>('today', today)).goals.find((x) => x.goal.id === goal.id)!.doneToday, 0)
+    await page.call<Task>('complete', item.id)
+    // Back online: everything goes out, the PC numbers the new items and has the same states.
+    clients.get(MATT)!.offline = false
+    let r = await phoneSync()
+    assert.equal(r.result.status, 'ok', JSON.stringify(r.result))
+    await pcSync()
+    r = await phoneSync()
+    assert.equal(r.status.pending, 0)
+    const onPc = (title: string) =>
+      pcDb.prepare('SELECT id, status, deadline FROM tasks WHERE title = ?').get(title) as { id: number; status: string; deadline: string | null }
+    assert.equal(onPc('Due today on the phone').status, 'done')
+    assert.deepEqual([onPc('Was due yesterday').status, onPc('A micro-task').status], ['todo', 'todo'])
+    assert.equal(onPc('Water the plants').deadline, addDays(today, 1))
+    assert.equal(pcTasks.listCompletions(onPc('Water the plants').id).length, 1)
+    const renumbered = findIn(await page.call<TaskNode[]>('tree', 'all'), 'Due today on the phone')!
+    assert.equal(renumbered.id, onPc('Due today on the phone').id, 'the phone shows the PC’s #number after the next sync')
+    assert.ok(renumbered.id < PHONE_ID_FLOOR)
+  })
+
+  await test('board helpers: due labels, tree rows, the quick-add parent list and input', () => {
+    const d = '2026-11-27' // a Friday
+    assert.deepEqual(
+      ['2026-11-27', '2026-11-28', '2026-11-26', '2026-11-24', '2026-12-01', '2026-12-04', '2027-01-15'].map((x) => dueLabel(x, d)),
+      [
+        { label: 'Today', tone: 'today' },
+        { label: 'Tomorrow', tone: 'soon' },
+        { label: 'Yesterday', tone: 'overdue' },
+        { label: '3 d overdue', tone: 'overdue' },
+        { label: 'Tue', tone: 'soon' },
+        { label: 'Dec 4', tone: 'later' },
+        { label: 'Jan 15 2027', tone: 'later' }
+      ]
+    )
+    assert.equal(longDay(d), 'Friday, November 27')
+    assert.deepEqual([itemNumber(42), itemNumber(PHONE_ID_FLOOR + 3)], ['#42', 'new'])
+    assert.deepEqual([percent(0.333), percent(1.2), percent(-1)], [33, 100, 0])
+    assert.deepEqual(
+      groupByDate([{ deadline: 'a' }, { deadline: 'a' }, { deadline: 'b' }, { deadline: null }]).map((g) => [g.date, g.items.length]),
+      [
+        ['a', 2],
+        ['b', 1]
+      ]
+    )
+    const node = (id: number, level: TaskNode['level'], title: string, children: TaskNode[] = [], status: TaskNode['status'] = 'todo'): TaskNode =>
+      ({ id, level, title, status, children, progress: 0, leafCount: 1, leafDone: 0, parentId: null }) as unknown as TaskNode
+    const forest = [
+      node(1, 'vision', 'V', [node(2, 'project', 'P', [node(3, 'milestone', 'M', [node(4, 'task', 'T', [node(5, 'microtask', 'm')]), node(6, 'task', 'Done', [], 'done')])])]),
+      node(7, 'vision', 'Empty')
+    ]
+    const open = defaultExpanded(forest)
+    assert.deepEqual([...open].sort(), [1, 2, 7])
+    assert.deepEqual(
+      treeRows(forest, open).map((r) => [r.node.title, r.depth, r.hasChildren, r.expanded]),
+      [
+        ['V', 0, true, true],
+        ['P', 1, true, true],
+        ['M', 2, true, false],
+        ['Empty', 0, false, false]
+      ]
+    )
+    assert.deepEqual(treeRows(forest, new Set([1, 2, 3])).map((r) => r.node.title), ['V', 'P', 'M', 'T', 'Done', 'Empty'])
+    assert.equal(openDescendants(forest[0]), 4, 'done items are not counted')
+    const opts = parentOptions(forest)
+    assert.deepEqual(
+      opts.map((o) => [o.id, o.label, o.childLevel]),
+      [
+        [2, 'P', 'milestone'],
+        [3, 'P › M', 'task'],
+        [4, 'P › M › T', 'microtask']
+      ],
+      'no visions, micro-tasks or done items'
+    )
+    assert.deepEqual([pickParent(opts, 4, 2), pickParent(opts, 99, 2), pickParent(opts, null, 99), pickParent([], null, null)], [4, 2, 3, null])
+    assert.deepEqual(
+      [dueFromChoice('none', d), dueFromChoice('today', d), dueFromChoice('tomorrow', d), dueFromChoice('date', d, '2026-12-25'), dueFromChoice('date', d, '')],
+      [null, d, '2026-11-28', '2026-12-25', null]
+    )
+    assert.deepEqual(quickAddInput('  Buy milk ', 3, null), { ok: true, input: { parentId: 3, title: 'Buy milk', deadline: null } })
+    assert.deepEqual(quickAddInput(' ', 3, null), { ok: false, error: 'Type a title first.' })
+    assert.deepEqual(quickAddInput('x', null, null), { ok: false, error: 'Pick where it goes.' })
+  })
+
+  // ----- item detail, notes, timer (Forge #307) -----
+  await test('detail: fields, notes and the timer through the worker bridge, offline, then reaching the PC', async () => {
+    clients.get(MATT)!.offline = true
+    const before = (await page.call<PhoneStatus>('status')).pending
+    const tree = await page.call<TaskNode[]>('tree', 'all')
+    const item = findIn(tree, 'No date')!
+    const other = findIn(tree, 'Was due yesterday')!
+    const vision = tree[0]
+    let d = await page.call<ItemDetail>('detail', item.id)
+    assert.deepEqual(
+      [d.task.title, d.ancestors.map((a) => a.title), d.notes.length, d.canTime, d.timing],
+      ['No date', ['Together Forge', 'Forge Desk', 'Phone app'], 0, true, false]
+    )
+    assert.equal((await page.call<ItemDetail>('detail', vision.id)).canTime, false, 'no timer on a vision')
+    await assert.rejects(page.call('detail', 987654321), /not found/)
+    // Fields: only what the detail screen edits, with the shared rules.
+    const deadline = addDays(today, 2)
+    const t = await page.call<Task>('update', item.id, { title: 'Edited on the phone', description: 'Line 1\nLine 2', priority: 'urgent', status: 'in_progress', deadline })
+    assert.deepEqual([t.title, t.description, t.priority, t.status, t.deadline], ['Edited on the phone', 'Line 1\nLine 2', 'urgent', 'in_progress', deadline])
+    await assert.rejects(page.call('update', item.id, { assignee: 'claude-code' }), /can't change assignee/)
+    await assert.rejects(page.call('update', item.id, { repoPath: 'C:\\x' }), /can't change repoPath/)
+    await assert.rejects(page.call('update', item.id, { title: '  ' }), /required/i)
+    await assert.rejects(page.call('update', item.id, { status: 'nope' }), /status/i)
+    assert.equal((await page.call<Task>('update', item.id, { deadline: null })).deadline, null, 'clearing the deadline')
+    await page.call<Task>('update', item.id, { deadline })
+    // Notes: append, oldest first, author me.
+    const n = await page.call<Note>('addNote', item.id, '  Thought of this on the bus  ')
+    assert.deepEqual([n.text, n.author], ['Thought of this on the bus', 'me'])
+    await page.call<Note>('addNote', item.id, 'Second note')
+    await assert.rejects(page.call('addNote', item.id, '   '), /Note text is required/)
+    d = await page.call<ItemDetail>('detail', item.id)
+    assert.deepEqual(d.notes.map((x) => x.text), ['Thought of this on the bus', 'Second note'])
+    // Timer: one at a time; switching stops the first one; a vision is refused.
+    assert.equal(await page.call<RunningTimer | null>('timer'), null)
+    const r1 = await page.call<RunningTimer>('startTimer', other.id)
+    assert.deepEqual([r1.entry.taskId, r1.entry.endedAt, r1.task?.title], [other.id, null, 'Was due yesterday'])
+    assert.equal((await page.call<RunningTimer>('startTimer', other.id)).entry.id, r1.entry.id, 'starting the running item again changes nothing')
+    const r2 = await page.call<RunningTimer>('startTimer', item.id)
+    assert.equal(r2.entry.taskId, item.id)
+    assert.notEqual(new TimeRepository(host.database).getEntry(r1.entry.id)!.endedAt, null, 'the first timer stopped')
+    assert.equal((await page.call<ItemDetail>('detail', item.id)).timing, true)
+    assert.equal((await page.call<ItemDetail>('detail', other.id)).timing, false)
+    await assert.rejects(page.call('startTimer', vision.id), /vision|timer/i)
+    const stopped = await page.call<TimeEntryWithPath>('stopTimer')
+    assert.deepEqual([stopped.id, typeof stopped.endedAt], [r2.entry.id, 'string'])
+    assert.equal(await page.call('timer'), null)
+    assert.equal(await page.call('stopTimer'), null, 'stopping with nothing running is harmless')
+    // The day-job timer only stops by hand (Forge #198): starting another is refused until the page asks.
+    host.database.prepare('INSERT INTO app_settings (key, value) VALUES (?, ?)').run(DAY_JOB_SETTINGS_KEY, JSON.stringify({ enabled: true, taskId: other.id }))
+    await page.call<RunningTimer>('startTimer', other.id)
+    const refused = await page.call('startTimer', item.id).then(
+      () => null,
+      (e: Error) => e.message
+    )
+    assert.ok(refused && isDayJobRefusal(refused), String(refused))
+    assert.equal((await page.call<RunningTimer>('timer')).entry.taskId, other.id, 'still the day job')
+    assert.equal((await page.call<RunningTimer>('startTimer', item.id, true)).entry.taskId, item.id, 'replaced after asking')
+    await page.call('stopTimer')
+    host.database.prepare('DELETE FROM app_settings WHERE key = ?').run(DAY_JOB_SETTINGS_KEY)
+    assert.ok((await page.call<PhoneStatus>('status')).pending > before, 'every change waits in the outbox while offline')
+    // Back online: the PC has the fields, the notes and the time.
+    clients.get(MATT)!.offline = false
+    assert.equal((await phoneSync()).result.status, 'ok')
+    await pcSync()
+    assert.equal((await phoneSync()).status.pending, 0)
+    const pc = pcTasks.getTaskDetail(item.id)
+    assert.deepEqual(
+      [pc.task.title, pc.task.description, pc.task.priority, pc.task.status, pc.task.deadline],
+      ['Edited on the phone', 'Line 1\nLine 2', 'urgent', 'in_progress', deadline]
+    )
+    assert.deepEqual(pc.notes.map((x) => [x.text, x.author]), [
+      ['Thought of this on the bus', 'me'],
+      ['Second note', 'me']
+    ])
+    const pcTime = new TimeRepository(pcDb)
+    assert.equal(pcTime.listEntries({ taskId: item.id }).length, 2)
+    assert.equal(pcTime.listEntries({ taskId: other.id }).length, 2)
+    assert.equal(pcTime.getRunning(), null)
+    // A timer started on the PC shows on the phone (the running-timer bar) and stops from there.
+    pcTime.startTimer(other.id)
+    await pcSync()
+    await phoneSync()
+    assert.equal((await page.call<RunningTimer>('timer')).entry.taskId, other.id)
+    assert.equal((await page.call<ItemDetail>('detail', other.id)).timing, true)
+    await page.call('stopTimer')
+    await phoneSync()
+    await pcSync()
+    assert.equal(pcTime.getRunning(), null, 'stopped on the phone = stopped on the PC')
+    // A note added on the PC (e.g. Claude Code's hand-back) reaches the phone's detail.
+    pcTasks.addNote(item.id, 'Hand-back from Claude Code', 'claude-code')
+    await pcSync()
+    await phoneSync()
+    d = await page.call<ItemDetail>('detail', item.id)
+    assert.deepEqual(d.notes.map((x) => noteAuthor(x)), ['You', 'You', 'Claude Code'])
+    assert.ok(d.task.trackedSeconds >= 0)
+  })
+
+  await test('detail helpers: the patch of what changed, clocks, note authors', () => {
+    const t = { title: 'A', description: '', status: 'todo', priority: 'medium', deadline: null } as const
+    const f = detailForm(t)
+    assert.deepEqual(f, { title: 'A', description: '', status: 'todo', priority: 'medium', deadline: '' })
+    const same = detailPatch(t, f)
+    assert.ok(same.ok && isEmptyPatch(same.patch), 'nothing changed = nothing to save')
+    assert.deepEqual(detailPatch(t, { ...f, title: ' B ', deadline: '2026-12-01', status: 'done' }), {
+      ok: true,
+      patch: { title: 'B', status: 'done', deadline: '2026-12-01' }
+    })
+    assert.deepEqual(detailPatch({ ...t, deadline: '2026-12-01' }, { ...f, deadline: '' }), { ok: true, patch: { deadline: null } })
+    assert.deepEqual(detailPatch(t, { ...f, description: 'x', priority: 'high' }), { ok: true, patch: { description: 'x', priority: 'high' } })
+    assert.deepEqual(detailPatch(t, { ...f, title: '  ' }), { ok: false, error: 'The title can’t be empty.' })
+    assert.deepEqual(detailPatch(t, { ...f, deadline: '2026-02-30' }), { ok: false, error: 'Pick a valid date.' })
+    assert.deepEqual([clock(7), clock(754), clock(3723), clock(-5)], ['0:07', '12:34', '1:02:03', '0:00'])
+    assert.deepEqual([tracked(0), tracked(45 * 60 + 59), tracked(2 * 3600 + 5 * 60)], ['0m', '45m', '2h 05m'])
+    assert.equal(elapsedSeconds('2026-11-28T10:00:00.000Z', Date.parse('2026-11-28T10:01:05.500Z')), 65)
+    assert.equal(elapsedSeconds('2026-11-28T10:00:00.000Z', Date.parse('2026-11-28T09:00:00.000Z')), 0, 'a clock behind never shows negative')
+    assert.deepEqual([noteAuthor({ author: 'me' }), noteAuthor({ author: 'claude-code' }), noteAuthor({ author: 'claude' })], ['You', 'Claude Code', 'Claude'])
+    assert.equal(isDayJobRefusal('Something else'), false)
+  })
+  port1.close()
+  port2.close()
+
+  await test('sync timer: start, 60 s, 3 s after a change, back-off after a failure, online / foreground / Sync now', () => {
+    let s: SyncLoopState = initialSyncLoop()
+    assert.equal(syncDue(s, 0), false, 'never while signed out')
+    s = syncLoopReduce(s, { type: 'signed-in' })
+    assert.equal(syncDue(s, 0), true, 'at start')
+    s = syncLoopReduce(s, { type: 'started' })
+    assert.equal(syncDue(s, 0), false, 'one run at a time')
+    s = syncLoopReduce(s, { type: 'finished', now: 1000, ok: true, pending: 0 })
+    assert.equal(syncDue(s, 1000 + SYNC_INTERVAL_MS - 1), false)
+    assert.equal(syncDue(s, 1000 + SYNC_INTERVAL_MS), true, 'every 60 s')
+    s = syncLoopReduce(s, { type: 'changed', now: 5000 })
+    assert.equal(syncDue(s, 5000 + SYNC_DEBOUNCE_MS - 1), false)
+    assert.equal(syncDue(s, 5000 + SYNC_DEBOUNCE_MS), true, '3 s after a local change')
+    s = syncLoopReduce(syncLoopReduce(s, { type: 'started' }), { type: 'finished', now: 9000, ok: false, pending: 1 })
+    assert.equal(syncDue(s, 9000 + SYNC_INTERVAL_MS), false, 'backs off after a failure')
+    assert.equal(syncDue(s, 9000 + SYNC_RETRY_MS), true)
+    assert.equal(syncDue(syncLoopReduce(s, { type: 'sync-now' }), 9001), true, 'Sync now always runs')
+    const off = syncLoopReduce(s, { type: 'online', online: false })
+    assert.equal(syncDue(syncLoopReduce(off, { type: 'sync-now' }), 9001), false, 'not while offline')
+    assert.equal(syncDue(syncLoopReduce(off, { type: 'online', online: true }), 9001), true, 'back online: right away')
+    const hidden = syncLoopReduce(s, { type: 'visible', visible: false, now: 9000 })
+    assert.equal(syncDue(hidden, 9000 + SYNC_RETRY_MS * 2), false, 'nothing in the background')
+    assert.equal(syncDue(syncLoopReduce(hidden, { type: 'visible', visible: true, now: 9000 + FOREGROUND_MIN_GAP_MS }), 9000 + FOREGROUND_MIN_GAP_MS), true, 'brought to the front')
+    assert.equal(syncDue(syncLoopReduce(hidden, { type: 'visible', visible: true, now: 9001 }), 9001), false, '…unless it just ran')
+    let ok = syncLoopReduce(syncLoopReduce(s, { type: 'started' }), { type: 'finished', now: 20_000, ok: true, pending: 2 })
+    assert.equal(syncDue(ok, 20_000 + SYNC_DEBOUNCE_MS), true, 'changes made during a run go out soon after')
+    ok = syncLoopReduce(syncLoopReduce(ok, { type: 'started' }), { type: 'finished', now: 30_000, ok: true, pending: 0 })
+    assert.equal(syncDue(ok, 30_000 + SYNC_DEBOUNCE_MS), false)
+    assert.equal(syncLoopReduce(ok, { type: 'signed-out' }).signedIn, false)
+  })
+
+  await test('status chip', () => {
+    const base = { online: true, running: false, pending: 0, conflicts: 0, lastPullAt: '2026-11-27T10:00:00Z', lastError: null }
+    const at = Date.parse('2026-11-27T10:05:00Z')
+    assert.equal(syncChip({ ...base, online: false, pending: 3 }, at).label, 'Offline · 3 changes waiting')
+    assert.equal(syncChip({ ...base, online: false }, at).label, 'Offline')
+    assert.equal(syncChip({ ...base, running: true }, at).label, 'Syncing…')
+    assert.equal(syncChip({ ...base, lastError: 'x' }, at).tone, 'bad')
+    assert.equal(syncChip({ ...base, conflicts: 2 }, at).label, '2 conflicts')
+    assert.equal(syncChip({ ...base, pending: 1 }, at).label, '1 change waiting')
+    assert.equal(syncChip({ ...base, lastPullAt: null }, at).label, 'Not synced yet')
+    assert.equal(syncChip(base, at).label, 'Synced 5 min ago')
+  })
+
+  await test('connection: built-in values or the saved ones, publishable keys only', () => {
+    const key = 'sb_publishable_abcdefgh1234'
+    assert.deepEqual(resolveConfig({ env: { url: 'https://abc.supabase.co/', key }, stored: null }).config, { url: 'https://abc.supabase.co', publishableKey: key })
+    const secret = resolveConfig({ env: { url: 'https://abc.supabase.co', key: 'sb_secret_abcdefgh1234' }, stored: null })
+    assert.equal(secret.config, null)
+    assert.match(secret.error ?? '', /secret key/)
+    assert.doesNotMatch(secret.error ?? '', /abcdefgh1234/, 'never echoes the key')
+    assert.equal(resolveConfig({ env: {}, stored: JSON.stringify({ url: 'http://abc.supabase.co', publishableKey: key }) }).config, null, 'https only')
+    assert.equal(resolveConfig({ env: {}, stored: JSON.stringify({ url: 'https://x.togetherforge.net', publishableKey: key }) }).config, null)
+    assert.equal(resolveConfig({ env: {}, stored: '{not json' }).config, null)
+    const saved = resolveConfig({ env: {}, stored: JSON.stringify({ url: 'https://abc.supabase.co', publishableKey: key }) })
+    assert.deepEqual([saved.config?.url, saved.fromBuild], ['https://abc.supabase.co', false])
+    assert.equal(friendly('Invalid login credentials'), 'Wrong email or password.')
+    assert.match(friendly('TypeError: Failed to fetch'), /reach the sync server/)
+    assert.doesNotMatch(friendly('hunter2 token eyJabc'), /hunter2|eyJ/)
+  })
+
+  await test('PWA: manifest, icons and the generated service worker', async () => {
+    const m = webManifest()
+    assert.equal(m.display, 'standalone')
+    assert.equal(m.start_url, './')
+    assert.equal(m.theme_color, THEME.background)
+    for (const icon of ICONS) {
+      const png = readFileSync(resolve(import.meta.dirname, '../src/mobile/public', icon.src))
+      assert.equal(png.toString('latin1', 1, 4), 'PNG')
+      const [w, h] = [png.readUInt32BE(16), png.readUInt32BE(20)]
+      assert.equal(`${w}x${h}`, icon.sizes, icon.src)
+    }
+    assert.ok(ICONS.some((i) => i.purpose === 'maskable') && ICONS.some((i) => i.sizes === '192x192'), 'installable on Android')
+    const html = readFileSync(resolve(import.meta.dirname, '../src/mobile/index.html'), 'utf8')
+    assert.match(html, /rel="manifest" href="\.\/manifest\.webmanifest"/)
+    assert.match(html, /name="viewport"/)
+
+    const files = ['index.html', 'sw.js', 'assets/a.js', 'assets/a.js.map', 'assets\\sqlite3.wasm', 'icons/icon-192.png', 'manifest.webmanifest']
+    const list = precacheList(files)
+    assert.deepEqual(list, ['./', 'assets/a.js', 'assets/sqlite3.wasm', 'icons/icon-192.png', 'index.html', 'manifest.webmanifest'])
+
+    // Run the service worker against fake caches / fetch.
+    const SCOPE = 'https://forge.example/app/'
+    const store = new Map<string, Map<string, string>>([['forge-desk-old', new Map()]])
+    const handlers: Record<string, (e: unknown) => void> = {}
+    const fetched: string[] = []
+    let skipped = false
+    let claimed = false
+    const cacheApi = (name: string) => {
+      const c = store.get(name) ?? new Map<string, string>()
+      store.set(name, c)
+      return {
+        addAll: async (urls: string[]) => urls.forEach((u) => c.set(u, `cached ${u}`)),
+        match: async (req: string | { url: string }) => c.get(typeof req === 'string' ? req : req.url),
+        put: async (req: { url: string }, res: { body: string }) => void c.set(req.url, res.body)
+      }
+    }
+    const sandbox = {
+      URL,
+      Promise,
+      self: {
+        registration: { scope: SCOPE },
+        location: { origin: 'https://forge.example' },
+        addEventListener: (t: string, h: (e: unknown) => void) => (handlers[t] = h),
+        skipWaiting: () => ((skipped = true), Promise.resolve()),
+        clients: { claim: () => ((claimed = true), Promise.resolve()) }
+      },
+      caches: {
+        open: async (n: string) => cacheApi(n),
+        keys: async () => Array.from(store.keys()),
+        delete: async (n: string) => store.delete(n)
+      },
+      fetch: async (req: { url: string }) => (fetched.push(req.url), { ok: true, body: `net ${req.url}`, clone: () => ({ body: `net ${req.url}` }) })
+    }
+    vm.runInNewContext(serviceWorkerSource('1.2.3-x', files), sandbox)
+    const wait = async (h: string, extra: Record<string, unknown> = {}) => {
+      let p: Promise<unknown> = Promise.resolve()
+      let responded: Promise<unknown> | null = null
+      handlers[h]({ ...extra, waitUntil: (x: Promise<unknown>) => (p = x), respondWith: (x: Promise<unknown>) => (responded = x) })
+      await p
+      return responded as Promise<unknown> | null
+    }
+    await wait('install')
+    assert.ok(skipped)
+    const cache = store.get('forge-desk-1.2.3-x')!
+    assert.ok(cache.has(SCOPE) && cache.has(`${SCOPE}assets/sqlite3.wasm`) && !cache.has(`${SCOPE}sw.js`))
+    await wait('activate')
+    assert.ok(claimed)
+    assert.deepEqual(Array.from(store.keys()), ['forge-desk-1.2.3-x'], 'older builds’ caches removed')
+    const req = (url: string, more: Record<string, unknown> = {}) => ({ request: { url, method: 'GET', mode: 'cors', ...more } })
+    assert.equal(await wait('fetch', req('https://abc.supabase.co/rest/v1/rpc/sync_pull', { method: 'POST' })), null, 'POSTs untouched')
+    assert.equal(await wait('fetch', req('https://abc.supabase.co/rest/v1/sync_meta')), null, 'other origins untouched')
+    assert.equal(await wait('fetch', req(`${SCOPE}some/deep/link`, { mode: 'navigate' })), `cached ${SCOPE}`, 'offline navigation gets the app')
+    assert.equal(await wait('fetch', req(`${SCOPE}assets/a.js`)), `cached ${SCOPE}assets/a.js`)
+    assert.deepEqual(fetched, [])
+    const res = (await wait('fetch', req(`${SCOPE}assets/late.js`))) as { body: string }
+    assert.equal(res.body, `net ${SCOPE}assets/late.js`)
+    assert.ok(cache.has(`${SCOPE}assets/late.js`), 'a missed asset is cached for next time')
+  })
+
+  await test('deploy: vercel.json (SPA fallback, cache headers, CSP for one Supabase project)', () => {
+    const file = JSON.parse(readFileSync(resolve(import.meta.dirname, '../vercel.json'), 'utf8')) as Record<string, unknown>
+    assert.deepEqual(file, vercelConfig(), 'vercel.json matches src/mobile/deploy.ts (regenerate it from vercelConfig())')
+    const pkg = JSON.parse(readFileSync(resolve(import.meta.dirname, '../package.json'), 'utf8')) as { scripts: Record<string, string> }
+    assert.equal(file.buildCommand, 'npm run build:mobile')
+    assert.ok(pkg.scripts['build:mobile'], 'the build command exists')
+    assert.equal(file.outputDirectory, 'dist-mobile')
+    assert.match(String(file.installCommand), /ELECTRON_SKIP_BINARY_DOWNLOAD=1/, 'Vercel never downloads Electron')
+
+    // SPA fallback: deep links get the app, build files never do (a missing script is a 404, not HTML).
+    const rewrite = new RegExp(`^${SPA_REWRITE.source}$`)
+    for (const path of ['/', '/today', '/some/deep/link', '/index.html']) assert.ok(rewrite.test(path), path)
+    for (const path of ['/assets/index-abc.js', '/assets/sqlite3.wasm', '/icons/icon-192.png', '/sw.js', '/manifest.webmanifest']) assert.ok(!rewrite.test(path), path)
+    assert.equal(SPA_REWRITE.destination, '/index.html')
+
+    // Cache headers: the service worker, page and manifest always revalidate; hashed assets are immutable.
+    const headers = file.headers as { source: string; headers: { key: string; value: string }[] }[]
+    const get = (source: string, key: string) => headers.find((h) => h.source === source)?.headers.find((x) => x.key === key)?.value
+    for (const source of ['/sw.js', '/index.html', '/', '/manifest.webmanifest']) assert.equal(get(source, 'Cache-Control'), NO_CACHE, source)
+    assert.equal(get('/assets/(.*)', 'Cache-Control'), IMMUTABLE)
+    assert.equal(get('/(.*)', 'Cache-Control'), undefined, 'no catch-all cache rule that would cover sw.js')
+    assert.equal(get('/(.*)', 'X-Frame-Options'), 'DENY')
+
+    // CSP: the app itself, sqlite-wasm's compile step and Supabase; nothing inline, no eval, no other host.
+    const header = get('/(.*)', 'Content-Security-Policy') ?? ''
+    assert.equal(header, contentSecurityPolicy(SUPABASE_ANY))
+    const directives = (csp: string) => Object.fromEntries(csp.split(';').map((d) => d.trim().split(/\s+/)).map(([k, ...v]) => [k, v]))
+    const h = directives(header)
+    assert.deepEqual(h['script-src'], ["'self'", "'wasm-unsafe-eval'"])
+    assert.deepEqual(h['connect-src'], ["'self'", 'https://*.supabase.co'])
+    assert.deepEqual(h['frame-ancestors'], ["'none'"])
+    assert.doesNotMatch(header, /unsafe-inline|'unsafe-eval'|\bhttp:|\*\s|\* ;/)
+    for (const [k, v] of Object.entries(h)) assert.ok(k === 'connect-src' || v.every((x) => x.startsWith("'") || x === 'data:' || x === 'blob:'), `${k} allows only the app`)
+
+    // The build's <meta> CSP: exactly the project in VITE_SUPABASE_URL.
+    const meta = metaContentSecurityPolicy('https://abcdefgh.supabase.co/')!
+    assert.deepEqual(directives(meta)['connect-src'], ["'self'", 'https://abcdefgh.supabase.co'])
+    assert.equal(directives(meta)['frame-ancestors'], undefined, 'a <meta> CSP cannot carry frame-ancestors')
+    assert.doesNotMatch(meta, /\*/)
+    assert.equal(metaContentSecurityPolicy(undefined), null)
+    assert.equal(supabaseOrigin('http://abc.supabase.co'), null, 'https only')
+    assert.equal(supabaseOrigin('not a url'), null)
+    assert.equal(supabaseOrigin(' https://abc.supabase.co/rest/v1/ '), 'https://abc.supabase.co')
+
+    // index.html has no inline script or style the CSP would block.
+    const html = readFileSync(resolve(import.meta.dirname, '../src/mobile/index.html'), 'utf8')
+    assert.doesNotMatch(html, /<script(?![^>]*\bsrc=)[^>]*>|<style|\sstyle="|\son[a-z]+="/i)
+  })
+
+  console.log(`mobile-smoke: ${passed} passed`)
+} finally {
+  for (const d of opened) {
+    try {
+      d.close()
+    } catch {
+      /* already closed */
+    }
+  }
+  await server.close()
+  rmSync(root, { recursive: true, force: true })
+}

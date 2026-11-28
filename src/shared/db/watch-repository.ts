@@ -1,5 +1,7 @@
 import type { DbLike } from './db-like.ts'
 import {
+  type WatchLaterItem,
+  type WatchLaterYoutubeStatus,
   DEFAULT_SUMMARY_CAP_USD,
   DEFAULT_WATCH_BACKFILL_HOURS,
   WATCH_BACKFILL_MAX_HOURS,
@@ -207,6 +209,20 @@ const VIDEO_SELECT = `SELECT v.*, c.title AS channel_title,
 // On the Read list (not the Watch List): a Summarize channel's video that has, or is waiting for, a
 // summary. No transcript = a normal Watch List card. Back on the Watch List if the channel goes back to Watch.
 const READ = `(c.mode = 'summarize' AND COALESCE(s.status, '') IN ('pending','done','failed'))`
+/** Watch later (Forge #328): the saved list lives in app_settings `watch.later` (JSON array). */
+export const WATCH_LATER_KEY = 'watch.later'
+// Saved videos stay unwatched but leave the Watch List / Read list and the counts.
+const LATER_IDS = `(SELECT json_extract(j.value, '$.videoId') FROM app_settings a, json_each(a.value) j WHERE a.key = '${WATCH_LATER_KEY}')`
+// …and so does an unsure Patreon / YouTube twin of a saved video (Forge #337).
+const NOT_LATER = `(v.video_id NOT IN ${LATER_IDS} AND COALESCE(v.match_video_id, '') NOT IN ${LATER_IDS}
+  AND v.video_id NOT IN (SELECT t.match_video_id FROM watch_videos t WHERE t.match_video_id IS NOT NULL AND t.video_id IN ${LATER_IDS}))`
+
+interface LaterEntry {
+  videoId: string
+  savedAt: string
+  youtube: WatchLaterYoutubeStatus
+  youtubeError: string | null
+}
 // A queued summary whose next try is due (bound parameter: now).
 const DUE = `s.status = 'pending' AND (s.next_attempt_at IS NULL OR s.next_attempt_at <= ?)
   AND c.mode = 'summarize' AND v.status = 'unwatched'`
@@ -245,7 +261,7 @@ export class WatchRepository {
     const rows = this.db
       .prepare(
         `SELECT c.*, (SELECT COUNT(*) FROM watch_videos v WHERE v.channel_id = c.channel_id
-           AND v.status = 'unwatched' AND ${VISIBLE}) AS unwatched_count
+           AND v.status = 'unwatched' AND ${VISIBLE} AND ${NOT_LATER}) AS unwatched_count
          FROM watch_channels c WHERE c.removed_at IS NULL ORDER BY c.title COLLATE NOCASE, c.id`
       )
       .all() as unknown as ChannelRow[]
@@ -259,11 +275,11 @@ export class WatchRepository {
   getWatchList(): WatchList {
     const unwatched = this.db
       .prepare(
-        `${VIDEO_SELECT} WHERE v.status = 'unwatched' AND ${VISIBLE} AND NOT ${READ} ORDER BY v.published_at DESC, v.video_id`
+        `${VIDEO_SELECT} WHERE v.status = 'unwatched' AND ${VISIBLE} AND ${NOT_LATER} AND NOT ${READ} ORDER BY v.published_at DESC, v.video_id`
       )
       .all() as unknown as VideoRow[]
     const toRead = this.db
-      .prepare(`${VIDEO_SELECT} WHERE v.status = 'unwatched' AND ${VISIBLE} AND ${READ} ORDER BY v.published_at DESC, v.video_id`)
+      .prepare(`${VIDEO_SELECT} WHERE v.status = 'unwatched' AND ${VISIBLE} AND ${NOT_LATER} AND ${READ} ORDER BY v.published_at DESC, v.video_id`)
       .all() as unknown as VideoRow[]
     const recent = (read: boolean): VideoRow[] =>
       this.db
@@ -286,6 +302,7 @@ export class WatchRepository {
     }
     return {
       unwatched: unwatched.map((r) => toVideo(r, twins.get(r.video_id) ?? null)),
+      watchLater: this.listWatchLater(),
       toRead: toRead.map((r) => toVideo(r)),
       recentlyWatched: recent(false).map((r) => toVideo(r)),
       recentlyRead: recent(true).map((r) => toVideo(r)),
@@ -299,7 +316,7 @@ export class WatchRepository {
     const r = this.db
       .prepare(
         `SELECT COUNT(*) AS n FROM watch_videos v JOIN watch_channels c ON c.channel_id = v.channel_id
-         WHERE v.status = 'unwatched' AND ${VISIBLE}`
+         WHERE v.status = 'unwatched' AND ${VISIBLE} AND ${NOT_LATER}`
       )
       .get() as { n: number }
     return r.n
@@ -543,6 +560,94 @@ export class WatchRepository {
       for (const id of videoIds) for (const v of [id, ...this.sureTwins(id)]) stmt.run(at, v)
     })
     return videoIds.map((id) => this.getVideo(id)!)
+  }
+
+  // ---------- Watch later (Forge #328) ----------
+
+  private laterEntries(): LaterEntry[] {
+    const raw = this.getSetting(WATCH_LATER_KEY)
+    if (!raw) return []
+    try {
+      const v = JSON.parse(raw) as LaterEntry[]
+      return Array.isArray(v) ? v.filter((e) => e && typeof e.videoId === 'string') : []
+    } catch {
+      return []
+    }
+  }
+
+  private saveLater(entries: LaterEntry[]): void {
+    this.setSetting(WATCH_LATER_KEY, JSON.stringify(entries))
+  }
+
+  /** The Watch later list in Matt's order (videos that are gone or watched elsewhere are dropped). */
+  listWatchLater(): WatchLaterItem[] {
+    const out: WatchLaterItem[] = []
+    for (const e of this.laterEntries()) {
+      const video = this.getVideo(e.videoId)
+      if (!video || video.status === 'watched') continue
+      out.push({ video, savedAt: e.savedAt, youtube: e.youtube, youtubeError: e.youtubeError })
+    }
+    return out
+  }
+
+  /** Watch later: save a video (it leaves the Watch List). At the end of the list; saving again is a no-op. */
+  saveForLater(videoId: string, now: Date = new Date()): WatchLaterItem {
+    const video = this.getVideo(videoId)
+    if (!video) throw new WatchError(`Video ${videoId} is not on the watch list`)
+    if (video.status === 'watched') throw new WatchError('That video is already watched')
+    this.tx(() => {
+      const entries = this.laterEntries()
+      if (!entries.some((e) => e.videoId === videoId)) {
+        entries.push({ videoId, savedAt: now.toISOString(), youtube: 'none', youtubeError: null })
+        this.saveLater(entries)
+      }
+      // A saved video counts as on the list again (e.g. a "seen" one saved from history).
+      this.db.prepare(`UPDATE watch_videos SET status = 'unwatched' WHERE video_id = ? AND status = 'seen'`).run(videoId)
+    })
+    return this.listWatchLater().find((i) => i.video.videoId === videoId)!
+  }
+
+  /** Record the YouTube playlist result for a saved video. */
+  setWatchLaterYoutube(videoId: string, status: WatchLaterYoutubeStatus, error: string | null = null): void {
+    this.tx(() => {
+      const entries = this.laterEntries()
+      const e = entries.find((x) => x.videoId === videoId)
+      if (!e) return
+      e.youtube = status
+      e.youtubeError = status === 'failed' ? (error ?? 'unknown error') : null
+      this.saveLater(entries)
+    })
+  }
+
+  /** Watched from Watch later: marked watched (with its sure twin) and off the list. */
+  watchLaterWatched(videoId: string, now: Date = new Date()): WatchVideo {
+    const [v] = this.markWatched([videoId], now)
+    this.dropLater(videoId)
+    return v
+  }
+
+  /** Remove from Watch later without watching it: off the list and hidden (not counted, not watched). */
+  removeWatchLater(videoId: string): void {
+    this.tx(() => {
+      this.dropLater(videoId)
+      this.db.prepare(`UPDATE watch_videos SET status = 'seen' WHERE video_id = ? AND status = 'unwatched'`).run(videoId)
+    })
+  }
+
+  private dropLater(videoId: string): void {
+    this.saveLater(this.laterEntries().filter((e) => e.videoId !== videoId))
+  }
+
+  /** Put the saved videos in this order (ids not on the list are ignored; missing ones keep their place at the end). */
+  reorderWatchLater(videoIds: string[]): WatchLaterItem[] {
+    this.tx(() => {
+      const entries = this.laterEntries()
+      const byId = new Map(entries.map((e) => [e.videoId, e]))
+      const ordered = videoIds.map((id) => byId.get(id)).filter((e): e is LaterEntry => !!e)
+      const rest = entries.filter((e) => !videoIds.includes(e.videoId))
+      this.saveLater([...ordered, ...rest])
+    })
+    return this.listWatchLater()
   }
 
   /** Undo "mark watched": back on the list. */

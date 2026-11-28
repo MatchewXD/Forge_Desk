@@ -11,6 +11,12 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
+  CRASH_LOG_FILE,
+  CRASH_LOG_MAX_CHARS,
+  RECOVERY_WINDOW_MS,
+  crashLogLine,
+  scrubCrashText,
+  shouldAutoReload,
   UpdateService,
   bumpMinor,
   compareVersions,
@@ -61,6 +67,25 @@ try {
     assert.equal(bumpMinor('2.0.0-beta.1'), '2.1.0')
     assert.equal(bumpMinor('nope'), null)
     assert.equal(installerFileName('0.2.0'), 'Forge-Desk-Setup-0.2.0.exe')
+  })
+
+  await test('crash recovery (Forge #334): reload at most once a minute; the crash log holds no secrets', () => {
+    const t0 = 1_000_000
+    assert.equal(shouldAutoReload([], t0), true)
+    assert.equal(shouldAutoReload([t0], t0 + RECOVERY_WINDOW_MS - 1), false, 'not twice within a minute')
+    assert.equal(shouldAutoReload([t0], t0 + RECOVERY_WINDOW_MS), true)
+    const scrubbed = scrubCrashText(
+      'key sk-ant-api03-abcdefgh, sb_secret_zzzz, Bearer eyJhbGciOi.payload.sig, eyJabc.def.ghi, ' +
+        'https://calendar.google.com/x/basic.ics?pvttoken=abc and token=hunter2 topic=forge-desk-secret'
+    )
+    for (const bad of ['abcdefgh', 'zzzz', 'payload', 'def.ghi', 'pvttoken', 'hunter2', 'forge-desk-secret']) {
+      assert.ok(!scrubbed.includes(bad), `${bad} removed: ${scrubbed}`)
+    }
+    assert.match(scrubbed, /https:\/\/calendar\.google\.com\/x\/basic\.ics\?…/)
+    const line = JSON.parse(crashLogLine({ kind: 'page-error', page: 'review', message: 'x'.repeat(10_000), stack: 'at A' }, new Date('2026-11-27T21:00:00Z')))
+    assert.deepEqual([line.at, line.kind, line.page, line.stack], ['2026-11-27T21:00:00.000Z', 'page-error', 'review', 'at A'])
+    assert.equal(line.message.length, CRASH_LOG_MAX_CHARS, 'cut to size')
+    assert.equal(CRASH_LOG_FILE, 'logs/crash.log')
   })
 
   await test('package.json / lock rewriting keeps the format', () => {

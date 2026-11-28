@@ -4,19 +4,9 @@ import { readFileSync } from 'node:fs'
 import { extname } from 'node:path'
 import { inflateRawSync } from 'node:zlib'
 
-/** One time entry read from a Clockify export. */
-export interface ClockifyEntry {
-  project: string
-  client: string
-  task: string
-  description: string
-  /** Comma-separated tag names ('' = none) */
-  tags: string
-  /** null when the export has no Billable column */
-  billable: boolean | null
-  start: Date
-  end: Date
-}
+export type { ClockifyEntry } from './clockify-entry.ts'
+export { clockifyKey } from './clockify-entry.ts'
+import type { ClockifyEntry } from './clockify-entry.ts'
 
 export interface ClockifyParseResult {
   entries: ClockifyEntry[]
@@ -320,9 +310,4 @@ function parseDuration(hms: string, decimal: string): number | null {
   if (m) return Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3] ?? 0)
   const n = Number(decimal.replace(',', '.'))
   return decimal && Number.isFinite(n) ? Math.round(n * 3600) : null
-}
-
-/** Identity of an imported entry, so importing the same export twice adds nothing. */
-export function clockifyKey(e: ClockifyEntry): string {
-  return `clockify|${e.start.toISOString()}|${e.end.toISOString()}|${e.project}|${e.task}|${e.description}`
 }

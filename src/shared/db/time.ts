@@ -40,7 +40,7 @@ import {
   type WorkTypeTotal
 } from './model.ts'
 import { addDays, isValidDate, parseLocalDate, toLocalDateString } from './dates.ts'
-import { clockifyKey, type ClockifyEntry } from './clockify.ts'
+import { clockifyKey, type ClockifyEntry } from './clockify-entry.ts'
 import { dayJobItemIds } from './day-job-repository.ts'
 import { DAY_JOB_RUNNING_MESSAGE } from './day-job.ts'
 

@@ -91,6 +91,12 @@ export {
   type HotTopicsStop
 } from './watch-topic-ai.ts'
 export { WindowsCredentialStore, MemoryKeyStore, DEFAULT_CREDENTIAL_TARGET, type ApiKeyStore } from './watch-keystore.ts'
+export { YoutubePlaylistService, YoutubePlaylistError, saveForLaterAndSync, syncWatchLater, YOUTUBE_OAUTH_CREDENTIAL_TARGET, YOUTUBE_PLAYLIST_SCOPE, DEFAULT_WATCH_LATER_PLAYLIST, type YoutubePlaylistStatus, type PlaylistSettings } from './youtube-playlist.ts'
+export { WATCH_LATER_KEY } from './watch-repository.ts'
+// AI News (Forge #326)
+export * from './ai-news-model.ts'
+export { parseNewsFeed, heuristicNewsGroups, parseNewsGroups, parseNewsCards, plainText, type NewsFeedItem, type NewsGroup } from './ai-news.ts'
+export { AiNewsRepository, AiNewsRunner, AI_NEWS_PAUSED_CAP, AI_NEWS_PAUSED_NO_KEY, type AiNewsRunnerDeps } from './ai-news-repository.ts'
 // The Anthropic SDK client (watch-anthropic.ts) is deliberately not exported here, so the MCP
 // server never loads the SDK; the app's main process imports it directly.
 export {

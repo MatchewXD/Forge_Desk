@@ -406,10 +406,23 @@ Each task: own branch, tests in the repo's style, no network in tests, verificat
 7. **Mobile shell.** `src/mobile/` Vite app, sqlite-wasm (`opfs-sahpool`) worker running the shared
    migrations, auth screen, sync engine wired to supabase-js, service worker + manifest + icons,
    `npm run dev:mobile` / `build:mobile` / `test:mobile` (adapter + engine under sqlite-wasm in Node).
+   *As built (Forge #305):* no `vite-plugin-pwa`: a small build step generates `sw.js` from the built
+   files (`src/mobile/pwa.ts`). The engine runs in the worker, but supabase-js and the session stay on
+   the page: the worker asks the page to run each RPC (`src/mobile/db/protocol.ts`), so no token enters
+   the worker. Sign-in asks for the TOTP code when the account has one. Signing in with a different
+   account wipes the phone's copy first.
 8. **Mobile: Today, tree, quick add, complete/reopen.**
+   *As built (Forge #306):* `DbHost` methods `today` / `tree` / `quickAdd` / `complete` / `reopen` over
+   the shared `TaskRepository` in the worker (made phone-safe: no Node imports on its path); screens in
+   `src/mobile/app/Board.tsx` (bottom tabs Today / Tasks / Phone, a + button for quick add, Undo after
+   completing). Quick add sets title, parent and due date only; everything else waits for 9/11.
 9. **Mobile: item detail, notes, timer.**
 10. **Deploy config.** `vercel.json` (SPA fallback, cache headers for the service worker, CSP allowing
     only the Supabase project URL), README section; Matt connects Vercel (section 14).
+    *As built (Forge #308):* `vercel.json` is generated from `src/mobile/deploy.ts`. vercel.json can't read
+    env vars, so its CSP header allows `https://*.supabase.co`, and the build adds a `<meta>` CSP that allows
+    only the project in `VITE_SUPABASE_URL` (the browser enforces both). README "Phone app: one-time
+    Supabase + Vercel setup" has the click-by-click steps.
 11. **Backups.** Daily `VACUUM INTO` snapshots with retention, "Download server copy" (or documented
     `supabase db dump`), restore steps in CLAUDE.md.
 

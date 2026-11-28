@@ -528,8 +528,9 @@ try {
   // 25 (Forge #301) = notes may move with their item while the sync engine applies pulled changes.
   // 26 (Forge #301) = sync_conflicts.resolved_at (failed rows are retried).
   // 27 (Forge #310) = work-queue lanes (queue_lanes, queue_state.runner_id).
+  // 28 (Forge #326) = AI News (ai_news_feeds, ai_news_items, ai_news_topics).
   {
-    assert.equal(SCHEMA_VERSION, 27)
+    assert.equal(SCHEMA_VERSION, 28)
     const tableExists = (d: DatabaseSync, name: string): boolean =>
       d.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name) !== undefined
     const columnExists = (d: DatabaseSync, table: string, col: string): boolean =>
@@ -570,7 +571,7 @@ try {
       'ideas', 'idea_tags', 'idea_images', 'time_entries', 'watch_summaries', 'watch_api_usage', 'work_types',
       'time_categories', 'video_stats', 'video_stats_history', 'up_next', 'video_channels',
       'health_exercises', 'health_routines', 'health_workouts', 'health_foods', 'health_recipes', 'health_menus',
-      'health_meal_log', 'health_weighins', 'health_measurements', 'health_usda_cache', 'queue_lanes'
+      'health_meal_log', 'health_weighins', 'health_measurements', 'health_usda_cache', 'queue_lanes', 'ai_news_feeds', 'ai_news_items', 'ai_news_topics'
     ]
     for (const v of variants) {
       const p = join(dir, `variant-${v.version}-${v.apply.join('-')}.db`)

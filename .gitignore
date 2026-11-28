@@ -1,6 +1,7 @@
 node_modules/
 out/
 dist/
+dist-mobile/
 .vs/
 *.log
 *.db
