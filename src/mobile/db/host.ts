@@ -12,7 +12,20 @@ import { getSyncState, outboxCount, setSyncEnabled } from '../../shared/sync/sta
 import { SYNC_SCHEMA_VERSION } from '../../shared/sync/tables.ts'
 import type { DbLike } from '../../shared/db/db-like.ts'
 import { TaskRepository } from '../../shared/db/repository.ts'
-import type { Priority, Task, TaskNode, TodayView } from '../../shared/db/model.ts'
+import { TimeRepository } from '../../shared/db/time.ts'
+import {
+  TIMER_LEVELS,
+  type Completion,
+  type Note,
+  type Priority,
+  type RunningTimer,
+  type Status,
+  type Task,
+  type TaskNode,
+  type TimeEntryWithPath,
+  type TodayView,
+  type UpdateTaskInput
+} from '../../shared/db/model.ts'
 
 /** app_settings key: the Supabase user this phone's copy belongs to (another account = wipe first). */
 export const PHONE_USER_KEY = 'phone.userId'
@@ -46,8 +59,47 @@ export interface QuickAddInput {
   priority?: Priority
 }
 
+/** Item detail (Forge #307): the item with its progress and tracked time, its path, notes and completion log. */
+export interface ItemDetail {
+  task: TaskNode
+  ancestors: Task[]
+  notes: Note[]
+  completions: Completion[]
+  /** The item can have a timer (not visions) */
+  canTime: boolean
+  /** The running timer is on this item */
+  timing: boolean
+}
+
+/** What the phone's detail screen may change (Forge #307); anything else in a patch is refused. */
+export interface ItemPatch {
+  title?: string
+  description?: string
+  status?: Status
+  priority?: Priority
+  deadline?: string | null
+}
+export const ITEM_PATCH_FIELDS = ['title', 'description', 'status', 'priority', 'deadline'] as const
+
 /** The DbHost methods the page may call through the worker bridge (protocol.ts). */
-export const HOST_METHODS = ['open', 'status', 'signedIn', 'sync', 'wipe', 'today', 'tree', 'quickAdd', 'complete', 'reopen'] as const
+export const HOST_METHODS = [
+  'open',
+  'status',
+  'signedIn',
+  'sync',
+  'wipe',
+  'today',
+  'tree',
+  'quickAdd',
+  'complete',
+  'reopen',
+  'detail',
+  'update',
+  'addNote',
+  'timer',
+  'startTimer',
+  'stopTimer'
+] as const
 export type HostMethod = (typeof HOST_METHODS)[number]
 
 /**
@@ -84,6 +136,7 @@ export class DbHost {
   private db: HostDb | null = null
   private engine: SyncEngine | null = null
   private repo: TaskRepository | null = null
+  private timeRepo: TimeRepository | null = null
 
   constructor(opts: DbHostOptions) {
     this.o = opts
@@ -96,6 +149,14 @@ export class DbHost {
 
   private get tasks(): TaskRepository {
     return (this.repo ??= new TaskRepository(this.handle))
+  }
+
+  private get time(): TimeRepository {
+    return (this.timeRepo ??= new TimeRepository(this.handle))
+  }
+
+  private now(): Date {
+    return this.o.now ? this.o.now() : new Date()
   }
 
   /** The open database, for other worker code and the tests (never sent to the page) */
@@ -192,6 +253,53 @@ export class DbHost {
     return this.tasks.reopenTask(id)
   }
 
+  // ---------- item detail, notes, timer (Forge #307): the shared TaskRepository / TimeRepository ----------
+
+  /** One item for the detail screen. */
+  detail(id: number): ItemDetail {
+    const d = this.tasks.getTaskDetail(id)
+    const running = this.time.getRunning(this.now())
+    return {
+      ...d,
+      canTime: TIMER_LEVELS.includes(d.task.level),
+      timing: running !== null && running.entry.taskId === id
+    }
+  }
+
+  /** Edit title / description / status / priority / deadline (the shared rules: done = complete, etc.). */
+  update(id: number, patch: ItemPatch): Task {
+    const clean: UpdateTaskInput = {}
+    for (const [k, v] of Object.entries(patch ?? {})) {
+      if (v === undefined) continue
+      if (!(ITEM_PATCH_FIELDS as readonly string[]).includes(k)) throw new Error(`The phone can't change ${k}`)
+      ;(clean as Record<string, unknown>)[k] = v
+    }
+    return this.tasks.updateTask(id, clean)
+  }
+
+  /** Append a note (author: me). Notes are append-only everywhere. */
+  addNote(id: number, text: string): Note {
+    return this.tasks.addNote(id, text, 'me')
+  }
+
+  /** The running timer (on any item, also one started on the PC), or null. */
+  timer(): RunningTimer | null {
+    return this.time.getRunning(this.now())
+  }
+
+  /**
+   * Start the timer on an item, stopping any other one (the shared one-timer rule). A running day-job
+   * timer is only replaced with `stopDayJob` (the page asks first, like the PC).
+   */
+  startTimer(id: number, stopDayJob = false): RunningTimer {
+    return this.time.startTimer(id, { now: this.now(), stopDayJob })
+  }
+
+  /** Stop the running timer; returns the finished entry (null if none ran). */
+  stopTimer(): TimeEntryWithPath | null {
+    return this.time.stopTimer(this.now())
+  }
+
   /** Sign out = forget everything on this phone (plan section 6); a fresh pull brings it back. */
   async wipe(): Promise<PhoneStatus> {
     if (this.db) {
@@ -199,6 +307,7 @@ export class DbHost {
       this.db = null
       this.engine = null
       this.repo = null
+      this.timeRepo = null
     }
     await this.o.erase()
     return this.open()
