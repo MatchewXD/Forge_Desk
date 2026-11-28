@@ -539,9 +539,36 @@ export interface WatchVideo {
   summary: WatchSummary | null
 }
 
+/** Watch later (Forge #328): did the video also go onto Matt's YouTube playlist? */
+export type WatchLaterYoutubeStatus = 'none' | 'added' | 'failed'
+
+/**
+ * Drag-and-drop order (Forge #337): dropping `from` on `to` puts it in `to`'s place: below it when
+ * dragging down, above it when dragging up, so an item can move down one place or to the very end.
+ */
+export function dropReorder(ids: readonly string[], from: string, to: string): string[] {
+  if (from === to || !ids.includes(from) || !ids.includes(to)) return [...ids]
+  const down = ids.indexOf(from) < ids.indexOf(to)
+  const next = ids.filter((id) => id !== from)
+  next.splice(next.indexOf(to) + (down ? 1 : 0), 0, from)
+  return next
+}
+
+/** A video saved with Watch later (it leaves the Watch List until watched or removed). */
+export interface WatchLaterItem {
+  video: WatchVideo
+  savedAt: string
+  /** YouTube playlist sync (YouTube videos only; 'none' = not tried: not connected, or Patreon) */
+  youtube: WatchLaterYoutubeStatus
+  /** Why it wasn't added (shown as "Not added to YouTube: <reason>" with Retry) */
+  youtubeError: string | null
+}
+
 export interface WatchList {
-  /** Unwatched videos, newest first (not the Read list's) */
+  /** Unwatched videos, newest first (not the Read list's; Watch later items are left out) */
   unwatched: WatchVideo[]
+  /** Watch later (Forge #328), in Matt's order */
+  watchLater: WatchLaterItem[]
   /**
    * Read list: unread videos of Summarize channels that are summarized, waiting for a summary, or
    * whose summary failed. Newest first. (No transcript = a normal card in `unwatched`.)

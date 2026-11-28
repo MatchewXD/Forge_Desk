@@ -808,6 +808,8 @@ server.registerTool(
         toRead: list.toRead.map(shape),
         recentlyWatched: list.recentlyWatched.map(shape),
         recentlyRead: list.recentlyRead.map(shape),
+        // Forge #328: saved with Watch later (off the Watch List until watched or removed), in Matt's order
+        watchLater: list.watchLater.map((i) => ({ ...i, video: shape(i.video) })),
         hotTopics: hotTopics.listHot().map((t) => ({
           id: t.id,
           title: t.title,

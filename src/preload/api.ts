@@ -1,5 +1,7 @@
 // The typed API the preload script exposes to the renderer as `window.forge`.
 // Type-only module: shared by preload (implementation) and renderer (consumer).
+import type { WatchLaterItem } from '../shared/db/model.ts'
+import type { YoutubePlaylistStatus } from '../shared/db/youtube-playlist-model.ts'
 import type { AiNewsCard, AiNewsFeed, AiNewsOverview } from '../shared/db/ai-news-model.ts'
 import type {
   Asset,
@@ -306,6 +308,8 @@ export interface ForgeApi {
   update: UpdateApi
   autoMerge: AutoMergeApi
   alerts: AlertsApi
+  /** Watch later (Forge #328) + the optional YouTube playlist sync. Tokens never reach the renderer. */
+  watchLater: WatchLaterApi
   /** AI News (Forge #326): story cards from AI news feeds */
   aiNews: AiNewsApi
   /** Settings › Sync (Forge #303): the phone-sync connection. Tokens never reach the renderer. */
@@ -525,6 +529,23 @@ export interface SyncApi {
   onChanged(cb: () => void): () => void
 }
 
+export interface WatchLaterApi {
+  /** Save for later (off the Watch List); a YouTube video also goes onto the playlist when connected */
+  save(videoId: string): Promise<WatchLaterItem>
+  watched(videoId: string): Promise<void>
+  remove(videoId: string): Promise<void>
+  reorder(videoIds: string[]): Promise<WatchLaterItem[]>
+  /** Try the YouTube playlist again for a saved video */
+  retry(videoId: string): Promise<WatchLaterItem>
+  youtubeStatus(): Promise<YoutubePlaylistStatus>
+  youtubeSaveClient(clientId: string, clientSecret: string): Promise<YoutubePlaylistStatus>
+  /** Opens Google's consent page in the browser and waits (up to 5 min) for the sign-in */
+  youtubeConnect(): Promise<YoutubePlaylistStatus>
+  youtubePlaylists(): Promise<{ id: string; title: string }[]>
+  youtubeSetPlaylist(p: { id: string; title: string }): Promise<YoutubePlaylistStatus>
+  youtubeDisconnect(): Promise<YoutubePlaylistStatus>
+}
+
 /** AI News (Forge #326). */
 export interface AiNewsApi {
   get(): Promise<AiNewsOverview>
@@ -703,6 +724,17 @@ export const CHANNELS = {
   getWebsiteTaskboard: 'website:getTaskboard',
   getWatchList: 'watch:list',
   markWatched: 'watch:markWatched',
+  watchLaterSave: 'watchLater:save',
+  watchLaterWatched: 'watchLater:watched',
+  watchLaterRemove: 'watchLater:remove',
+  watchLaterReorder: 'watchLater:reorder',
+  watchLaterRetry: 'watchLater:retry',
+  youtubePlaylistStatus: 'youtubePlaylist:status',
+  youtubePlaylistSaveClient: 'youtubePlaylist:saveClient',
+  youtubePlaylistConnect: 'youtubePlaylist:connect',
+  youtubePlaylistList: 'youtubePlaylist:list',
+  youtubePlaylistSet: 'youtubePlaylist:set',
+  youtubePlaylistDisconnect: 'youtubePlaylist:disconnect',
   markUnwatched: 'watch:markUnwatched',
   addWatchChannel: 'watch:addChannel',
   removeWatchChannel: 'watch:removeChannel',

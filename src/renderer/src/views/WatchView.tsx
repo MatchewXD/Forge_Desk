@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
-import type { HotTopicSettings, HotTopicStats, WatchChannel, WatchChannelMode, WatchVideo } from '@shared/db/model.ts'
-import { DEFAULT_WATCH_BACKFILL_HOURS, SUMMARY_MODELS, WATCH_BACKFILL_MAX_HOURS, WATCH_CHECK_INTERVAL_MINUTES } from '@shared/db/model.ts'
+import type { HotTopicSettings, HotTopicStats, WatchChannel, WatchChannelMode, WatchLaterItem, WatchVideo } from '@shared/db/model.ts'
+import type { YoutubePlaylistStatus } from '@shared/db/youtube-playlist-model.ts'
+import { DEFAULT_WATCH_BACKFILL_HOURS, SUMMARY_MODELS, dropReorder, WATCH_BACKFILL_MAX_HOURS, WATCH_CHECK_INTERVAL_MINUTES } from '@shared/db/model.ts'
 import { useForge } from '../store'
 import { loadPref, savePref } from '../lib'
 
@@ -35,15 +36,17 @@ function timeLabel(iso: string): string {
 export function WatchView(): React.JSX.Element {
   const { watch, watchChecking, checkWatchFeeds } = useForge()
   const [panel, setPanel] = useState<'none' | 'channels' | 'summaries'>('none')
-  const [tab, setTabState] = useState<'watch' | 'read'>(() => loadPref<'watch' | 'read'>('watchTab', 'watch'))
-  const setTab = (t: 'watch' | 'read'): void => {
+  const [tab, setTabState] = useState<'watch' | 'read' | 'later'>(() => loadPref<'watch' | 'read' | 'later'>('watchTab', 'watch'))
+  const setTab = (t: 'watch' | 'read' | 'later'): void => {
     setTabState(t)
     savePref('watchTab', t)
   }
   if (!watch) return <div className="view" />
   const summarizing = watch.channels.some((c) => c.mode === 'summarize')
-  const showTabs = summarizing || watch.toRead.length > 0 || watch.recentlyRead.length > 0
-  const current = showTabs ? tab : 'watch'
+  const hasRead = summarizing || watch.toRead.length > 0 || watch.recentlyRead.length > 0
+  // Forge #328: the Watch later tab is always there (its YouTube settings live in it).
+  const showTabs = true
+  const current = tab === 'read' && !hasRead ? 'watch' : tab
   const togglePanel = (p: 'channels' | 'summaries'): void => setPanel((cur) => (cur === p ? 'none' : p))
 
   const failing = watch.channels.filter((c) => c.lastError)
@@ -126,19 +129,32 @@ export function WatchView(): React.JSX.Element {
               >
                 Watch <span className="count">{watch.unwatched.length}</span>
               </button>
+              {hasRead && (
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={current === 'read'}
+                  className={`watch-tab${current === 'read' ? ' active' : ''}`}
+                  onClick={() => setTab('read')}
+                >
+                  Read <span className="count">{watch.toRead.length}</span>
+                </button>
+              )}
               <button
                 type="button"
                 role="tab"
-                aria-selected={current === 'read'}
-                className={`watch-tab${current === 'read' ? ' active' : ''}`}
-                onClick={() => setTab('read')}
+                aria-selected={current === 'later'}
+                className={`watch-tab${current === 'later' ? ' active' : ''}`}
+                onClick={() => setTab('later')}
               >
-                Read <span className="count">{watch.toRead.length}</span>
+                Watch later <span className="count">{watch.watchLater.length}</span>
               </button>
             </div>
           )}
 
-          {current === 'read' ? (
+          {current === 'later' ? (
+            <WatchLaterTab items={watch.watchLater} />
+          ) : current === 'read' ? (
             <>
               {watch.toRead.length === 0 ? (
                 <div className="empty">
@@ -190,7 +206,7 @@ export function WatchView(): React.JSX.Element {
 }
 
 function VideoCard(props: { video: WatchVideo; showChannel: boolean }): React.JSX.Element {
-  const { markWatched } = useForge()
+  const { markWatched, notify } = useForge()
   const [expanded, setExpanded] = useState(false)
   const v = props.video
   const long = v.description.length > 220 || v.description.split('\n').length > 3
@@ -252,8 +268,232 @@ function VideoCard(props: { video: WatchVideo; showChannel: boolean }): React.JS
         <button type="button" className="btn" onClick={() => void markWatched(v)} title="Remove from the list">
           Mark watched
         </button>
+        <button
+          type="button"
+          className="btn ghost"
+          title="Save it for later: off this list, onto Watch later (and your YouTube playlist, if connected)"
+          onClick={() =>
+            void window.forge.watchLater
+              .save(v.videoId)
+              .then((item) =>
+                notify({
+                  kind: item.youtube === 'failed' ? 'error' : 'info',
+                  text:
+                    item.youtube === 'failed'
+                      ? `Saved to Watch later. Not added to YouTube: ${item.youtubeError}`
+                      : item.youtube === 'added'
+                        ? 'Saved to Watch later and your YouTube playlist.'
+                        : 'Saved to Watch later.'
+                })
+              )
+              .catch((e) => notify({ kind: 'error', text: cleanError(e) }))
+          }
+        >
+          Watch later
+        </button>
       </div>
     </li>
+  )
+}
+
+function cleanError(e: unknown): string {
+  return (e as Error).message.replace(/^Error invoking remote method '[^']+': (Error: )?/, '')
+}
+
+/**
+ * Watch later (Forge #328): saved videos in Matt's order (drag to reorder), each with Mark watched and
+ * Remove, the YouTube playlist result ("Not added to YouTube: …" + Retry), and the YouTube settings.
+ */
+function WatchLaterTab(props: { items: WatchLaterItem[] }): React.JSX.Element {
+  const { notify } = useForge()
+  const [order, setOrder] = useState<string[] | null>(null)
+  const [dragging, setDragging] = useState<string | null>(null)
+  const ids = props.items.map((i) => i.video.videoId)
+  const shown = order && order.length === ids.length && order.every((id) => ids.includes(id)) ? order : ids
+  const byId = new Map(props.items.map((i) => [i.video.videoId, i]))
+  const act = (fn: () => Promise<unknown>, done?: string): void =>
+    void fn()
+      .then(() => done && notify({ kind: 'info', text: done }))
+      .catch((e) => notify({ kind: 'error', text: cleanError(e) }))
+  // Dropping on an item puts the dragged one in its place: below it when dragging down, above it when
+  // dragging up (so an item can move down one place, or to the very end).
+  const move = (from: string, to: string): void => {
+    const next = dropReorder(shown, from, to)
+    setOrder(next)
+    act(() => window.forge.watchLater.reorder(next))
+  }
+  return (
+    <>
+      {props.items.length === 0 ? (
+        <div className="empty">
+          <h2>Nothing saved for later</h2>
+          <p className="muted">Use Watch later on a video to save it here (and onto your YouTube playlist, once connected below).</p>
+        </div>
+      ) : (
+        <ol className="watch-later-list">
+          {shown.map((id, n) => {
+            const it = byId.get(id)
+            if (!it) return null
+            const v = it.video
+            return (
+              <li
+                key={id}
+                className={`watch-later-item${dragging === id ? ' dragging' : ''}`}
+                draggable
+                onDragStart={() => setDragging(id)}
+                onDragEnd={() => setDragging(null)}
+                onDragOver={(e) => e.preventDefault()}
+                onDrop={() => dragging && dragging !== id && move(dragging, id)}
+              >
+                <span className="watch-later-pos muted">{n + 1}</span>
+                <div className="watch-later-body">
+                  <a href={v.url} target="_blank" rel="noreferrer" className="watch-title">
+                    {v.title}
+                  </a>
+                  <div className="watch-meta muted small">
+                    {v.source === 'patreon' ? 'Patreon' : 'YouTube'} · {v.channelTitle}
+                    {v.summary?.durationSeconds ? ` · ${durationLabel(v.summary.durationSeconds)}` : ''} · saved {publishedLabel(it.savedAt)}
+                    {it.youtube === 'added' && ' · on your YouTube playlist'}
+                  </div>
+                  {it.youtube === 'failed' && (
+                    <div className="watch-later-yt-error small">
+                      Not added to YouTube: {it.youtubeError}{' '}
+                      <button type="button" className="link-btn" onClick={() => act(() => window.forge.watchLater.retry(id), 'Tried again.')}>
+                        Retry
+                      </button>
+                    </div>
+                  )}
+                </div>
+                <div className="watch-actions">
+                  <button type="button" className="btn" onClick={() => act(() => window.forge.watchLater.watched(id))}>
+                    Mark watched
+                  </button>
+                  <button type="button" className="btn ghost" title="Off Watch later (not marked watched)" onClick={() => act(() => window.forge.watchLater.remove(id))}>
+                    Remove
+                  </button>
+                </div>
+              </li>
+            )
+          })}
+        </ol>
+      )}
+      <YoutubePlaylistSettings />
+    </>
+  )
+}
+
+/** "Connect YouTube" (Forge #328): Matt's own OAuth client, the sign-in, the playlist to add to. */
+function YoutubePlaylistSettings(): React.JSX.Element {
+  const { notify } = useForge()
+  const [st, setSt] = useState<YoutubePlaylistStatus | null>(null)
+  const [clientId, setClientId] = useState('')
+  const [clientSecret, setClientSecret] = useState('')
+  const [lists, setLists] = useState<{ id: string; title: string }[] | null>(null)
+  const [busy, setBusy] = useState(false)
+  const reload = (): void => void window.forge.watchLater.youtubeStatus().then(setSt).catch(() => undefined)
+  useEffect(reload, [])
+  const act = async (fn: () => Promise<YoutubePlaylistStatus | void>, done?: string): Promise<void> => {
+    setBusy(true)
+    try {
+      const r = await fn()
+      if (r) setSt(r)
+      if (done) notify({ kind: 'info', text: done })
+    } catch (e) {
+      notify({ kind: 'error', text: cleanError(e) })
+    } finally {
+      setBusy(false)
+    }
+  }
+  return (
+    <section className="today-section settings-section watch-later-youtube">
+      <h2 className="section-title">YouTube playlist (optional)</h2>
+      <p className="muted small">
+        Watch later on a YouTube video can also add it to one of your YouTube playlists (Patreon stays here only). Forge Desk only adds
+        videos; it never removes anything from your playlists. The one-time setup is in the README (“Watch later: YouTube playlist”).
+      </p>
+      {st && !st.configured && (
+        <div className="calendar-form">
+          <label className="field">
+            <span>OAuth client ID (Desktop app)</span>
+            <input className="add-input" value={clientId} spellCheck={false} placeholder="….apps.googleusercontent.com" onChange={(e) => setClientId(e.target.value)} />
+          </label>
+          <label className="field">
+            <span>Client secret</span>
+            <input className="add-input" type="password" autoComplete="off" value={clientSecret} onChange={(e) => setClientSecret(e.target.value)} />
+          </label>
+          <div className="calendar-actions">
+            <button
+              type="button"
+              className="btn primary"
+              disabled={busy || !clientId.trim() || !clientSecret.trim()}
+              onClick={() =>
+                void act(async () => {
+                  const r = await window.forge.watchLater.youtubeSaveClient(clientId, clientSecret)
+                  setClientSecret('')
+                  return r
+                }, 'Saved (in Windows Credential Manager). Now connect YouTube.')
+              }
+            >
+              Save
+            </button>
+          </div>
+        </div>
+      )}
+      {st?.configured && !st.connected && (
+        <div className="calendar-actions">
+          <button type="button" className="btn primary" disabled={busy} onClick={() => void act(() => window.forge.watchLater.youtubeConnect(), 'YouTube connected.')}>
+            {busy ? 'Waiting for the browser…' : 'Connect YouTube'}
+          </button>
+          <button type="button" className="btn ghost" disabled={busy} onClick={() => void act(() => window.forge.watchLater.youtubeDisconnect())}>
+            Forget the client
+          </button>
+        </div>
+      )}
+      {st?.connected && (
+        <div className="calendar-form">
+          <p className="small">
+            Connected. Saved YouTube videos go to: <strong>{st.playlist ? st.playlist.title : 'no playlist picked yet'}</strong>
+          </p>
+          <div className="calendar-actions">
+            {lists ? (
+              <select
+                className="add-input"
+                value={st.playlist?.id ?? ''}
+                onChange={(e) => {
+                  const p = lists.find((l) => l.id === e.target.value)
+                  if (p) void act(() => window.forge.watchLater.youtubeSetPlaylist(p))
+                }}
+              >
+                <option value="" disabled>
+                  Pick a playlist…
+                </option>
+                {lists.map((l) => (
+                  <option key={l.id} value={l.id}>
+                    {l.title}
+                  </option>
+                ))}
+              </select>
+            ) : (
+              <button type="button" className="btn" disabled={busy} onClick={() => void act(async () => setLists(await window.forge.watchLater.youtubePlaylists()))}>
+                Choose playlist…
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn ghost"
+              disabled={busy}
+              onClick={() => {
+                if (window.confirm('Disconnect YouTube? Nothing changes on YouTube; Watch later keeps working here.')) {
+                  void act(() => window.forge.watchLater.youtubeDisconnect())
+                }
+              }}
+            >
+              Disconnect
+            </button>
+          </div>
+        </div>
+      )}
+    </section>
   )
 }
 

@@ -91,6 +91,8 @@ export {
   type HotTopicsStop
 } from './watch-topic-ai.ts'
 export { WindowsCredentialStore, MemoryKeyStore, DEFAULT_CREDENTIAL_TARGET, type ApiKeyStore } from './watch-keystore.ts'
+export { YoutubePlaylistService, YoutubePlaylistError, saveForLaterAndSync, syncWatchLater, YOUTUBE_OAUTH_CREDENTIAL_TARGET, YOUTUBE_PLAYLIST_SCOPE, DEFAULT_WATCH_LATER_PLAYLIST, type YoutubePlaylistStatus, type PlaylistSettings } from './youtube-playlist.ts'
+export { WATCH_LATER_KEY } from './watch-repository.ts'
 // AI News (Forge #326)
 export * from './ai-news-model.ts'
 export { parseNewsFeed, heuristicNewsGroups, parseNewsGroups, parseNewsCards, plainText, type NewsFeedItem, type NewsGroup } from './ai-news.ts'

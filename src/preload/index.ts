@@ -221,6 +221,19 @@ const api: ForgeApi = {
       return () => ipcRenderer.removeListener(CHANNELS.syncChanged, listener)
     }
   },
+  watchLater: {
+    save: (videoId) => call(CHANNELS.watchLaterSave, videoId),
+    watched: (videoId) => call(CHANNELS.watchLaterWatched, videoId),
+    remove: (videoId) => call(CHANNELS.watchLaterRemove, videoId),
+    reorder: (videoIds) => call(CHANNELS.watchLaterReorder, videoIds),
+    retry: (videoId) => call(CHANNELS.watchLaterRetry, videoId),
+    youtubeStatus: () => call(CHANNELS.youtubePlaylistStatus),
+    youtubeSaveClient: (clientId, clientSecret) => call(CHANNELS.youtubePlaylistSaveClient, clientId, clientSecret),
+    youtubeConnect: () => call(CHANNELS.youtubePlaylistConnect),
+    youtubePlaylists: () => call(CHANNELS.youtubePlaylistList),
+    youtubeSetPlaylist: (p) => call(CHANNELS.youtubePlaylistSet, p),
+    youtubeDisconnect: () => call(CHANNELS.youtubePlaylistDisconnect)
+  },
   aiNews: {
     get: () => call(CHANNELS.aiNewsGet),
     refresh: () => call(CHANNELS.aiNewsRefresh),

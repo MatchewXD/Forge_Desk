@@ -6643,6 +6643,14 @@ a.brief-line-link:hover {
 .error-boundary h2 { margin: 0 0 8px; }
 .error-boundary-message { white-space: pre-wrap; font-size: 12px; color: var(--danger); max-height: 160px; overflow: auto; }
 
+/* Watch later (Forge #328) */
+.watch-later-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.watch-later-item { display: flex; gap: 12px; align-items: center; padding: 10px 12px; border: 1px solid var(--border); border-radius: 8px; cursor: grab; }
+.watch-later-item.dragging { opacity: 0.5; }
+.watch-later-pos { width: 1.5em; text-align: right; }
+.watch-later-body { flex: 1; min-width: 0; }
+.watch-later-yt-error { color: var(--warning); margin-top: 2px; }
+.watch-later-youtube { margin-top: 18px; }
 /* AI News (Forge #326) */
 .ai-news-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 14px; margin-top: 12px; }
 .ai-news-card { border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; background: var(--panel, rgba(255, 255, 255, 0.03)); display: flex; flex-direction: column; gap: 6px; }

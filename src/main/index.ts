@@ -70,6 +70,10 @@ import {
   WatchSummarizer,
   HotTopicRepository,
   HotTopicsRunner,
+  YoutubePlaylistService,
+  YOUTUBE_OAUTH_CREDENTIAL_TARGET,
+  saveForLaterAndSync,
+  syncWatchLater,
   AiNewsRepository,
   AiNewsRunner,
   WindowsCredentialStore,
@@ -188,6 +192,8 @@ let autoMergePipeline: AutoMergePipeline
 let brief: BriefService
 /** Phone alerts (Forge #315): ntfy push when work gets stuck; server + topic in Credential Manager only. */
 let alerts: AlertService
+/** Watch later → Matt's YouTube playlist (Forge #328); sign-in in Credential Manager only */
+let youtubePlaylist: YoutubePlaylistService
 /** The merge queue (Forge #325): Review-page merges run in the background, one at a time per repo. */
 let mergeQueue: MergeQueue
 /** Settings › Sync (Forge #303): the phone-sync connection; refresh token in Credential Manager only. */
@@ -792,6 +798,29 @@ function registerIpc(dbPath: string): void {
   handle(CHANNELS.getWebsiteTaskboard, (refresh?: boolean) => website.getTaskboard({ refresh }))
   handle(CHANNELS.getWatchList, () => watch.getWatchList())
   handle(CHANNELS.markWatched, (videoId: string) => watch.markWatched([videoId])[0])
+  // Watch later (Forge #328): saved locally first; a YouTube video then goes onto the playlist.
+  const laterChanged = <T>(out: T): T => {
+    mainWindow?.webContents.send(CHANNELS.dbChanged)
+    return out
+  }
+  handle(CHANNELS.watchLaterSave, async (videoId: string) => laterChanged(await saveForLaterAndSync(watch, youtubePlaylist, videoId)))
+  handle(CHANNELS.watchLaterWatched, (videoId: string) => laterChanged(void watch.watchLaterWatched(videoId)))
+  handle(CHANNELS.watchLaterRemove, (videoId: string) => laterChanged(watch.removeWatchLater(videoId)))
+  handle(CHANNELS.watchLaterReorder, (videoIds: string[]) => laterChanged(watch.reorderWatchLater(videoIds)))
+  handle(CHANNELS.watchLaterRetry, async (videoId: string) => {
+    const item = watch.listWatchLater().find((i) => i.video.videoId === videoId)
+    if (!item) throw new Error('That video isn’t on Watch later any more')
+    return laterChanged(await syncWatchLater(watch, youtubePlaylist, { ...item, youtube: 'none' }))
+  })
+  handle(CHANNELS.youtubePlaylistStatus, () => youtubePlaylist.status())
+  handle(CHANNELS.youtubePlaylistSaveClient, (clientId: string, clientSecret: string) => youtubePlaylist.saveClient(clientId, clientSecret))
+  handle(CHANNELS.youtubePlaylistConnect, () => youtubePlaylist.connect())
+  handle(CHANNELS.youtubePlaylistList, () => youtubePlaylist.listPlaylists())
+  handle(CHANNELS.youtubePlaylistSet, async (p: { id: string; title: string }) => {
+    youtubePlaylist.setPlaylist(p)
+    return youtubePlaylist.status()
+  })
+  handle(CHANNELS.youtubePlaylistDisconnect, () => youtubePlaylist.disconnect())
   handle(CHANNELS.markUnwatched, (videoId: string) => watch.markUnwatched(videoId))
   handle(CHANNELS.removeWatchChannel, (channelId: string) => watch.removeChannel(channelId))
   handle(CHANNELS.setWatchHideShorts, (channelId: string, hide: boolean) => watch.setHideShorts(channelId, hide))
@@ -1559,6 +1588,24 @@ app.whenReady().then(() => {
     onProgress: pushSummarizer
   })
   hotTopics = new HotTopicRepository(db, watch)
+  youtubePlaylist = new YoutubePlaylistService({
+    store: new WindowsCredentialStore(YOUTUBE_OAUTH_CREDENTIAL_TARGET, 'Forge Desk Watch later YouTube sign-in'),
+    settings: {
+      get: () => {
+        const row = db.prepare("SELECT value FROM app_settings WHERE key = 'watch.laterPlaylist'").get() as { value: string } | undefined
+        try {
+          return row ? (JSON.parse(row.value) as { id: string; title: string }) : null
+        } catch {
+          return null
+        }
+      },
+      set: (p) => {
+        if (!p) db.prepare("DELETE FROM app_settings WHERE key = 'watch.laterPlaylist'").run()
+        else db.prepare("INSERT INTO app_settings (key, value) VALUES ('watch.laterPlaylist', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").run(JSON.stringify(p))
+      }
+    },
+    openBrowser: (url) => shell.openExternal(url)
+  })
   aiNews = new AiNewsRepository(db, watch)
   aiNewsRunner = new AiNewsRunner({
     repo: aiNews,
