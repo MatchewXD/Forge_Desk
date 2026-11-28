@@ -5,7 +5,9 @@
 // mid-merge (checked: merged → merged, not merged → stopped "interrupted") with the rest resuming, an
 // auto-merge pipeline taking its turn behind a manual merge (and running it itself), a queued auto
 // entry whose process died, progress steps, the "merge stopped" phone alert (once), and (Forge #330)
-// no writes / change events while idle, a stale entry with a reused pid recovered.
+// no writes / change events while idle, a stale entry with a reused pid recovered; (Forge #339) a merge
+// that stops at once on a conflict is already "Stopped: conflict in <file>" when the click returns,
+// stays on the card until dismissed, is announced once, and a second Merge offers the resolve action.
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
@@ -13,6 +15,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { TaskRepository, openDatabase } from '../src/shared/db/index.ts'
 import { MergeQueue, ReviewService, mergeQueueLabel } from '../src/shared/review/index.ts'
+import { mergeConflictGate, mergeEntryShown, mergeFinishedNotice, mergeQueueFinishedSince } from '../src/shared/review/model.ts'
 import { AlertService } from '../src/shared/alerts/index.ts'
 import { MemoryKeyStore } from '../src/shared/db/index.ts'
 
@@ -224,6 +227,61 @@ try {
     await Promise.all(appQ.pump())
     assert.match(appQ.forTask(ghost.id)!.message ?? '', /auto-merge process ended/)
     assert.equal(appQ.forTask(after.id)!.status, 'merged')
+  })
+
+  await test('Forge #339: a merge that stops at once on a conflict is visible, announced once, and Merge again offers the resolve action', async () => {
+    // main and the branch both change the same file.
+    write(a, 'shared.txt', 'base\n')
+    g(a, 'add', '-A')
+    g(a, 'commit', '-q', '-m', 'shared base')
+    const c = inReview(ma.id, a, 'Conflicting', 'shared.txt')
+    write(a, 'shared.txt', 'main side\n')
+    g(a, 'commit', '-q', '-am', 'main side')
+    const before = g(a, 'rev-parse', 'main')
+    const e = q.enqueue(c.id, c.tip)
+    const notices = { seenActive: new Set<number>(), watched: new Set<number>(), announced: new Set<number>() }
+    const runs = q.pump()
+    // What the app's Merge click answers with (one tick after the pump): already stopped, not "Queued (1st)".
+    await new Promise((r) => setImmediate(r))
+    assert.equal(q.get(e.id)!.status, 'stopped', 'a conflict stops before the click returns')
+    await Promise.all(runs)
+    assert.equal(g(a, 'rev-parse', 'main'), before, 'main untouched')
+    assert.equal(repo.getTask(c.id)!.status, 'review')
+    const stopped = q.forTask(c.id)!
+    assert.equal(stopped.result?.outcome, 'conflict')
+    assert.equal(mergeQueueLabel(stopped, q.view().entries), 'Stopped: conflict in shared.txt')
+    assert.match(stopped.message ?? '', /^Conflict in shared\.txt\. The merge was aborted; main is unchanged\.$/)
+    assert.ok(mergeEntryShown(stopped), 'the card shows it')
+    assert.deepEqual(mergeFinishedNotice(stopped), { kind: 'error', text: `Merge of #${c.id} Conflicting stopped: conflict in shared.txt.` })
+    // The sidebar announces it once (the dialog watched it), never twice.
+    notices.watched.add(e.id)
+    assert.deepEqual(mergeQueueFinishedSince(q.view().entries, notices).map((x) => x.id), [e.id])
+    assert.deepEqual(mergeQueueFinishedSince(q.view().entries, notices), [])
+    // Old results seen on a first load are not announced.
+    const fresh = { seenActive: new Set<number>(), watched: new Set<number>(), announced: new Set<number>() }
+    assert.deepEqual(mergeQueueFinishedSince(q.view().entries, fresh), [], 'nothing old is announced')
+    // Merge again: the dialog shows the conflict and offers "Ask Claude Code to resolve".
+    assert.deepEqual(mergeConflictGate(stopped, c.tip), { files: ['shared.txt'], lastStopped: true })
+    assert.deepEqual(mergeConflictGate(stopped, review.status(c.id).tip), { files: ['shared.txt'], lastStopped: true })
+    assert.equal(mergeConflictGate(stopped, 'abcdef0123'), null, 'the branch moved (fixed): merge normally')
+    assert.deepEqual(mergeConflictGate(null, c.tip, ['x.ts']), { files: ['x.ts'], lastStopped: false }, 'predicted conflicts too')
+    const fix = review.requestConflictFix(c.id, stopped.result!.conflicts)
+    assert.match(fix.title, /^Resolve merge conflicts: #\d+ Conflicting$/)
+    // Dismiss: off the card (the panel keeps it), and no longer gates a new Merge.
+    assert.throws(() => q.dismiss(999_999), /not found/)
+    assert.ok(q.dismiss(e.id).dismissedAt)
+    assert.equal(mergeEntryShown(q.forTask(c.id)), false)
+    assert.equal(mergeConflictGate(q.forTask(c.id), c.tip), null)
+    assert.ok(q.view().entries.some((x) => x.id === e.id), 'still listed in the Merge queue panel')
+    const pending = inReview(mb.id, b, 'Not finished', 'nf.txt')
+    const pe = q.enqueue(pending.id, pending.tip)
+    assert.throws(() => q.dismiss(pe.id), /hasn’t finished/)
+    // Seen queued, then finished: announced as well.
+    const seen = { seenActive: new Set<number>(), watched: new Set<number>(), announced: new Set<number>() }
+    mergeQueueFinishedSince(q.view().entries, seen)
+    await Promise.all(q.pump())
+    assert.equal(q.forTask(pending.id)!.status, 'merged')
+    assert.deepEqual(mergeQueueFinishedSince(q.view().entries, seen).map((x) => x.id), [pe.id])
   })
 
   await test('a stopped Review-page merge sends one phone alert', async () => {

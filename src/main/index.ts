@@ -1031,13 +1031,17 @@ function registerIpc(dbPath: string): void {
   handle(CHANNELS.reviewDiff, (id: number) => review.diff(id))
   handle(CHANNELS.reviewPlan, (id: number) => review.planMerge(id))
   // Forge #325: Merge only queues it and returns; the queue runs merges in the background.
-  handle(CHANNELS.reviewMerge, (id: number, tip: string) => {
+  // Forge #339: a merge that stops at once (a conflict) has already finished by the time the pump
+  // returns; answer with the entry's current state, not the "queued" one from before the pump.
+  handle(CHANNELS.reviewMerge, async (id: number, tip: string) => {
     const entry = mergeQueue.enqueue(id, tip)
     pumpMergeQueue()
-    return entry
+    await new Promise((r) => setImmediate(r))
+    return mergeQueue.get(entry.id) ?? entry
   })
   handle(CHANNELS.mergeQueueGet, () => mergeQueue.view())
   handle(CHANNELS.mergeQueueCancel, (entryId: number) => mergeQueue.cancel(entryId))
+  handle(CHANNELS.mergeQueueDismiss, (entryId: number) => mergeQueue.dismiss(entryId))
   handle(CHANNELS.updateStatus, () => lastUpdate ?? checkForUpdate())
   handle(CHANNELS.updateCheck, () => checkForUpdate())
   handle(CHANNELS.updateRebuild, () => rebuildAndInstall())

@@ -177,6 +177,7 @@ const api: ForgeApi = {
     merge: (taskId, expectedTip) => call(CHANNELS.reviewMerge, taskId, expectedTip),
     queue: () => call(CHANNELS.mergeQueueGet),
     cancelQueued: (entryId) => call(CHANNELS.mergeQueueCancel, entryId),
+    dismissQueued: (entryId) => call(CHANNELS.mergeQueueDismiss, entryId),
     onQueueChanged: (cb) => {
       const listener = (): void => cb()
       ipcRenderer.on(CHANNELS.mergeQueueChanged, listener)

@@ -119,6 +119,11 @@ export class MergeQueue {
     return [...this.read().entries].reverse().find((e) => e.taskId === taskId) ?? null
   }
 
+  /** One entry by id (its current state), or null. */
+  get(id: number): MergeQueueEntry | null {
+    return this.read().entries.find((e) => e.id === id) ?? null
+  }
+
   active(repoPath?: string): MergeQueueEntry[] {
     return this.read().entries.filter((e) => isActive(e) && (!repoPath || normalizeRepoPath(e.repoPath) === normalizeRepoPath(repoPath)))
   }
@@ -165,6 +170,20 @@ export class MergeQueue {
       if (e.status !== 'queued') throw new TaskError(e.status === 'running' ? 'That merge has already started' : 'That merge is already finished')
       Object.assign(e, { status: 'cancelled', finishedAt: this.o.now().toISOString(), message: 'Cancelled before it started' })
       return e
+    })
+  }
+
+  /**
+   * Hide a finished entry's result on its card (Forge #339: a stopped merge stays on the card until
+   * Matt dismisses it or merges again). The Merge queue panel still lists it.
+   */
+  dismiss(id: number): MergeQueueEntry {
+    return this.change((s) => {
+      const e = s.entries.find((x) => x.id === id)
+      if (!e) throw new TaskError(`Merge ${id} not found`)
+      if (isActive(e)) throw new TaskError('That merge hasn’t finished yet')
+      e.dismissedAt = this.o.now().toISOString()
+      return { ...e }
     })
   }
 

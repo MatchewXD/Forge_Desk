@@ -1,5 +1,8 @@
 import { useEffect, useMemo, useState } from 'react'
 import {
+  mergeConflictGate,
+  mergeEntryShown,
+  mergeFinishedNotice,
   mergeQueueLabel,
   type CommandRun,
   type MergePlan,
@@ -11,12 +14,13 @@ import {
   type ReviewItem
 } from '@shared/review/model.ts'
 import { useForge } from '../store'
-import { useMergeQueue } from '../components/MergeQueueBadge'
+import { mergeNotices, useMergeQueue } from '../components/MergeQueueBadge'
 import { ReportMarkdown as Markdown } from '../components/ReportMarkdown'
 import { AutoMergeLog, PolicyChip, useAutoMerge } from '../components/AutoMerge'
 import { samePath } from '@shared/review/policy.ts'
 
 const api = window.forge
+const ipcMessage = (e: unknown): string => (e as Error).message.replace(/^Error invoking remote method '[^']+': (Error: )?/, '')
 
 interface Group {
   key: string
@@ -140,7 +144,14 @@ export function ReviewView({ onOpenTask }: { onOpenTask: (id: number) => void })
           <AutoMergeLog onOpenTask={onOpenTask} />
         </div>
       </div>
-      {merging && <MergeDialog item={merging} onClose={() => setMerging(null)} />}
+      {merging && (
+        <MergeDialog
+          item={merging}
+          status={statuses.get(merging.task.id) ?? null}
+          last={entryOf(merging.task.id)}
+          onClose={() => setMerging(null)}
+        />
+      )}
       {showing && <MergeResultDialog entry={showing} onClose={() => setShowing(null)} />}
     </div>
   )
@@ -213,8 +224,8 @@ function ReviewCard(props: {
         )}
       </div>
 
-      {queued && queued.status !== 'cancelled' && (
-        <div className={`review-flag merge-queue-state ${queued.status === 'stopped' ? 'warn' : queued.status === 'merged' ? 'ok' : 'info'}`}>
+      {queued && mergeEntryShown(queued) && (
+        <div className={`review-flag merge-queue-state ${queued.status === 'stopped' ? 'bad' : queued.status === 'merged' ? 'ok' : 'info'}`}>
           {queued.result ? (
             <button type="button" className="link-btn" onClick={() => props.onShowResult(queued)}>
               {mergeQueueLabel(queued, props.queue)}
@@ -229,6 +240,32 @@ function ReviewCard(props: {
               onClick={() => void act(() => api.review.cancelQueued(queued.id), `Cancelled the merge of #${item.task.id}.`)}
             >
               Cancel
+            </button>
+          )}
+          {queued.status === 'stopped' && queued.result?.outcome === 'conflict' && (
+            <button
+              type="button"
+              className="link-btn merge-queue-resolve"
+              disabled={busy}
+              onClick={() =>
+                void act(async () => {
+                  const t = await api.review.requestConflictFix(item.task.id, queued.result?.conflicts ?? [])
+                  await api.review.dismissQueued(queued.id)
+                  return t
+                }, `Asked Claude Code to resolve the conflicts of #${item.task.id}.`)
+              }
+            >
+              Ask Claude Code to resolve
+            </button>
+          )}
+          {(queued.status === 'stopped' || queued.status === 'merged') && (
+            <button
+              type="button"
+              className="link-btn merge-queue-dismiss"
+              title="Hide this result on the card (the Merge queue list keeps it)"
+              onClick={() => void api.review.dismissQueued(queued.id).catch((e) => forge.notify({ kind: 'error', text: ipcMessage(e) }))}
+            >
+              Dismiss
             </button>
           )}
         </div>
@@ -413,11 +450,22 @@ function RunLog({ runs }: { runs: CommandRun[] }): React.JSX.Element {
   )
 }
 
-function MergeDialog({ item, onClose }: { item: ReviewItem; onClose: () => void }): React.JSX.Element {
+function MergeDialog(props: {
+  item: ReviewItem
+  status: ReviewBranchStatus | null
+  /** The item's newest merge-queue entry (Forge #339: a conflict it stopped on is shown first) */
+  last: MergeQueueEntry | null
+  onClose: () => void
+}): React.JSX.Element {
+  const { item, onClose } = props
   const forge = useForge()
   const [plan, setPlan] = useState<MergePlan | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [adding, setAdding] = useState(false)
+  const [anyway, setAnyway] = useState(false)
+  const [resolved, setResolved] = useState<string | null>(null)
+  const predicted = props.status?.mergeState?.kind === 'conflicts' ? props.status.mergeState.conflicts : []
+  const gate = anyway ? null : mergeConflictGate(props.last, props.status?.tip ?? plan?.tip ?? null, predicted)
 
   useEffect(() => {
     api.review
@@ -432,11 +480,22 @@ function MergeDialog({ item, onClose }: { item: ReviewItem; onClose: () => void 
     setAdding(true)
     try {
       const e = await api.review.merge(item.task.id, plan.tip)
-      const view = await api.review.queue()
-      forge.notify({ kind: 'info', text: `#${item.task.id} added to the merge queue: ${mergeQueueLabel(e, view.entries)}. You can keep working.` })
+      const finished = mergeFinishedNotice(e)
+      if (finished || e.status === 'cancelled') {
+        // Forge #339: it already finished (a conflict stops at once): say how, not "added to the queue".
+        mergeNotices.announced.add(e.id)
+        if (finished) forge.notify(finished)
+      } else {
+        mergeNotices.watched.add(e.id)
+        const view = await api.review.queue()
+        forge.notify({
+          kind: 'info',
+          text: `#${item.task.id} added to the merge queue: ${mergeQueueLabel(e, view.entries)}. You can keep working; you’ll be told when it finishes.`
+        })
+      }
       onClose()
     } catch (e) {
-      setError((e as Error).message.replace(/^Error invoking remote method '[^']+': (Error: )?/, ''))
+      setError(ipcMessage(e))
     } finally {
       setAdding(false)
     }
@@ -451,9 +510,66 @@ function MergeDialog({ item, onClose }: { item: ReviewItem; onClose: () => void 
           Merge #{item.task.id} {item.task.title}
         </h2>
         {error && <div className="review-flag bad">{error}</div>}
-        {!plan && !error && <p className="muted">Checking the repo…</p>}
+        {gate && (
+          <div className="merge-conflict-gate">
+            <div className="review-flag bad">
+              {gate.lastStopped
+                ? `The last merge of #${item.task.id} stopped on a conflict, and the branch hasn’t changed since. Merging again would stop the same way.`
+                : `Merging #${item.task.id} now would stop on a conflict with ${plan?.baseBranch ?? 'the base branch'}.`}
+            </div>
+            <p>Conflicts in:</p>
+            <ul className="review-files">
+              {gate.files.map((f) => (
+                <li key={f} className="mono">
+                  {f}
+                </li>
+              ))}
+            </ul>
+            {resolved ? (
+              <div className="review-flag ok">{resolved}</div>
+            ) : (
+              <p className="muted">
+                Claude Code can merge the base branch into this branch, resolve the conflicts there and hand it back; then merge
+                it from here.
+              </p>
+            )}
+            <div className="review-actions">
+              {!resolved && (
+                <button
+                  type="button"
+                  className="btn primary"
+                  disabled={adding}
+                  onClick={() => {
+                    setAdding(true)
+                    api.review
+                      .requestConflictFix(item.task.id, gate.files)
+                      .then(async (t) => {
+                        if (props.last && gate.lastStopped) await api.review.dismissQueued(props.last.id).catch(() => undefined)
+                        setResolved(`Queued #${t.id} for Claude Code: “${t.title}”.`)
+                        forge.notify({ kind: 'info', text: `Queued #${t.id} for Claude Code to resolve the conflicts of #${item.task.id}.` })
+                        await forge.refresh()
+                      })
+                      .catch((e) => setError(ipcMessage(e)))
+                      .finally(() => setAdding(false))
+                  }}
+                >
+                  Ask Claude Code to resolve
+                </button>
+              )}
+              {!resolved && (
+                <button type="button" className="btn ghost" disabled={adding} onClick={() => setAnyway(true)}>
+                  Merge anyway…
+                </button>
+              )}
+              <button type="button" className="btn ghost" disabled={adding} onClick={onClose}>
+                {resolved ? 'Close' : 'Cancel'}
+              </button>
+            </div>
+          </div>
+        )}
+        {!gate && !plan && !error && <p className="muted">Checking the repo…</p>}
 
-        {plan && (
+        {!gate && plan && (
           <>
             {blockers.map((b, i) => (
               <div key={i} className="review-flag bad">
@@ -510,7 +626,7 @@ function MergeQueuePanel(props: {
       await api.review.cancelQueued(e.id)
       forge.notify({ kind: 'info', text: `Cancelled the merge of #${e.taskId}.` })
     } catch (err) {
-      forge.notify({ kind: 'error', text: (err as Error).message.replace(/^Error invoking remote method '[^']+': (Error: )?/, '') })
+      forge.notify({ kind: 'error', text: ipcMessage(err) })
     }
   }
   const line = (e: MergeQueueEntry): React.JSX.Element => (
@@ -540,7 +656,7 @@ function MergeQueuePanel(props: {
       <h2 className="review-group-title">Merge queue</h2>
       {active.length > 0 ? <ul className="merge-queue-list">{active.map(line)}</ul> : <p className="muted">Nothing waiting.</p>}
       {recent.length > 0 && (
-        <details>
+        <details open>
           <summary className="muted">Recent ({recent.length})</summary>
           <ul className="merge-queue-list">{recent.map(line)}</ul>
         </details>

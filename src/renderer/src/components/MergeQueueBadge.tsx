@@ -1,7 +1,15 @@
 // The merge queue indicator (Forge #325): sidebar line while merges are queued / running; click opens
 // the Review page (its "Merge queue" list has Cancel and the results).
 import { useEffect, useState } from 'react'
-import type { MergeQueueView } from '@shared/review/model.ts'
+import { mergeFinishedNotice, mergeQueueFinishedSince, type MergeQueueView } from '@shared/review/model.ts'
+import { useForge } from '../store'
+
+/**
+ * Which finished merges this window has toasted about (Forge #339). Shared by the Merge dialog (which
+ * watches the entries it adds, or announces one that finished at once) and the sidebar badge (which
+ * announces the rest when they finish, on any page).
+ */
+export const mergeNotices = { seenActive: new Set<number>(), watched: new Set<number>(), announced: new Set<number>() }
 
 /** The merge queue, refreshed whenever the main process says it changed. */
 export function useMergeQueue(): MergeQueueView | null {
@@ -28,6 +36,15 @@ export function useMergeQueue(): MergeQueueView | null {
 
 export function MergeQueueBadge(props: { onOpen: () => void }): React.JSX.Element | null {
   const q = useMergeQueue()
+  const forge = useForge()
+  // Forge #339: when a Review-page merge finishes (merged or stopped), say so, whatever page is open.
+  useEffect(() => {
+    if (!q) return
+    for (const e of mergeQueueFinishedSince(q.entries, mergeNotices)) {
+      const n = mergeFinishedNotice(e)
+      if (n) forge.notify({ ...n, action: { label: 'Show', run: props.onOpen } })
+    }
+  }, [q])
   if (!q || q.active === 0) return null
   const running = q.entries.filter((e) => e.status === 'running')
   const waiting = q.entries.filter((e) => e.status === 'queued').length
