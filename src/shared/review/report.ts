@@ -3,8 +3,13 @@
 import type { Note } from '../db/model.ts'
 import type { ReviewReport } from './model.ts'
 
-/** A note is a hand-back report when it has the report's Repo/Branch line (or "## Done:" heading). */
+/**
+ * A note is a hand-back report when it has the report's Repo/Branch line (or "## Done:" heading). The
+ * auto-merge reviewer's note ("## Reviewer: …") never is, even when its text says "**Branch:** …"
+ * (Forge #327: that made the newest "report" one without a branch, so the item could never merge).
+ */
 export function isReportNote(text: string): boolean {
+  if (/^\s*##\s+Reviewer:/.test(text)) return false
   return /\*\*Branch:\*\*/.test(text) || /^##\s+Done:/m.test(text)
 }
 
