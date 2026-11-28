@@ -118,6 +118,7 @@ import type {
   VideoUpdateInput
 } from '../shared/db/video-model.ts'
 import type { UpdateBuildResult, UpdateStatus } from '../shared/update/model.ts'
+import type { RecoveryNotice } from '../shared/update/recovery.ts'
 import type {
   Countdown,
   CountdownStatus,
@@ -185,6 +186,10 @@ export interface ForgeApi {
   addNote(taskId: number, text: string, author?: Assignee): Promise<Note>
   deleteTask(id: number): Promise<void>
   dbPath(): Promise<string>
+  /** An error boundary caught a page error (Forge #334): written to the crash log (no secrets) */
+  reportRendererError(e: { page: string; message: string; stack?: string }): Promise<void>
+  /** "Forge Desk recovered from a crash" once after an automatic reload, else null (Forge #334) */
+  takeRecoveryNotice(): Promise<RecoveryNotice | null>
   getQueueStatus(): Promise<QueueStatus>
   /** "Shut down the PC when done" for the running /work-queue session (refused while stopped) */
   setQueueShutdownWhenDone(on: boolean): Promise<QueueStatus>
@@ -669,6 +674,8 @@ export const CHANNELS = {
   addNote: 'notes:add',
   deleteTask: 'tasks:delete',
   dbPath: 'app:dbPath',
+  reportRendererError: 'app:reportRendererError',
+  takeRecoveryNotice: 'app:takeRecoveryNotice',
   getQueueStatus: 'queue:status',
   setQueueShutdownWhenDone: 'queue:setShutdownWhenDone',
   setQueuePaused: 'queue:setPaused',

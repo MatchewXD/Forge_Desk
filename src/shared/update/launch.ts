@@ -60,6 +60,11 @@ export interface TestLaunchResult {
    * (default) only vision rows may show: `deeperRows` must be 0.
    */
   tasksStart?: TasksStartCheck[]
+  /**
+   * Forge #334: a page made to throw (window.__forgeTest.crash) shows its error boundary while the
+   * sidebar stays, and the next page draws normally again.
+   */
+  boundary?: { shown: boolean; sidebar: boolean; cleared: boolean }
 }
 
 export interface TasksStartCheck {
