@@ -21,6 +21,8 @@ const api: ForgeApi = {
   addNote: (taskId, text, author) => call(CHANNELS.addNote, taskId, text, author),
   deleteTask: (id) => call(CHANNELS.deleteTask, id),
   dbPath: () => call(CHANNELS.dbPath),
+  reportRendererError: (e) => call(CHANNELS.reportRendererError, e),
+  takeRecoveryNotice: () => call(CHANNELS.takeRecoveryNotice),
   getQueueStatus: () => call(CHANNELS.getQueueStatus),
   setQueueShutdownWhenDone: (on) => call(CHANNELS.setQueueShutdownWhenDone, on),
   setQueuePaused: (paused, lane) => call(CHANNELS.setQueuePaused, paused, lane),
@@ -217,6 +219,22 @@ const api: ForgeApi = {
       const listener = (): void => cb()
       ipcRenderer.on(CHANNELS.syncChanged, listener)
       return () => ipcRenderer.removeListener(CHANNELS.syncChanged, listener)
+    }
+  },
+  aiNews: {
+    get: () => call(CHANNELS.aiNewsGet),
+    refresh: () => call(CHANNELS.aiNewsRefresh),
+    gotIt: (id) => call(CHANNELS.aiNewsGotIt, id),
+    mute: (id) => call(CHANNELS.aiNewsMute, id),
+    restore: (id) => call(CHANNELS.aiNewsRestore, id),
+    setSaved: (id, saved) => call(CHANNELS.aiNewsSetSaved, id, saved),
+    addToIdeas: (id) => call(CHANNELS.aiNewsAddToIdeas, id),
+    addFeed: (url, title) => call(CHANNELS.aiNewsAddFeed, url, title),
+    removeFeed: (id) => call(CHANNELS.aiNewsRemoveFeed, id),
+    onChanged: (cb) => {
+      const listener = (): void => cb()
+      ipcRenderer.on(CHANNELS.aiNewsChanged, listener)
+      return () => ipcRenderer.removeListener(CHANNELS.aiNewsChanged, listener)
     }
   },
   alerts: {

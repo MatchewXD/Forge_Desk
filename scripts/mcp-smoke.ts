@@ -157,6 +157,7 @@ try {
     'complete_current',
     'complete_task',
     'create_task',
+    'get_ai_news',
     'get_brief',
     'get_calendar_events',
     'get_countdowns',
@@ -804,6 +805,10 @@ try {
   // Hot topics (Forge #200): the app detects and researches them; get_hot_topics / get_watch_list relay them.
   {
     assert.deepEqual((await call('get_hot_topics')).topics, [])
+    // AI News (Forge #326): read-only; a fresh DB has the default feeds and no cards yet.
+    const news = await call('get_ai_news', { include_saved: true })
+    assert.deepEqual([news.cards, news.saved, news.paused], [[], [], null])
+    assert.ok(news.feeds.length >= 8 && news.feeds.every((f: { url: string }) => f.url.startsWith('https://')))
     const app = openDatabase(join(dir, 'test.db'))
     const w = new WatchRepository(app)
     const other = 'UC' + 'h'.repeat(22)

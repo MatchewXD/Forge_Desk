@@ -7,6 +7,7 @@
 // DB:    %APPDATA%\ForgeDesk\forge-desk.db, or FORGE_DESK_DB to override.
 //
 // stdout is the MCP channel — log only to stderr.
+import { dirname } from 'node:path'
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js'
@@ -37,6 +38,7 @@ import {
   nowSummaryText,
   WatchRepository,
   HotTopicRepository,
+  AiNewsRepository,
   WATCH_CHANNEL_MODES,
   WATCH_BACKFILL_MAX_HOURS,
   WindowsCredentialStore,
@@ -64,6 +66,7 @@ import { DpapiCredentialStore, EMAIL_CATEGORIES, EmailService } from '../shared/
 import { MoneyService, getMoneyAiAccess, moneySummaryForAi } from '../shared/money/index.ts'
 import { BriefService, briefToText } from '../shared/brief/index.ts'
 import { AutoMergeStore } from '../shared/review/index.ts'
+import { SYNC_REFRESH_TOKEN_TARGET, SyncService, getSyncState, listConflicts } from '../shared/sync/index.ts'
 
 // Who this server speaks for: authors notes when add_note gets no explicit author.
 // Set FORGE_DESK_AGENT=claude-code in Claude Code's config; Claude Desktop uses the default.
@@ -78,6 +81,8 @@ const website = new WebsiteTaskboardService()
 const watch = new WatchRepository(db)
 // Hot topics (Forge #200): read-only here; the app detects and researches them.
 const hotTopics = new HotTopicRepository(db, watch)
+// AI News (Forge #326): read-only here; the app fetches the feeds and writes the cards.
+const aiNews = new AiNewsRepository(db, watch)
 // Watch List channels added from chat are resolved the same way the app does (resolveChannel in
 // watch-feed.ts, global fetch). FORGE_DESK_YOUTUBE_ORIGIN (tests only) sends those requests to a
 // local fake YouTube instead.
@@ -141,15 +146,69 @@ const brief = new BriefService(db, {
   ideas,
   dayJob,
   hotTopics: { listHot: (now: Date) => hotTopics.listHot(now) },
+  aiNews,
   health,
   autoMerges: { onDay: (day: string) => autoMerge.onDay(day) }
 })
 
 const server = new McpServer({ name: 'forge-desk', version: '0.1.0' })
 
+// Phone sync (Forge #304, docs/SYNC_PLAN.md section 8): when Settings › Sync is set up and the app
+// isn't syncing (last pull older than 2 min, nobody holds the lease), pull once before a tool runs,
+// at most 4 s (offline / slow = answer from local data). Not set up = one file check, nothing else.
+const SYNC_STALE_MS = 2 * 60_000
+const SYNC_WAIT_MS = 4_000
+const sync = new SyncService({
+  db,
+  dir: dirname(dbPath),
+  store: new WindowsCredentialStore(credPrefix ? `${credPrefix}/Sync refresh token` : SYNC_REFRESH_TOKEN_TARGET, 'Forge Desk sync sign-in (Supabase refresh token)'),
+  holder: `mcp:${process.pid}`
+})
+async function syncTick(): Promise<void> {
+  if (dbPath === ':memory:') return
+  try {
+    const r = await sync.syncIfStale({ maxAgeMs: SYNC_STALE_MS, timeoutMs: SYNC_WAIT_MS })
+    if (r && r.status !== 'ok' && r.status !== 'skipped') console.error(`[forge-desk-mcp] sync ${r.status}: ${r.reason ?? ''}`)
+  } catch (err) {
+    console.error('[forge-desk-mcp] sync failed:', err instanceof Error ? err.message : err)
+  }
+}
+
+type SyncMark = { uid: string | null; syncState: 'synced' | 'pending' | 'conflict' }
+/**
+ * `uid` + `syncState` per item for list_tasks / get_task (Forge #304): pending = a local change still
+ * waiting to be pushed, conflict = an open sync conflict, else synced. Only while sync is on (off =
+ * the answers stay exactly as before).
+ */
+function syncMarks(): ((id: number) => SyncMark) | null {
+  if (!getSyncState(db).enabled) return null
+  const uids = new Map((db.prepare('SELECT id, uid FROM tasks').all() as { id: number; uid: string | null }[]).map((r) => [r.id, r.uid]))
+  const pending = new Set((db.prepare("SELECT uid FROM sync_outbox WHERE table_name = 'tasks'").all() as { uid: string }[]).map((r) => r.uid))
+  const conflicts = new Set(listConflicts(db).filter((c) => c.table === 'tasks' && !c.resolvedAt).map((c) => c.uid))
+  return (id) => {
+    const uid = uids.get(id) ?? null
+    return { uid, syncState: uid && conflicts.has(uid) ? 'conflict' : uid && pending.has(uid) ? 'pending' : 'synced' }
+  }
+}
+/** Add the marks to an item and (recursively) its children / ancestors. */
+function marked<T>(value: T, mark: (id: number) => SyncMark): T {
+  if (Array.isArray(value)) return value.map((v) => marked(v, mark)) as T
+  if (!value || typeof value !== 'object') return value
+  const o = value as Record<string, unknown>
+  const out: Record<string, unknown> = { ...o }
+  if (typeof o.id === 'number' && typeof o.level === 'string') Object.assign(out, mark(o.id))
+  for (const k of ['children', 'ancestors', 'task']) if (k in o) out[k] = marked(o[k], mark)
+  return out as T
+}
+function withSync<T>(value: T): T {
+  const mark = syncMarks()
+  return mark ? marked(value, mark) : value
+}
+
 /** Run a repository call and return its result as JSON (or a tool error). */
 async function run(fn: () => unknown): Promise<CallToolResult> {
   dayJobTick()
+  await syncTick()
   try {
     const result = await fn()
     return { content: [{ type: 'text', text: JSON.stringify(result ?? { ok: true }, null, 2) }] }
@@ -245,7 +304,7 @@ server.registerTool(
   },
   (a) =>
     run(() =>
-      a.tree
+      withSync(a.tree
         ? repo.getTree({ rootId: a.root_id, view: a.view, assignee: a.assignee })
         : repo.listTasks({
             parentId: a.parent_id,
@@ -256,7 +315,7 @@ server.registerTool(
             assignee: a.assignee,
             underId: a.under_id,
             repoPath: a.repo_path
-          })
+          }))
     )
 )
 
@@ -272,7 +331,7 @@ server.registerTool(
     inputSchema: { id },
     annotations: { readOnlyHint: true }
   },
-  (a) => run(() => repo.getTaskDetail(a.id))
+  (a) => run(() => withSync(repo.getTaskDetail(a.id)))
 )
 
 server.registerTool(
@@ -784,6 +843,52 @@ server.registerTool(
     run(() => {
       const topics = hotTopics.listHot(new Date(), { includeHidden: a.include_hidden === true })
       return { topics, stats: hotTopics.getStats() }
+    })
+)
+
+server.registerTool(
+  'get_ai_news',
+  {
+    title: "What's new in AI",
+    description:
+      "\"What's new in AI?\" The AI News page's story cards (Forge #326): the app reads AI news feeds (The Verge, " +
+      'TechCrunch, Ars Technica, MIT Technology Review, OpenAI, Google DeepMind, Hugging Face, …) each morning, groups ' +
+      'articles about the same story into one card and writes it with Claude: title, a 3-5 sentence neutral summary in its ' +
+      'own words, why it matters (angles for a small game studio / AI coding agents / generation tools), tags, date and the ' +
+      'source links. summary null = headlines only (no API key, or the monthly cap was reached: see paused). New cards ' +
+      'first; `include_saved` adds the Saved list, `include_archived` the ones Matt marked "Got it" or muted. Read-only.',
+    inputSchema: {
+      limit: z.number().int().min(1).max(60).optional().describe('Most new cards to return (default 20)'),
+      include_saved: z.boolean().optional(),
+      include_archived: z.boolean().optional()
+    },
+    annotations: { readOnlyHint: true }
+  },
+  (a) =>
+    run(() => {
+      const o = aiNews.overview()
+      const slim = (c: (typeof o.cards)[number]) => ({
+        id: c.id,
+        title: c.title,
+        summary: c.summary,
+        whyItMatters: c.whyItMatters,
+        tags: c.tags,
+        date: c.date,
+        status: c.status,
+        saved: c.saved,
+        sources: c.sources.map((s) => ({ outlet: s.outlet, title: s.title, url: s.url, publishedAt: s.publishedAt }))
+      })
+      const archived = a.include_archived
+        ? (db.prepare("SELECT id FROM ai_news_topics WHERE status != 'active' ORDER BY last_item_at DESC LIMIT 30").all() as { id: number }[]).map((r) => slim(aiNews.getCard(r.id)))
+        : undefined
+      return {
+        cards: o.cards.slice(0, a.limit ?? 20).map(slim),
+        saved: a.include_saved ? o.saved.map(slim) : undefined,
+        archived,
+        lastRunAt: o.lastRunAt,
+        paused: o.paused,
+        feeds: o.feeds.map((f) => ({ title: f.title, url: f.url, lastCheckedAt: f.lastCheckedAt, lastError: f.lastError }))
+      }
     })
 )
 

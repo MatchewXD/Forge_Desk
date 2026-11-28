@@ -1,5 +1,6 @@
 // The typed API the preload script exposes to the renderer as `window.forge`.
 // Type-only module: shared by preload (implementation) and renderer (consumer).
+import type { AiNewsCard, AiNewsFeed, AiNewsOverview } from '../shared/db/ai-news-model.ts'
 import type {
   Asset,
   AssetFolder,
@@ -118,6 +119,7 @@ import type {
   VideoUpdateInput
 } from '../shared/db/video-model.ts'
 import type { UpdateBuildResult, UpdateStatus } from '../shared/update/model.ts'
+import type { RecoveryNotice } from '../shared/update/recovery.ts'
 import type {
   Countdown,
   CountdownStatus,
@@ -185,6 +187,10 @@ export interface ForgeApi {
   addNote(taskId: number, text: string, author?: Assignee): Promise<Note>
   deleteTask(id: number): Promise<void>
   dbPath(): Promise<string>
+  /** An error boundary caught a page error (Forge #334): written to the crash log (no secrets) */
+  reportRendererError(e: { page: string; message: string; stack?: string }): Promise<void>
+  /** "Forge Desk recovered from a crash" once after an automatic reload, else null (Forge #334) */
+  takeRecoveryNotice(): Promise<RecoveryNotice | null>
   getQueueStatus(): Promise<QueueStatus>
   /** "Shut down the PC when done" for the running /work-queue session (refused while stopped) */
   setQueueShutdownWhenDone(on: boolean): Promise<QueueStatus>
@@ -300,6 +306,8 @@ export interface ForgeApi {
   update: UpdateApi
   autoMerge: AutoMergeApi
   alerts: AlertsApi
+  /** AI News (Forge #326): story cards from AI news feeds */
+  aiNews: AiNewsApi
   /** Settings › Sync (Forge #303): the phone-sync connection. Tokens never reach the renderer. */
   sync: SyncApi
   ideas: IdeasApi
@@ -517,6 +525,21 @@ export interface SyncApi {
   onChanged(cb: () => void): () => void
 }
 
+/** AI News (Forge #326). */
+export interface AiNewsApi {
+  get(): Promise<AiNewsOverview>
+  /** Fetch the feeds and write new cards now (returns when done) */
+  refresh(): Promise<AiNewsOverview>
+  gotIt(id: number): Promise<AiNewsCard>
+  mute(id: number): Promise<AiNewsCard>
+  restore(id: number): Promise<AiNewsCard>
+  setSaved(id: number, saved: boolean): Promise<AiNewsCard>
+  addToIdeas(id: number): Promise<AiNewsCard>
+  addFeed(url: string, title?: string): Promise<AiNewsFeed>
+  removeFeed(id: number): Promise<void>
+  onChanged(cb: () => void): () => void
+}
+
 export interface AutoMergeApi {
   get(): Promise<AutoMergeOverview>
   /** null = back to the default */
@@ -669,6 +692,8 @@ export const CHANNELS = {
   addNote: 'notes:add',
   deleteTask: 'tasks:delete',
   dbPath: 'app:dbPath',
+  reportRendererError: 'app:reportRendererError',
+  takeRecoveryNotice: 'app:takeRecoveryNotice',
   getQueueStatus: 'queue:status',
   setQueueShutdownWhenDone: 'queue:setShutdownWhenDone',
   setQueuePaused: 'queue:setPaused',
@@ -720,6 +745,16 @@ export const CHANNELS = {
   muteHotTopic: 'watch:muteHotTopic',
   restoreHotTopic: 'watch:restoreHotTopic',
   retryHotTopicResearch: 'watch:retryHotTopicResearch',
+  aiNewsGet: 'aiNews:get',
+  aiNewsRefresh: 'aiNews:refresh',
+  aiNewsGotIt: 'aiNews:gotIt',
+  aiNewsMute: 'aiNews:mute',
+  aiNewsRestore: 'aiNews:restore',
+  aiNewsSetSaved: 'aiNews:setSaved',
+  aiNewsAddToIdeas: 'aiNews:addToIdeas',
+  aiNewsAddFeed: 'aiNews:addFeed',
+  aiNewsRemoveFeed: 'aiNews:removeFeed',
+  aiNewsChanged: 'aiNews:changed',
   getHotTopicStats: 'watch:hotTopicStats',
   setHotTopicSettings: 'watch:hotTopicSettings',
   dbChanged: 'db:changed',
