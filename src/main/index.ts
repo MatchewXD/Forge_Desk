@@ -580,7 +580,8 @@ function scheduleDailyBackups(dbPath: string): void {
 // ---- "A newer Forge Desk is ready" (Forge #175): installed version vs the checkout's base branch ----
 function checkForUpdate(): UpdateStatus {
   // Forge #325: the banner waits while merges are queued / running in the checkout's repo.
-  lastUpdate = { ...updates.status(), mergesPending: mergeQueue ? mergeQueue.active(updates.status().checkoutPath).length : 0 }
+  const status = updates.status()
+  lastUpdate = { ...status, mergesPending: mergeQueue ? mergeQueue.active(status.checkoutPath).length : 0 }
   mainWindow?.webContents.send(CHANNELS.updateChanged, lastUpdate)
   return lastUpdate
 }

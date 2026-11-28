@@ -17,6 +17,7 @@ import { TaskError, normalizeRepoPath, type TaskRepository } from '../db/reposit
 import { baseBranch, isAncestor, gitOut } from './git.ts'
 import type { MergeQueueEntry, MergeQueueSource, MergeQueueView, MergeResult } from './model.ts'
 import type { ReviewService } from './service.ts'
+import { AUTO_MERGE_STALE_SECONDS } from './policy.ts'
 import { processAlive } from './automerge.ts'
 
 export const MERGE_QUEUE_KEY = 'mergeQueue'
@@ -179,6 +180,9 @@ export class MergeQueue {
   }
 
   private setStep(id: number, step: string): void {
+    // Only write (and announce) a real change (Forge #330).
+    const cur = this.read().entries.find((y) => y.id === id)
+    if (!cur || cur.status !== 'running' || cur.step === step) return
     this.change((s) => {
       const x = s.entries.find((y) => y.id === id)
       if (x && x.status === 'running') x.step = step
@@ -191,11 +195,14 @@ export class MergeQueue {
    * how many it settled. Called on start and before every pick.
    */
   recover(): number {
+    // Nothing to settle (the usual case, every 5 s): no write, no change event (Forge #330).
+    if (!this.read().entries.some((e) => this.gone(e))) return 0
     let n = 0
     const settled: MergeQueueEntry[] = []
     this.change((s) => {
       for (const e of s.entries) {
-        if (e.status === 'running' && e.ownerPid !== this.o.pid && !(e.ownerPid && this.o.alive(e.ownerPid))) {
+        if (!this.gone(e)) continue
+        if (e.status === 'running') {
           const merged = this.branchMerged(e)
           Object.assign(e, {
             status: merged ? 'merged' : 'stopped',
@@ -206,17 +213,29 @@ export class MergeQueue {
               ? 'Merged (finished before the app closed)'
               : 'Interrupted (the app or the merge process closed mid-merge); nothing was changed on the base branch. Merge it again.'
           })
-          settled.push({ ...e })
-          n++
-        } else if (e.status === 'queued' && e.source === 'auto' && e.ownerPid && e.ownerPid !== this.o.pid && !this.o.alive(e.ownerPid)) {
+        } else {
           Object.assign(e, { status: 'stopped', finishedAt: this.o.now().toISOString(), ownerPid: null, message: 'The auto-merge process ended before its turn' })
-          settled.push({ ...e })
-          n++
         }
+        settled.push({ ...e })
+        n++
       }
     })
     for (const e of settled) this.o.onFinished?.(e)
     return n
+  }
+
+  /**
+   * Another process's entry that can't finish any more: running (or a queued auto entry) whose process
+   * is gone, or that has been at it longer than AUTO_MERGE_STALE_SECONDS (a reused pid must not block
+   * a repo forever; Forge #330).
+   */
+  private gone(e: MergeQueueEntry): boolean {
+    if (e.ownerPid === this.o.pid) return false
+    const since = Date.parse((e.status === 'running' ? e.startedAt : e.addedAt) ?? '')
+    const stale = Number.isFinite(since) && (this.o.now().getTime() - since) / 1000 > AUTO_MERGE_STALE_SECONDS
+    if (e.status === 'running') return !(e.ownerPid && this.o.alive(e.ownerPid)) || stale
+    if (e.status === 'queued' && e.source === 'auto' && e.ownerPid) return !this.o.alive(e.ownerPid) || stale
+    return false
   }
 
   private branchMerged(e: MergeQueueEntry): boolean {

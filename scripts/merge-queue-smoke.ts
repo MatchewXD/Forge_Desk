@@ -4,7 +4,8 @@
 // with its reason and the next one runs, cancelling a queued merge, a duplicate refused, a restart
 // mid-merge (checked: merged → merged, not merged → stopped "interrupted") with the rest resuming, an
 // auto-merge pipeline taking its turn behind a manual merge (and running it itself), a queued auto
-// entry whose process died, progress steps, and the "merge stopped" phone alert (once).
+// entry whose process died, progress steps, the "merge stopped" phone alert (once), and (Forge #330)
+// no writes / change events while idle, a stale entry with a reused pid recovered.
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
@@ -145,6 +146,25 @@ try {
     assert.equal(q.forTask(good.id)!.status, 'merged', 'the next one ran')
     assert.equal(q.forTask(later.id)!.status, 'cancelled')
     assert.equal(repo.getTask(later.id)!.status, 'review')
+  })
+
+  await test('Forge #330: an idle pump writes nothing and announces nothing; a stale entry with a reused pid is recovered', async () => {
+    const value = (): string => (db.prepare("SELECT value FROM app_settings WHERE key = 'mergeQueue'").get() as { value: string }).value
+    const before = value()
+    const c0 = changes
+    for (let i = 0; i < 5; i++) assert.equal(q.pump().length, 0)
+    assert.equal(changes, c0, 'no change event while nothing happens')
+    assert.equal(value(), before, 'no write while nothing happens')
+    // A "running" entry whose pid is alive (reused by an unrelated process) but started 4 h ago.
+    const s1 = inReview(mb.id, b, 'Stale pid', 'stale.txt')
+    const e = q.enqueue(s1.id, s1.tip)
+    const raw = JSON.parse(value())
+    for (const x of raw.entries) if (x.id === e.id) Object.assign(x, { status: 'running', ownerPid: 31337, startedAt: new Date(Date.now() - 4 * 3600_000).toISOString() })
+    db.prepare("UPDATE app_settings SET value = ? WHERE key = 'mergeQueue'").run(JSON.stringify(raw))
+    const other = new MergeQueue({ db, tasks: repo, review, pid: 888, alive: () => true })
+    assert.equal(other.recover(), 1, 'too old to still be running')
+    assert.equal(other.forTask(s1.id)!.status, 'stopped')
+    assert.equal(other.recover(), 0)
   })
 
   await test('the queue survives a restart: a mid-run merge is checked, the rest resume', async () => {
