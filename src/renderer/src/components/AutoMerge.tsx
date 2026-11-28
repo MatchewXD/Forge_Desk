@@ -124,7 +124,7 @@ export function MergePolicySettings(): React.JSX.Element {
       <p className="muted settings-intro">
         In <strong>auto</strong> repos the work queue merges a finished task into main itself, but only after an
         independent reviewer passes it, every check in the repo’s CLAUDE.md passes on the merged main, and none of the
-        stop conditions apply (money, credentials, deleting data, PC control, [manual], “Matt reviews”). It never pushes.
+        stop conditions apply (money, credentials, deleting data, PC control, [manual]; keyword hits are checked by the reviewer). It never pushes.
         In <strong>manual</strong> repos the reviewer still writes a “safe to merge?” note, and you merge from the Review page.
       </p>
       {data && (

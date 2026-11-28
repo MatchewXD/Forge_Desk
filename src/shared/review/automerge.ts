@@ -18,7 +18,7 @@ import { DEFAULT_CHECKOUT } from '../update/service.ts'
 import { bumpRepoVersion, packageVersion, withVersion } from '../update/package-version.ts'
 import type { ReviewService } from './service.ts'
 import type { ReviewItem } from './model.ts'
-import { advanceBranch, baseBranch, conflictedFiles, diffText, git, gitOut, isAncestor, prepareMergeWorktree, runCommand } from './git.ts'
+import { advanceBranch, baseBranch, conflictedFiles, containedBranches, diffText, git, gitOut, isAncestor, prepareMergeWorktree, runCommand } from './git.ts'
 import {
   AUTO_MERGE_BACKUPS_KEPT,
   AUTO_MERGE_ENABLED_KEY,
@@ -30,6 +30,7 @@ import {
   AUTO_FIX_MAX_ROUNDS,
   AUTO_FIX_TITLE_PREFIX,
   MERGE_POLICY_KEY_PREFIX,
+  applySafetyAnswers,
   autoFixOrigin,
   isAlwaysManual,
   defaultMergePolicy,
@@ -43,7 +44,8 @@ import {
   type AutoMergeUndoResult,
   type MergePolicy,
   type ProjectMergePolicy,
-  type ReviewerVerdict
+  type ReviewerVerdict,
+  type StopCondition
 } from './policy.ts'
 
 // ---------- settings + log ----------
@@ -235,7 +237,32 @@ export function buildReviewerPrompt(input: {
   files: string[]
   diff: string
   policy: MergePolicy
+  /** Keyword safety hits the reviewer must confirm or clear (Forge #313) */
+  safetyFlags?: StopCondition[]
+  /** Unmerged branches contained in this one, merged along with it (Forge #313) */
+  contained?: string[]
 }): string {
+  const flags = (input.safetyFlags ?? []).filter((f) => f.confirmable)
+  const safety = flags.length
+    ? [
+        '',
+        'The automatic keyword safety check flagged this change. Keyword checks give false alarms (a',
+        '"stripe" of colour, `DELETE FROM … WHERE id = ?`, pruning old backups), so decide for each flag',
+        'whether the change really does it. Real = money: handles real payments (Stripe or another payment',
+        'API, checkout, charges, refunds, prices) or Matt’s finances; delete-data: deletes or drops user data',
+        '(user tables, the live database, user folders; pruning the app’s own backups / caches / temp files',
+        'is not). Flags:',
+        ...flags.map((f) => `- ${f.category}: ${f.reason}`),
+        'For each flag add one line before SUMMARY, exactly: SAFETY: <flag>: yes   or   SAFETY: <flag>: no',
+        '(e.g. `SAFETY: money: no`), with a few words why. A flag you don’t answer stops the merge.'
+      ]
+    : []
+  const contained = input.contained?.length
+    ? [
+        '',
+        `This branch also contains the unmerged branch(es) ${input.contained.join(', ')}; their changes are in the diff and are merged with it.`
+      ]
+    : []
   const diff =
     input.diff.length > REVIEWER_DIFF_MAX_CHARS
       ? `${input.diff.slice(0, REVIEWER_DIFF_MAX_CHARS)}\n[… diff cut at ${REVIEWER_DIFF_MAX_CHARS} characters]`
@@ -256,6 +283,8 @@ export function buildReviewerPrompt(input: {
     input.policy === 'manual'
       ? 'Matt will decide whether to merge this himself; write for him in plain language: is it safe to merge?'
       : 'If you pass it, it will be merged automatically, so only pass work you would merge yourself.',
+    ...safety,
+    ...contained,
     '',
     'Answer in short Markdown (at most ~15 lines), then end with exactly these two lines:',
     'SUMMARY: <one plain-language line saying what the change gives Matt, e.g. "Day-job timer: starts at 6 AM, report on the Time page">',
@@ -483,6 +512,8 @@ export class AutoMergePipeline {
     let summary: string | null = null
     let reviewerNoteId: number | null = null
     let files: string[] = []
+    /** Unmerged branches fully contained in this one: merged with it, their tasks marked done (Forge #313) */
+    let contained: string[] = []
     log(`#${taskId} ${task.title}: policy ${policy}, branch ${branch}`)
 
     if (status.error || !status.baseBranch) stop(status.error ?? 'no base branch', 'repo problem')
@@ -494,9 +525,27 @@ export class AutoMergePipeline {
       } catch (err) {
         stop(`couldn’t read the diff: ${(err as Error).message}`, 'diff unreadable')
       }
+      // Keyword safety checks first: the reviewer confirms or clears the money / delete-data hits.
+      const hits = detectStopConditions({
+        files,
+        diff,
+        title: task.title,
+        description: task.description,
+        notes: tasks.listNotes(taskId).filter((n) => n.author !== 'claude-code').map((n) => n.text),
+        repoPath
+      })
+      if (!status.merged && status.dependsOn.length) {
+        try {
+          contained = containedBranches(repoPath, status.baseBranch, branch)
+        } catch {
+          contained = [...status.dependsOn]
+        }
+      }
       // a. The independent reviewer (also for manual repos: Matt gets a "safe to merge?" summary).
       log('reviewer: starting')
       const prompt = buildReviewerPrompt({
+        safetyFlags: hits,
+        contained,
         task,
         notes: tasks.listNotes(taskId),
         project: project.title,
@@ -529,20 +578,19 @@ export class AutoMergePipeline {
         if (out.ok) stop('the reviewer raised a concern (see the reviewer note)', 'reviewer concern', true)
         else stop('the reviewer session failed, so it counts as a concern (see the reviewer note)', 'reviewer failed')
       }
-      for (const c of detectStopConditions({
-        files,
-        diff,
-        title: task.title,
-        description: task.description,
-        notes: tasks.listNotes(taskId).filter((n) => n.author !== 'claude-code').map((n) => n.text)
-      })) {
-        stop(c.reason, c.category)
+      // A confirmable hit stops only when the reviewer confirmed it or didn't answer (Forge #313).
+      const safety = applySafetyAnswers(hits, out.ok ? parsed.safety : {})
+      for (const c of safety.stops) {
+        stop(c.confirmable ? `${c.reason}; the reviewer ${parsed.safety[c.category] ? 'confirmed it' : 'didn’t clear it'}` : c.reason, c.category)
       }
+      if (safety.cleared.length) log(`safety: cleared by the reviewer: ${safety.cleared.map((c) => c.category).join(', ')}`)
       if (status.merged) stop(`${branch} is already merged into ${status.baseBranch}`, 'already merged')
       else if (status.ahead === 0) stop(`${branch} has no commits that aren’t on ${status.baseBranch}`, 'nothing to merge')
-      if (status.dependsOn.length) {
-        stop(`it is built on unmerged branch(es) ${status.dependsOn.join(', ')}; merge those first`, `built on unmerged ${status.dependsOn.join(', ')}`, true)
-      }
+      // Built on unmerged branches: they are all inside this branch (it was built on them) and the
+      // reviewer saw their changes in the diff, so they merge with it (Forge #313). Only a branch
+      // that isn't fully contained (can't happen for git's --merged list, but checked) stops it.
+      const loose = status.dependsOn.filter((d) => !contained.includes(d))
+      if (loose.length) stop(`it is built on unmerged branch(es) ${loose.join(', ')} that aren’t fully contained in it; merge those first`, `built on unmerged ${loose.join(', ')}`, true)
       // Uncommitted changes in the repo folder don't matter any more: the merge runs in its own worktree.
     }
     if (policy === 'manual') {
@@ -666,8 +714,27 @@ export class AutoMergePipeline {
     )
     tasks.completeTask(taskId)
     this.completeFixedOrigin(task, m.mergeCommit)
+    this.completeContained(taskId, repoPath, contained, m.mergeCommit)
     log(`done: auto-merge #${entry.id}`)
     return { outcome: 'merged', taskId, entry }
+  }
+
+  /**
+   * Tasks in Review whose branch was merged along with this one (fully contained in it): note
+   * "merged via #N" and mark them done (Forge #313).
+   */
+  private completeContained(taskId: number, repoPath: string, contained: string[], mergeCommit: string | null): void {
+    if (!contained.length) return
+    const { tasks, review } = this.o
+    for (const t of tasks.listTasks({ status: 'review' })) {
+      if (t.id === taskId) continue
+      const it = review.item(t)
+      const b = it.branch
+      if (!b || !contained.includes(b) || !it.repoPath || normalizeRepoPath(it.repoPath) !== normalizeRepoPath(repoPath)) continue
+      tasks.addNote(t.id, `Merged via #${taskId}: \`${b}\` was fully contained in its branch (merge commit \`${mergeCommit ?? '?'}\`).`, 'claude-code')
+      tasks.completeTask(t.id)
+      this.o.log(`contained: #${t.id} (${b}) done, merged via #${taskId}`)
+    }
   }
 
   // ---------- auto-fix (Forge #298) ----------
