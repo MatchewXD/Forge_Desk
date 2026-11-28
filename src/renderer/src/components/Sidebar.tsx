@@ -3,6 +3,7 @@ import { moreHasAlert, movePinned, parseNavPrefs, resolveNav, setPinned, type Na
 // Same art as the window/taskbar icon (build/icon.ico), so the app has one logo.
 import appIcon from '../../../../build/icon.png'
 import { QueueBadge } from './QueueBadge'
+import { MergeQueueBadge } from './MergeQueueBadge'
 import { SyncBadge } from './SyncSettings'
 import { loadPref, savePref } from '../lib'
 import { TimerBadge } from './Timer'
@@ -277,6 +278,7 @@ export function Sidebar(props: {
       <div className="sidebar-bottom">
         <TimerBadge onOpen={props.onOpenTask} onFocus={props.onFocus} />
         <QueueBadge />
+        <MergeQueueBadge onOpen={() => props.onNavigate('review')} />
         <SyncBadge onOpen={() => props.onNavigate('settings')} />
         <div className="sidebar-footer" title={`Forge Desk ${__APP_VERSION__}, built ${new Date(__BUILD_DATE__).toLocaleString()}`}>
           v{__APP_VERSION__} · built {BUILD_DATE_LABEL}
