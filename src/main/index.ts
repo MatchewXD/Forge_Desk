@@ -485,6 +485,8 @@ function scheduleMergeQueue(): void {
   mergeQueue.recover()
   pumpMergeQueue()
   setInterval(pumpMergeQueue, 5_000)
+}
+
 // ---- Sync (Forge #303): every 5 s ask whether a sync is due (start, every 60 s, 3 s after a local change) ----
 /** After a sync run (or a connection change): tell the renderer; pulled rows also refresh the board. */
 function syncFinished(r: SyncRunSummary | null): void {
