@@ -228,6 +228,17 @@ try {
     clear()
   })
 
+  test('notes: the engine may move a note to its item’s new id while applying, never change its text', () => {
+    const a = repo.createTask({ parentId: project, title: 'Note holder A' })
+    const b = repo.createTask({ parentId: project, title: 'Note holder B' })
+    const note = repo.addNote(a.id, 'stays as written')
+    assert.throws(() => db.prepare('UPDATE task_notes SET task_id = ? WHERE id = ?').run(b.id, note.id), /append-only/)
+    withSyncApplying(db, () => db.prepare('UPDATE task_notes SET task_id = ? WHERE id = ?').run(b.id, note.id))
+    assert.deepEqual(repo.listNotes(b.id).map((n) => n.text), ['stays as written'])
+    assert.throws(() => withSyncApplying(db, () => db.prepare("UPDATE task_notes SET text = 'x' WHERE id = ?").run(note.id)), /append-only/)
+    clear()
+  })
+
   test('triggers are re-installed when the column map changes (stored version differs)', () => {
     db.exec("UPDATE sync_state SET triggers_version = 'old'")
     db.exec('DROP TRIGGER sync_upd_tasks')
