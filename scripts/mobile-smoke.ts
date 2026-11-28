@@ -18,7 +18,25 @@ import { migrate } from '../src/shared/db/schema.ts'
 import { RpcSyncTransport, SyncEngine, outboxCount, setSyncEnabled } from '../src/shared/sync/index.ts'
 import { installSyncTriggers } from '../src/shared/sync/triggers.ts'
 import { wrapWasmDb, WASM_PRAGMAS, type WasmDb } from '../src/mobile/db/wasm-db.ts'
-import { DbHost, PHONE_USER_KEY, type PhoneStatus, type PhoneSyncResult } from '../src/mobile/db/host.ts'
+import { DbHost, HOST_METHODS, PHONE_USER_KEY, hostMethods, type PhoneStatus, type PhoneSyncResult } from '../src/mobile/db/host.ts'
+import type { Task, TaskNode, TodayView } from '../src/shared/db/model.ts'
+import { addDays, toLocalDateString } from '../src/shared/db/dates.ts'
+import {
+  PHONE_ID_FLOOR,
+  defaultExpanded,
+  dueFromChoice,
+  dueLabel,
+  groupByDate,
+  itemNumber,
+  longDay,
+  openDescendants,
+  parentOptions,
+  percent,
+  pickParent,
+  quickAddInput,
+  todayCount,
+  treeRows
+} from '../src/mobile/app/board.ts'
 import { connectHost, serveHost, type PortLike } from '../src/mobile/db/protocol.ts'
 import { FOREGROUND_MIN_GAP_MS, initialSyncLoop, syncChip, syncDue, syncLoopReduce, type SyncLoopState } from '../src/mobile/app/sync-loop.ts'
 import { resolveConfig } from '../src/mobile/app/config.ts'
@@ -142,13 +160,7 @@ try {
     erase: async () => {
       erased++
     },
-    server: serveHost(asPort(port1), {
-      open: () => host.open(),
-      status: () => host.status(),
-      signedIn: (u: string) => host.signedIn(u),
-      sync: () => host.sync(),
-      wipe: () => host.wipe()
-    })
+    server: serveHost(asPort(port1), hostMethods(() => host))
   })
   // The page side: only the methods above, through messages; the server through "its" supabase-js.
   const page = connectHost(asPort(port2), () => (signedInAs ? clients.get(signedInAs)! : null))
@@ -257,6 +269,164 @@ try {
     const back = await phoneSync()
     assert.equal(back.status.items, 5, 'signing in again brings the board back')
     assert.equal(outboxCount(pcDb), 0)
+  })
+  // ----- the board screens (Forge #306): Today, tree, quick add, complete / reopen -----
+  const today = toLocalDateString()
+  const findIn = (forest: TaskNode[], title: string): TaskNode | undefined => {
+    for (const n of forest) {
+      if (n.title === title) return n
+      const c = findIn(n.children, title)
+      if (c) return c
+    }
+    return undefined
+  }
+
+  await test('board: Today, the tree and quick add through the worker bridge (the shared rules, offline)', async () => {
+    assert.deepEqual([...HOST_METHODS].sort(), ['complete', 'open', 'quickAdd', 'reopen', 'signedIn', 'status', 'sync', 'today', 'tree', 'wipe'])
+    clients.get(MATT)!.offline = true
+    const before = (await page.call<PhoneStatus>('status')).pending
+    const all = await page.call<TaskNode[]>('tree', 'all')
+    const milestone = findIn(all, 'Phone app')!
+    assert.equal(milestone.level, 'milestone')
+    const a = await page.call<Task>('quickAdd', { parentId: milestone.id, title: '  Due today on the phone ', deadline: today })
+    assert.deepEqual([a.title, a.level, a.deadline, a.status, a.assignee], ['Due today on the phone', 'task', today, 'todo', 'me'])
+    assert.ok(a.id >= PHONE_ID_FLOOR, 'no #number until the PC numbers it')
+    const late = await page.call<Task>('quickAdd', { parentId: milestone.id, title: 'Was due yesterday', deadline: addDays(today, -1), priority: 'high' })
+    await page.call<Task>('quickAdd', { parentId: milestone.id, title: 'Due in three days', deadline: addDays(today, 3) })
+    await page.call<Task>('quickAdd', { parentId: milestone.id, title: 'No date' })
+    const v = await page.call<TodayView>('today', today)
+    assert.deepEqual(v.dueToday.map((t) => t.title), ['Due today on the phone'])
+    assert.deepEqual(v.dueToday[0].path, ['Together Forge', 'Forge Desk', 'Phone app'])
+    assert.deepEqual([v.overdue.map((t) => t.title), v.overdue[0].priority], [['Was due yesterday'], 'high'])
+    assert.deepEqual(v.upcoming.map((t) => t.title), ['Due in three days'])
+    assert.equal(todayCount(v), 3, 'items without a date stay off Today')
+    const active = await page.call<TaskNode[]>('tree', 'active')
+    assert.equal(findIn(active, 'Mobile shell'), undefined, 'done items are hidden in the active tree')
+    assert.ok(findIn(await page.call<TaskNode[]>('tree', 'all'), 'Mobile shell'), 'and shown with Show done')
+    assert.ok(findIn(active, 'No date'))
+    await assert.rejects(page.call('quickAdd', { parentId: milestone.id, title: '   ' }), /Title is required/)
+    const micro = await page.call<Task>('quickAdd', { parentId: late.id, title: 'A micro-task' })
+    assert.equal(micro.level, 'microtask')
+    await assert.rejects(page.call('quickAdd', { parentId: micro.id, title: 'Too deep' }), /cannot have children/)
+    assert.equal((await page.call<PhoneStatus>('status')).pending - before, 5, 'every quick add waits in the outbox while offline')
+  })
+
+  await test('board: complete and reopen (cascade, done ancestors, recurring, daily minimums) offline, then reaching the PC', async () => {
+    let v = await page.call<TodayView>('today', today)
+    const item = v.dueToday[0]
+    let done = await page.call<Task>('complete', item.id)
+    assert.deepEqual([done.status, typeof done.completedAt], ['done', 'string'])
+    v = await page.call<TodayView>('today', today)
+    assert.equal(v.dueToday.length, 0, 'done items leave Today')
+    assert.equal((await page.call<Task>('reopen', item.id)).status, 'todo')
+    assert.equal((await page.call<TodayView>('today', today)).dueToday.length, 1, 'Undo puts it back')
+    // Cascade: completing a task with an open micro-task closes both; reopening the micro-task reopens its task.
+    const tree = await page.call<TaskNode[]>('tree', 'active')
+    const late = findIn(tree, 'Was due yesterday')!
+    assert.equal(openDescendants(late), 1)
+    await page.call<Task>('complete', late.id, true)
+    const micro = findIn(await page.call<TaskNode[]>('tree', 'all'), 'A micro-task')!
+    assert.equal(micro.status, 'done', 'cascade closes open sub-items')
+    assert.equal((await page.call<Task>('reopen', micro.id)).status, 'todo')
+    assert.equal(phoneTasks().getTask(late.id)!.status, 'todo', 'reopening reopens its done ancestors')
+    assert.equal((await page.call<Task>('reopen', micro.id)).status, 'todo', 'reopening an open item changes nothing')
+    // Recurring: completing logs the occurrence and rolls the deadline forward; it never stays done.
+    const milestone = findIn(tree, 'Phone app')!
+    const daily = phoneTasks().createTask({ parentId: milestone.id, title: 'Water the plants', recurrence: 'daily', deadline: today })
+    done = await page.call<Task>('complete', daily.id)
+    assert.deepEqual([done.status, done.deadline], ['todo', addDays(today, 1)])
+    assert.equal(phoneTasks().listCompletions(daily.id).length, 1)
+    // A daily-minimum goal: "Today's 2", ticking one off and back.
+    const goal = phoneTasks().createTask({ parentId: milestone.id, title: 'Write chapters', dailyMinimum: 2 })
+    for (const t of ['Ch 1', 'Ch 2', 'Ch 3']) phoneTasks().createTask({ parentId: goal.id, title: t })
+    v = await page.call<TodayView>('today', today)
+    const g = v.goals.find((x) => x.goal.id === goal.id)!
+    assert.deepEqual([g.todayItems.map((t) => t.title), g.doneToday, g.remaining], [['Ch 1', 'Ch 2'], 0, 3])
+    await page.call<Task>('complete', g.todayItems[0].id)
+    const g2 = (await page.call<TodayView>('today', today)).goals.find((x) => x.goal.id === goal.id)!
+    assert.deepEqual([g2.doneToday, g2.todayItems.map((t) => `${t.title}:${t.status}`)], [1, ['Ch 1:done', 'Ch 2:todo']])
+    await page.call<Task>('reopen', g.todayItems[0].id)
+    assert.equal((await page.call<TodayView>('today', today)).goals.find((x) => x.goal.id === goal.id)!.doneToday, 0)
+    await page.call<Task>('complete', item.id)
+    // Back online: everything goes out, the PC numbers the new items and has the same states.
+    clients.get(MATT)!.offline = false
+    let r = await phoneSync()
+    assert.equal(r.result.status, 'ok', JSON.stringify(r.result))
+    await pcSync()
+    r = await phoneSync()
+    assert.equal(r.status.pending, 0)
+    const onPc = (title: string) =>
+      pcDb.prepare('SELECT id, status, deadline FROM tasks WHERE title = ?').get(title) as { id: number; status: string; deadline: string | null }
+    assert.equal(onPc('Due today on the phone').status, 'done')
+    assert.deepEqual([onPc('Was due yesterday').status, onPc('A micro-task').status], ['todo', 'todo'])
+    assert.equal(onPc('Water the plants').deadline, addDays(today, 1))
+    assert.equal(pcTasks.listCompletions(onPc('Water the plants').id).length, 1)
+    const renumbered = findIn(await page.call<TaskNode[]>('tree', 'all'), 'Due today on the phone')!
+    assert.equal(renumbered.id, onPc('Due today on the phone').id, 'the phone shows the PC’s #number after the next sync')
+    assert.ok(renumbered.id < PHONE_ID_FLOOR)
+  })
+
+  await test('board helpers: due labels, tree rows, the quick-add parent list and input', () => {
+    const d = '2026-11-27' // a Friday
+    assert.deepEqual(
+      ['2026-11-27', '2026-11-28', '2026-11-26', '2026-11-24', '2026-12-01', '2026-12-04', '2027-01-15'].map((x) => dueLabel(x, d)),
+      [
+        { label: 'Today', tone: 'today' },
+        { label: 'Tomorrow', tone: 'soon' },
+        { label: 'Yesterday', tone: 'overdue' },
+        { label: '3 d overdue', tone: 'overdue' },
+        { label: 'Tue', tone: 'soon' },
+        { label: 'Dec 4', tone: 'later' },
+        { label: 'Jan 15 2027', tone: 'later' }
+      ]
+    )
+    assert.equal(longDay(d), 'Friday, November 27')
+    assert.deepEqual([itemNumber(42), itemNumber(PHONE_ID_FLOOR + 3)], ['#42', 'new'])
+    assert.deepEqual([percent(0.333), percent(1.2), percent(-1)], [33, 100, 0])
+    assert.deepEqual(
+      groupByDate([{ deadline: 'a' }, { deadline: 'a' }, { deadline: 'b' }, { deadline: null }]).map((g) => [g.date, g.items.length]),
+      [
+        ['a', 2],
+        ['b', 1]
+      ]
+    )
+    const node = (id: number, level: TaskNode['level'], title: string, children: TaskNode[] = [], status: TaskNode['status'] = 'todo'): TaskNode =>
+      ({ id, level, title, status, children, progress: 0, leafCount: 1, leafDone: 0, parentId: null }) as unknown as TaskNode
+    const forest = [
+      node(1, 'vision', 'V', [node(2, 'project', 'P', [node(3, 'milestone', 'M', [node(4, 'task', 'T', [node(5, 'microtask', 'm')]), node(6, 'task', 'Done', [], 'done')])])]),
+      node(7, 'vision', 'Empty')
+    ]
+    const open = defaultExpanded(forest)
+    assert.deepEqual([...open].sort(), [1, 2, 7])
+    assert.deepEqual(
+      treeRows(forest, open).map((r) => [r.node.title, r.depth, r.hasChildren, r.expanded]),
+      [
+        ['V', 0, true, true],
+        ['P', 1, true, true],
+        ['M', 2, true, false],
+        ['Empty', 0, false, false]
+      ]
+    )
+    assert.deepEqual(treeRows(forest, new Set([1, 2, 3])).map((r) => r.node.title), ['V', 'P', 'M', 'T', 'Done', 'Empty'])
+    assert.equal(openDescendants(forest[0]), 4, 'done items are not counted')
+    const opts = parentOptions(forest)
+    assert.deepEqual(
+      opts.map((o) => [o.id, o.label, o.childLevel]),
+      [
+        [2, 'P', 'milestone'],
+        [3, 'P › M', 'task'],
+        [4, 'P › M › T', 'microtask']
+      ],
+      'no visions, micro-tasks or done items'
+    )
+    assert.deepEqual([pickParent(opts, 4, 2), pickParent(opts, 99, 2), pickParent(opts, null, 99), pickParent([], null, null)], [4, 2, 3, null])
+    assert.deepEqual(
+      [dueFromChoice('none', d), dueFromChoice('today', d), dueFromChoice('tomorrow', d), dueFromChoice('date', d, '2026-12-25'), dueFromChoice('date', d, '')],
+      [null, d, '2026-11-28', '2026-12-25', null]
+    )
+    assert.deepEqual(quickAddInput('  Buy milk ', 3, null), { ok: true, input: { parentId: 3, title: 'Buy milk', deadline: null } })
+    assert.deepEqual(quickAddInput(' ', 3, null), { ok: false, error: 'Type a title first.' })
+    assert.deepEqual(quickAddInput('x', null, null), { ok: false, error: 'Pick where it goes.' })
   })
   port1.close()
   port2.close()

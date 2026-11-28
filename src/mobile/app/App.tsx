@@ -1,6 +1,6 @@
-// The phone app's shell (Forge #305): connection + sign-in, then a home screen with the sync status
-// chip, Sync now and Sign out. The board screens (Today, tree, quick add, item detail, timer) come in
-// the next tasks (docs/SYNC_PLAN.md section 13, tasks 8 and 9) on top of this.
+// The phone app's shell (Forge #305): connection + sign-in, then the board (Forge #306: Today, the
+// task tree, quick add, complete / reopen; Board.tsx) with the sync status chip in the header and a
+// Phone tab (sync facts, sign out). Item detail, notes and the timer come in 9/11.
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react'
 import { connectHost, type HostClient } from '../db/protocol.ts'
 import type { PhoneStatus, PhoneSyncResult } from '../db/host.ts'
@@ -8,6 +8,10 @@ import { validateSyncConfig, type SyncConfig } from '../../shared/sync/model.ts'
 import { CONFIG_STORAGE_KEY, resolveConfig } from './config.ts'
 import { Session } from './session.ts'
 import { initialSyncLoop, syncChip, syncDue, syncLoopReduce } from './sync-loop.ts'
+import { QuickAdd, TodayScreen, TreeScreen, type BoardActions } from './Board.tsx'
+
+type Tab = 'today' | 'tasks' | 'phone'
+const TAB_KEY = 'forge:mobile:tab'
 
 type Phase =
   | { kind: 'loading' }
@@ -39,6 +43,41 @@ export function App({ worker, onUpdateReady }: { worker: Worker; onUpdateReady: 
   const [phase, setPhase] = useState<Phase>({ kind: 'loading' })
   const [status, setStatus] = useState<PhoneStatus | null>(null)
   const [updateReady, setUpdateReady] = useState(false)
+  const [tab, setTab] = useState<Tab>(() => {
+    try {
+      const t = localStorage.getItem(TAB_KEY)
+      return t === 'tasks' || t === 'phone' ? t : 'today'
+    } catch {
+      return 'today'
+    }
+  })
+  const chooseTab = (t: Tab) => {
+    setTab(t)
+    try {
+      localStorage.setItem(TAB_KEY, t)
+    } catch {
+      /* ignore */
+    }
+  }
+  // Board screens reload when `version` moves (a write here, or a sync that pulled something);
+  // `changes` tells the sync loop a local change is waiting (synced 3 s later).
+  const [version, setVersion] = useState(0)
+  const [changes, setChanges] = useState(0)
+  const [adding, setAdding] = useState<{ parentId: number | null } | null>(null)
+  const [toast, setToast] = useState<{ text: string; undo?: () => void; id: number } | null>(null)
+  useEffect(() => {
+    if (!toast) return
+    const t = setTimeout(() => setToast((c) => (c?.id === toast.id ? null : c)), 5000)
+    return () => clearTimeout(t)
+  }, [toast])
+  const onChanged = useCallback(() => {
+    setVersion((v) => v + 1)
+    setChanges((c) => c + 1)
+    void host.call<PhoneStatus>('status').then(setStatus, () => undefined)
+  }, [host])
+  const bumpVersion = useCallback(() => setVersion((v) => v + 1), [])
+  const showToast = useCallback((text: string, undo?: () => void) => setToast({ text, undo, id: Date.now() }), [])
+  const board: BoardActions = { host, version, onChanged, toast: showToast }
   useEffect(() => onUpdateReady(() => setUpdateReady(true)), [onUpdateReady])
 
   const enterHome = useCallback(
@@ -84,7 +123,9 @@ export function App({ worker, onUpdateReady }: { worker: Worker; onUpdateReady: 
       <header className="top">
         <img src="./icons/icon-192.png" alt="" className="logo" />
         <h1>Forge Desk</h1>
-        {phase.kind === 'home' && status && <SyncLoop host={host} status={status} onStatus={setStatus} />}
+        {phase.kind === 'home' && status && (
+          <SyncLoop host={host} status={status} onStatus={setStatus} changes={changes} onPulled={bumpVersion} />
+        )}
       </header>
       {updateReady && (
         <div className="banner">
@@ -129,9 +170,45 @@ export function App({ worker, onUpdateReady }: { worker: Worker; onUpdateReady: 
             }
           />
         )}
-        {phase.kind === 'home' && status && <Home email={phase.email} status={status} onSignOut={signOut} />}
+        {phase.kind === 'home' && status && tab === 'today' && <TodayScreen {...board} />}
+        {phase.kind === 'home' && status && tab === 'tasks' && <TreeScreen {...board} onAddUnder={(parentId) => setAdding({ parentId })} />}
+        {phase.kind === 'home' && status && tab === 'phone' && <Home email={phase.email} status={status} onSignOut={signOut} />}
       </main>
-      <footer className="muted small">v{__APP_VERSION__}</footer>
+      {phase.kind === 'home' && (
+        <>
+          {adding && <QuickAdd {...board} parentId={adding.parentId} onClose={() => setAdding(null)} />}
+          {toast && (
+            <div className="toast" role="status">
+              <span>{toast.text}</span>
+              {toast.undo && (
+                <button
+                  className="small"
+                  onClick={() => {
+                    const undo = toast.undo!
+                    setToast(null)
+                    undo()
+                  }}
+                >
+                  Undo
+                </button>
+              )}
+            </div>
+          )}
+          {!adding && (
+            <button className="fab" onClick={() => setAdding({ parentId: null })} aria-label="Quick add">
+              +
+            </button>
+          )}
+          <nav className="tabs">
+            {(['today', 'tasks', 'phone'] as const).map((t) => (
+              <button key={t} className={tab === t ? 'on' : ''} onClick={() => chooseTab(t)} aria-current={tab === t ? 'page' : undefined}>
+                {t === 'today' ? 'Today' : t === 'tasks' ? 'Tasks' : 'Phone'}
+              </button>
+            ))}
+          </nav>
+        </>
+      )}
+      {phase.kind !== 'home' && <footer className="muted small">v{__APP_VERSION__}</footer>}
     </div>
   )
 }
@@ -251,7 +328,7 @@ function Home({ email, status, onSignOut }: { email: string; status: PhoneStatus
         <dd>{email}</dd>
       </dl>
       {status.lastError && <p className="error">{status.lastError}</p>}
-      <p className="muted small">The Today list, the task tree and quick add arrive in the next update.</p>
+      <p className="muted small">Everything works offline: changes wait here and go out with the next sync. Forge Desk v{__APP_VERSION__}</p>
       <button className="danger" onClick={onSignOut}>
         Sign out and remove from this phone
       </button>
@@ -260,7 +337,21 @@ function Home({ email, status, onSignOut }: { email: string; status: PhoneStatus
 }
 
 /** Runs the sync timer (sync-loop.ts) and shows the status chip + Sync now. */
-function SyncLoop({ host, status, onStatus }: { host: HostClient; status: PhoneStatus; onStatus: (s: PhoneStatus) => void }): React.JSX.Element {
+function SyncLoop({
+  host,
+  status,
+  onStatus,
+  changes,
+  onPulled
+}: {
+  host: HostClient
+  status: PhoneStatus
+  onStatus: (s: PhoneStatus) => void
+  /** Bumped by every local write */
+  changes: number
+  /** A run brought changes in: the screens reload */
+  onPulled: () => void
+}): React.JSX.Element {
   const [loop, dispatch] = useReducer(syncLoopReduce, undefined, () => ({
     ...syncLoopReduce(initialSyncLoop(), { type: 'signed-in' }),
     online: navigator.onLine,
@@ -281,16 +372,20 @@ function SyncLoop({ host, status, onStatus }: { host: HostClient; status: PhoneS
     }
   }, [])
   useEffect(() => {
+    if (changes > 0) dispatch({ type: 'changed', now: Date.now() })
+  }, [changes])
+  useEffect(() => {
     if (!syncDue(loop, Date.now())) return
     dispatch({ type: 'started' })
     host
       .call<PhoneSyncResult>('sync')
       .then((r) => {
         onStatus(r.status)
+        if (r.result.status === 'ok' && r.result.pulled > 0) onPulled()
         dispatch({ type: 'finished', now: Date.now(), ok: r.result.status === 'ok' || r.result.status === 'skipped', pending: r.status.pending })
       })
       .catch(() => dispatch({ type: 'finished', now: Date.now(), ok: false, pending: status.pending }))
-  }, [loop, host, onStatus, status.pending])
+  }, [loop, host, onStatus, onPulled, status.pending])
   const chip = syncChip({ online: loop.online, running: loop.running, pending: status.pending, conflicts: status.conflicts, lastPullAt: status.lastPullAt, lastError: status.lastError })
   return (
     <div className="sync">

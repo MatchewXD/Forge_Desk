@@ -412,6 +412,10 @@ Each task: own branch, tests in the repo's style, no network in tests, verificat
    the worker. Sign-in asks for the TOTP code when the account has one. Signing in with a different
    account wipes the phone's copy first.
 8. **Mobile: Today, tree, quick add, complete/reopen.**
+   *As built (Forge #306):* `DbHost` methods `today` / `tree` / `quickAdd` / `complete` / `reopen` over
+   the shared `TaskRepository` in the worker (made phone-safe: no Node imports on its path); screens in
+   `src/mobile/app/Board.tsx` (bottom tabs Today / Tasks / Phone, a + button for quick add, Undo after
+   completing). Quick add sets title, parent and due date only; everything else waits for 9/11.
 9. **Mobile: item detail, notes, timer.**
 10. **Deploy config.** `vercel.json` (SPA fallback, cache headers for the service worker, CSP allowing
     only the Supabase project URL), README section; Matt connects Vercel (section 14).

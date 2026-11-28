@@ -218,3 +218,371 @@ button.small {
   color: var(--danger);
   margin: 0;
 }
+
+/* ---------- Board screens (Forge #306): Today, tree, quick add. Touch targets >= 44 px. ---------- */
+select {
+  font: inherit;
+  color: var(--text);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px 12px;
+  min-height: 48px;
+  width: 100%;
+}
+
+.app:has(.tabs) main {
+  padding-bottom: calc(150px + env(safe-area-inset-bottom));
+}
+
+.screen {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.screen-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.screen-head h2 {
+  margin: 0;
+  font-size: 22px;
+}
+
+section h3 {
+  margin: 0 0 8px;
+  font-size: 14px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-2);
+}
+section h3.overdue {
+  color: var(--danger);
+}
+section h3.today {
+  color: var(--accent);
+}
+.count {
+  color: var(--muted);
+  font-weight: normal;
+}
+.day {
+  color: var(--muted);
+  font-size: 13px;
+  margin: 10px 0 4px;
+}
+
+.empty {
+  color: var(--muted);
+  text-align: center;
+  padding: 32px 8px;
+}
+
+.list,
+.tree {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.item {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 8px 12px 8px 8px;
+  min-height: 56px;
+}
+
+.item-body {
+  flex: 1;
+  min-width: 0;
+}
+
+.item-title {
+  overflow-wrap: anywhere;
+}
+
+.done .item-title,
+.done .node-title {
+  color: var(--muted);
+  text-decoration: line-through;
+}
+
+.item-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  font-size: 12px;
+  color: var(--muted);
+  margin-top: 2px;
+}
+
+.path {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+}
+
+.tag {
+  color: var(--text-2);
+}
+
+.prio {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  margin-right: 6px;
+  vertical-align: middle;
+  background: var(--warning);
+}
+.prio.urgent {
+  background: var(--danger);
+}
+
+.due {
+  font-size: 12px;
+  white-space: nowrap;
+  color: var(--text-2);
+}
+.due.overdue {
+  color: var(--danger);
+}
+.due.today {
+  color: var(--accent);
+}
+.due.soon {
+  color: var(--info);
+}
+
+.check {
+  flex: none;
+  width: 44px;
+  height: 44px;
+  min-height: 44px;
+  padding: 0;
+  border-radius: 50%;
+  border: 2px solid var(--muted);
+  background: transparent;
+  color: #0f1115;
+  font-weight: 700;
+  font-size: 20px;
+}
+.check.on {
+  background: var(--success);
+  border-color: var(--success);
+}
+.check-spacer {
+  flex: none;
+  width: 0;
+}
+
+.goal {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.goal.met {
+  border-color: rgba(63, 191, 127, 0.5);
+}
+.goal-head {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  font-weight: 600;
+}
+.goal .item {
+  background: var(--surface-2);
+}
+
+.bar {
+  display: block;
+  height: 6px;
+  border-radius: 3px;
+  background: var(--surface-2);
+  overflow: hidden;
+}
+.bar > span {
+  display: block;
+  height: 100%;
+  background: var(--success);
+}
+.bar.thin {
+  height: 3px;
+  margin-top: 6px;
+}
+
+.node {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 52px;
+  border-bottom: 1px solid var(--border);
+}
+.node.context {
+  opacity: 0.55;
+}
+.node.lvl-vision .node-title {
+  font-weight: 700;
+}
+.node.lvl-project .node-title {
+  font-weight: 600;
+}
+.twisty {
+  flex: none;
+  width: 32px;
+  min-height: 44px;
+  padding: 0;
+  border: none;
+  background: none;
+  color: var(--text-2);
+}
+.twisty:disabled {
+  opacity: 1;
+}
+.node-body {
+  flex: 1;
+  min-width: 0;
+  text-align: left;
+  border: none;
+  background: none;
+  padding: 6px 0;
+  display: flex;
+  flex-direction: column;
+}
+.node-title {
+  overflow-wrap: anywhere;
+}
+.add-under {
+  flex: none;
+  width: 44px;
+  padding: 0;
+  font-size: 22px;
+  color: var(--text-2);
+  background: none;
+  border: none;
+}
+
+.switch {
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  min-height: 44px;
+}
+.switch input {
+  min-height: 0;
+  width: 20px;
+  height: 20px;
+}
+
+.tabs {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  display: flex;
+  background: var(--surface);
+  border-top: 1px solid var(--border);
+  padding-bottom: env(safe-area-inset-bottom);
+  z-index: 2;
+}
+.tabs button {
+  flex: 1;
+  min-height: 56px;
+  border: none;
+  border-radius: 0;
+  background: none;
+  color: var(--text-2);
+}
+.tabs button.on {
+  color: var(--accent);
+  box-shadow: inset 0 2px 0 var(--accent);
+}
+
+.fab {
+  position: fixed;
+  right: 16px;
+  bottom: calc(72px + env(safe-area-inset-bottom));
+  width: 60px;
+  height: 60px;
+  border-radius: 50%;
+  background: var(--accent);
+  border: none;
+  color: #1a0f05;
+  font-size: 32px;
+  line-height: 1;
+  z-index: 3;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.45);
+}
+
+.toast {
+  position: fixed;
+  left: 16px;
+  right: 90px;
+  bottom: calc(76px + env(safe-area-inset-bottom));
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 8px 8px 8px 14px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  z-index: 3;
+}
+
+.sheet-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.55);
+  display: flex;
+  align-items: flex-end;
+  z-index: 4;
+}
+.sheet {
+  width: 100%;
+  background: var(--surface);
+  border-top: 1px solid var(--border);
+  border-radius: 16px 16px 0 0;
+  padding: 16px 16px calc(16px + env(safe-area-inset-bottom));
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.choices {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 6px;
+}
+.choices button {
+  padding: 8px 4px;
+  font-size: 14px;
+}
+.choices button.on {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+.row {
+  display: flex;
+  gap: 8px;
+}
+.grow {
+  flex: 1;
+}
