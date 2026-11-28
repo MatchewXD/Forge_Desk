@@ -20,6 +20,7 @@ import type { EmailList } from '../email/model.ts'
 import { formatCents, type MoneyCheck } from '../money/model.ts'
 import type { ActivityKind, WebsiteTaskboard } from '../website/model.ts'
 import type { AutoMergeEntry } from '../review/policy.ts'
+import type { AiNewsCard } from '../db/ai-news-model.ts'
 import { BRIEF_MAX_LINES, type BriefCard, type BriefLine } from './model.ts'
 
 export interface BriefContext {
@@ -50,6 +51,8 @@ export interface BriefContext {
   health?: HealthToday | null
   /** Today's auto-merge runs (Forge #207), newest first */
   autoMerges?: AutoMergeEntry[] | null
+  /** AI News (Forge #326): the top new cards, newest first */
+  aiNews?: AiNewsCard[] | null
 }
 
 export interface BriefCardProvider {
@@ -423,6 +426,25 @@ export const healthCard: BriefCardProvider = {
 }
 
 /** Every card, in page order. */
+/** AI News (Forge #326): the top 3 new story cards, each with its "why it matters" line. */
+export const aiNewsCard: BriefCardProvider = {
+  id: 'ai-news',
+  title: 'AI News',
+  build(ctx) {
+    const cards = ctx.aiNews
+    if (!cards?.length) return null
+    return body(
+      'news',
+      `${cards.length} new stor${cards.length === 1 ? 'y' : 'ies'}`,
+      cards.map((c) => ({
+        text: c.title,
+        detail: c.whyItMatters ?? `${c.sources.length} source${c.sources.length === 1 ? '' : 's'}: ${c.sources[0]?.outlet ?? ''}`,
+        url: c.sources[0]?.url
+      }))
+    )
+  }
+}
+
 export const BRIEF_CARDS: BriefCardProvider[] = [
   mergedTodayCard,
   claudeCodeCard,
@@ -431,6 +453,7 @@ export const BRIEF_CARDS: BriefCardProvider[] = [
   calendarCard,
   emailCard,
   watchCard,
+  aiNewsCard,
   websiteCard,
   moneyCard,
   countdownCard,

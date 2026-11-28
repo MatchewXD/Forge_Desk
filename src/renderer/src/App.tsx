@@ -28,6 +28,7 @@ import { MapView } from './views/MapView'
 import { NowView } from './views/NowView'
 import { HealthView } from './views/HealthView'
 import { UpdateBanner } from './components/UpdateBanner'
+import { AiNewsView } from './views/AiNewsView'
 import { ErrorBoundary, TestCrash } from './components/ErrorBoundary'
 import { DayJobPrompt } from './components/DayJob'
 import { ancestorIds, countCompleted, indexTree, loadPref, savePref } from './lib'
@@ -238,6 +239,8 @@ export default function App(): React.JSX.Element {
             <TimeView onOpenTask={openTask} />
           ) : view === 'videos' ? (
             <VideoStatsView onOpenTask={openTask} />
+          ) : view === 'news' ? (
+            <AiNewsView />
           ) : view === 'health' ? (
             <HealthView onOpenTask={openTask} />
           ) : (

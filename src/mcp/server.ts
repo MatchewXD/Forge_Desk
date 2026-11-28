@@ -38,6 +38,7 @@ import {
   nowSummaryText,
   WatchRepository,
   HotTopicRepository,
+  AiNewsRepository,
   WATCH_CHANNEL_MODES,
   WATCH_BACKFILL_MAX_HOURS,
   WindowsCredentialStore,
@@ -80,6 +81,8 @@ const website = new WebsiteTaskboardService()
 const watch = new WatchRepository(db)
 // Hot topics (Forge #200): read-only here; the app detects and researches them.
 const hotTopics = new HotTopicRepository(db, watch)
+// AI News (Forge #326): read-only here; the app fetches the feeds and writes the cards.
+const aiNews = new AiNewsRepository(db, watch)
 // Watch List channels added from chat are resolved the same way the app does (resolveChannel in
 // watch-feed.ts, global fetch). FORGE_DESK_YOUTUBE_ORIGIN (tests only) sends those requests to a
 // local fake YouTube instead.
@@ -143,6 +146,7 @@ const brief = new BriefService(db, {
   ideas,
   dayJob,
   hotTopics: { listHot: (now: Date) => hotTopics.listHot(now) },
+  aiNews,
   health,
   autoMerges: { onDay: (day: string) => autoMerge.onDay(day) }
 })
@@ -839,6 +843,52 @@ server.registerTool(
     run(() => {
       const topics = hotTopics.listHot(new Date(), { includeHidden: a.include_hidden === true })
       return { topics, stats: hotTopics.getStats() }
+    })
+)
+
+server.registerTool(
+  'get_ai_news',
+  {
+    title: "What's new in AI",
+    description:
+      "\"What's new in AI?\" The AI News page's story cards (Forge #326): the app reads AI news feeds (The Verge, " +
+      'TechCrunch, Ars Technica, MIT Technology Review, OpenAI, Google DeepMind, Hugging Face, …) each morning, groups ' +
+      'articles about the same story into one card and writes it with Claude: title, a 3-5 sentence neutral summary in its ' +
+      'own words, why it matters (angles for a small game studio / AI coding agents / generation tools), tags, date and the ' +
+      'source links. summary null = headlines only (no API key, or the monthly cap was reached: see paused). New cards ' +
+      'first; `include_saved` adds the Saved list, `include_archived` the ones Matt marked "Got it" or muted. Read-only.',
+    inputSchema: {
+      limit: z.number().int().min(1).max(60).optional().describe('Most new cards to return (default 20)'),
+      include_saved: z.boolean().optional(),
+      include_archived: z.boolean().optional()
+    },
+    annotations: { readOnlyHint: true }
+  },
+  (a) =>
+    run(() => {
+      const o = aiNews.overview()
+      const slim = (c: (typeof o.cards)[number]) => ({
+        id: c.id,
+        title: c.title,
+        summary: c.summary,
+        whyItMatters: c.whyItMatters,
+        tags: c.tags,
+        date: c.date,
+        status: c.status,
+        saved: c.saved,
+        sources: c.sources.map((s) => ({ outlet: s.outlet, title: s.title, url: s.url, publishedAt: s.publishedAt }))
+      })
+      const archived = a.include_archived
+        ? (db.prepare("SELECT id FROM ai_news_topics WHERE status != 'active' ORDER BY last_item_at DESC LIMIT 30").all() as { id: number }[]).map((r) => slim(aiNews.getCard(r.id)))
+        : undefined
+      return {
+        cards: o.cards.slice(0, a.limit ?? 20).map(slim),
+        saved: a.include_saved ? o.saved.map(slim) : undefined,
+        archived,
+        lastRunAt: o.lastRunAt,
+        paused: o.paused,
+        feeds: o.feeds.map((f) => ({ title: f.title, url: f.url, lastCheckedAt: f.lastCheckedAt, lastError: f.lastError }))
+      }
     })
 )
 

@@ -70,6 +70,8 @@ import {
   WatchSummarizer,
   HotTopicRepository,
   HotTopicsRunner,
+  AiNewsRepository,
+  AiNewsRunner,
   WindowsCredentialStore,
   findYtDlp,
   WATCH_CHECK_INTERVAL_MINUTES,
@@ -195,6 +197,9 @@ let lastUpdate: UpdateStatus | null = null
 let summarizer: WatchSummarizer
 let hotTopics: HotTopicRepository
 let hotRunner: HotTopicsRunner
+/** AI News (Forge #326): AI news feeds grouped into story cards, refreshed each morning */
+let aiNews: AiNewsRepository
+let aiNewsRunner: AiNewsRunner
 // The Anthropic API key lives in Windows Credential Manager; it's read once and kept only in this
 // process's memory (undefined = not read yet). It never goes to the renderer, the DB or a log.
 let keyStore: ApiKeyStore
@@ -537,6 +542,26 @@ function schedulePhoneAlerts(): void {
   }
   setTimeout(() => void tick(), 20_000)
   setInterval(() => void tick(), 30_000)
+}
+
+// ---- AI News (Forge #326): refresh once each morning (checked every 15 min) and on Refresh now ----
+async function refreshAiNews(): Promise<void> {
+  try {
+    await aiNewsRunner.run()
+  } catch (err) {
+    console.error('[ai-news] refresh failed:', err instanceof Error ? err.message : err)
+  } finally {
+    mainWindow?.webContents.send(CHANNELS.aiNewsChanged)
+    mainWindow?.webContents.send(CHANNELS.dbChanged)
+  }
+}
+
+function scheduleAiNews(): void {
+  const tick = (): void => {
+    if (aiNews.dailyDue(new Date())) void refreshAiNews()
+  }
+  setTimeout(tick, 15_000)
+  setInterval(tick, 15 * 60_000)
 }
 
 function scheduleHealthReminders(): void {
@@ -1096,6 +1121,24 @@ function registerIpc(dbPath: string): void {
     runHotTopics()
     return changed(t)
   })
+  // AI News (Forge #326)
+  const newsChanged = <T>(out: T): T => {
+    mainWindow?.webContents.send(CHANNELS.aiNewsChanged)
+    mainWindow?.webContents.send(CHANNELS.dbChanged)
+    return out
+  }
+  handle(CHANNELS.aiNewsGet, () => aiNews.overview())
+  handle(CHANNELS.aiNewsRefresh, async () => {
+    await refreshAiNews()
+    return aiNews.overview()
+  })
+  handle(CHANNELS.aiNewsGotIt, (id: number) => newsChanged(aiNews.gotIt(id)))
+  handle(CHANNELS.aiNewsMute, (id: number) => newsChanged(aiNews.mute(id)))
+  handle(CHANNELS.aiNewsRestore, (id: number) => newsChanged(aiNews.restore(id)))
+  handle(CHANNELS.aiNewsSetSaved, (id: number, saved: boolean) => newsChanged(aiNews.setSaved(id, saved)))
+  handle(CHANNELS.aiNewsAddToIdeas, (id: number) => newsChanged(aiNews.addToIdeas(id, ideas)))
+  handle(CHANNELS.aiNewsAddFeed, (url: string, title?: string) => newsChanged(aiNews.addFeed(url, title ?? '')))
+  handle(CHANNELS.aiNewsRemoveFeed, (id: number) => newsChanged(aiNews.removeFeed(id)))
   handle(CHANNELS.retryHotTopicResearch, (id: number) => {
     const t = hotTopics.retryResearch(id)
     runHotTopics()
@@ -1499,6 +1542,7 @@ app.whenReady().then(() => {
     ideas,
     dayJob,
     hotTopics: { listHot: (now: Date) => hotTopics.listHot(now) },
+    aiNews: { top: (n?: number) => aiNews.top(n) },
     health,
     autoMerges: { onDay: (day: string) => autoMerge.onDay(day) }
   })
@@ -1515,6 +1559,15 @@ app.whenReady().then(() => {
     onProgress: pushSummarizer
   })
   hotTopics = new HotTopicRepository(db, watch)
+  aiNews = new AiNewsRepository(db, watch)
+  aiNewsRunner = new AiNewsRunner({
+    repo: aiNews,
+    watch,
+    getClient: async () => {
+      const key = await loadApiKey()
+      return key ? new AnthropicSummaryClient(key) : null
+    }
+  })
   hotRunner = new HotTopicsRunner({
     topics: hotTopics,
     watch,
@@ -1545,6 +1598,7 @@ app.whenReady().then(() => {
     scheduleVideoRefresh()
     scheduleDayJob()
     scheduleHealthReminders()
+    scheduleAiNews()
     scheduleDailyBackups(dbPath)
     schedulePhoneAlerts()
     scheduleMergeQueue()
