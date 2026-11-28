@@ -1265,7 +1265,9 @@ export function normalizeRepoPath(p: string): string {
   if (msys) s = `${msys[1]}:/${s.slice(3)}`
   s = s.replace(/\/+$/, '')
   if (/^[a-zA-Z]:$/.test(s)) s += '/'
-  return process.platform === 'win32' || /^[a-zA-Z]:/.test(s) ? s.toLowerCase() : s
+  // globalThis.process: TaskRepository also runs on the phone (no Node), where Windows rules don't apply.
+  const platform = (globalThis as { process?: { platform?: string } }).process?.platform
+  return platform === 'win32' || /^[a-zA-Z]:/.test(s) ? s.toLowerCase() : s
 }
 
 function validateFields(f: {

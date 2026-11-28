@@ -3,7 +3,7 @@
 // Android Chrome). The OO1 API is synchronous here, which is what the shared repositories and the
 // sync engine need. Everything else lives in DbHost (host.ts), which the tests run under Node.
 import sqlite3InitModule, { type SAHPoolUtil, type Sqlite3Static } from '@sqlite.org/sqlite-wasm'
-import { DbHost } from './host.ts'
+import { DbHost, hostMethods } from './host.ts'
 import { serveHost, type PortLike } from './protocol.ts'
 import { wrapWasmDb, WASM_PRAGMAS } from './wasm-db.ts'
 
@@ -29,7 +29,7 @@ const init = () =>
     }
   })())
 
-const host = new DbHost({
+const host: DbHost = new DbHost({
   open: async () => {
     const { sqlite3, pool } = await init()
     const db = wrapWasmDb(sqlite3, new pool.OpfsSAHPoolDb(DB_FILE))
@@ -40,11 +40,5 @@ const host = new DbHost({
     const { pool } = await init()
     await pool.wipeFiles()
   },
-  server: serveHost(scope, {
-    open: () => host.open(),
-    status: () => host.status(),
-    signedIn: (userId: string) => host.signedIn(userId),
-    sync: () => host.sync(),
-    wipe: () => host.wipe()
-  })
+  server: serveHost(scope, hostMethods(() => host))
 })
