@@ -9,7 +9,9 @@
     "dev": "electron-vite dev",
     "build": "electron-vite build",
     "preview": "electron-vite preview",
-    "typecheck": "tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.web.json",
+    "dev:mobile": "vite --config vite.mobile.config.mts",
+    "build:mobile": "vite build --config vite.mobile.config.mts",
+    "typecheck": "tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.web.json && tsc --noEmit -p tsconfig.mobile.json",
     "test:db": "node scripts/db-smoke.ts && node scripts/backup-smoke.ts",
     "test:assets": "node scripts/assets-smoke.ts",
     "test:watch": "node scripts/watch-smoke.ts && node scripts/watch-summary-smoke.ts && node scripts/watch-transcript-smoke.ts && node scripts/watch-topics-smoke.ts",
@@ -40,7 +42,8 @@
     "install:shortcuts": "powershell -NoProfile -ExecutionPolicy Bypass -File tools/shortcuts/install-shortcuts.ps1",
     "test:sync": "node scripts/sync-smoke.ts && node scripts/sync-engine-smoke.ts && node scripts/sync-settings-smoke.ts",
     "test:supabase": "node scripts/supabase-smoke.ts",
-    "backup:server": "node scripts/server-backup.ts"
+    "backup:server": "node scripts/server-backup.ts",
+    "test:mobile": "node scripts/mobile-smoke.ts"
   },
   "devDependencies": {
     "@electric-sql/pglite": "0.5.16",
@@ -57,6 +60,8 @@
   "dependencies": {
     "@anthropic-ai/sdk": "^1.11.0",
     "@modelcontextprotocol/sdk": "^1.32.2",
+    "@sqlite.org/sqlite-wasm": "3.54.1-build1",
+    "@supabase/supabase-js": "2.119.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "zod": "^4.6.7"
