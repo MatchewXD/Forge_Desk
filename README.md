@@ -102,3 +102,69 @@ Forge Desk is found by its Start-menu AppID (`com.forgedesk.app`), then by name,
 5. In Forge Desk: **Watch List › Watch later › YouTube playlist**, paste both and press **Save** (they're kept in Windows Credential Manager only), then **Connect YouTube**. Your browser opens Google's sign-in: pick your account and allow access (Google warns that the app isn't verified, because it's your own test app: choose *Continue*). Forge Desk picks your "Up Next" playlist; **Choose playlist…** changes it.
 
 If adding to YouTube fails (offline, quota, signed out), the video is still saved in Forge Desk and the item says "Not added to YouTube: <reason>" with **Retry**. **Disconnect** forgets the sign-in; nothing changes on YouTube. In "Testing" mode Google may ask you to connect again about once a week.
+
+## Phone app: one-time Supabase + Vercel setup
+
+The phone app (`src/mobile`) is a website you install on your phone. It keeps its own copy of the board and syncs it with the PC through a Supabase project of your own. Vercel hosts the website for free. Nothing here is automatic: every step needs you, because it's your accounts. About 30 minutes. Do it in this order.
+
+### 1. Supabase: create the project
+
+1. Go to https://supabase.com/dashboard and sign in (or sign up).
+2. Check how many projects you already have. The free plan allows **2 active free projects**. If both are taken (for example by the togetherforge.net projects), make a **new organization** or a **separate Supabase account** for Forge Desk. **Never use the togetherforge.net projects for Forge Desk.**
+3. Press **New project**. Name: `forge-desk`. Database password: press **Generate a password** and save it in your password manager. Region: **West US** (the one nearest you). Plan: **Free**. Press **Create new project** and wait until it says it's ready (a minute or two).
+
+### 2. Supabase: sign-in for you only
+
+1. Left sidebar: **Authentication › Sign In / Providers**. Make sure **Email** is enabled. Turn **Allow new users to sign up** **off** and press **Save** (so nobody else can make an account).
+2. **Authentication › Users › Add user › Create new user.** Enter your email and a strong password (save it in your password manager), tick **Auto Confirm User**, press **Create user**.
+
+### 3. Supabase: copy two values (and only these two)
+
+1. Left sidebar: **Project Settings** (gear icon) **› Data API**: copy the **Project URL** (looks like `https://abcdefghijkl.supabase.co`).
+2. **Project Settings › API Keys**: copy the **Publishable key** (starts with `sb_publishable_`). If you only see the older keys, use the one labelled **anon public**.
+3. **Never copy the secret key** (`sb_secret_…`) or the **service_role** key anywhere. Forge Desk refuses them, but don't paste them into Vercel, chat or a file.
+
+### 4. Supabase: create the tables (Supabase CLI)
+
+1. Install the Supabase CLI: in a terminal, `npm install -g supabase` (or `scoop install supabase`). Check with `supabase --version`.
+2. `supabase login` (a browser window opens; allow it).
+3. In the repo folder (`E:\Coding\Forge_Desk`): `supabase link --project-ref <ref>`. The ref is the `abcdefghijkl` part of the Project URL. It asks for the database password from step 1.
+4. `supabase db push`. It lists the files in `supabase/migrations` and asks to apply them: answer yes.
+5. Later: whenever Forge Desk says the server needs updating ("run supabase db push"), run step 4 again in the repo folder.
+
+### 5. Forge Desk on the PC
+
+1. Open Forge Desk › **Settings › Sync (phone app)**. Paste the Project URL and the publishable key, press **Save**.
+2. Sign in with the email and password from step 2.
+3. Press **Review the first upload…**, read the list and the warning (task descriptions, notes and idea text are uploaded as they are; money, email, Watch List, assets, repo paths and secrets stay on the PC), then **Upload N rows and start syncing**.
+
+### 6. Vercel: host the phone app
+
+1. Go to https://vercel.com/signup and sign up with **Continue with GitHub** (the free **Hobby** plan; fine for a personal tool).
+2. On the dashboard press **Add New… › Project**. Under **Import Git Repository** find **Forge_Desk** and press **Import**. (If it isn't listed, press **Adjust GitHub App Permissions** and give Vercel access to the Forge_Desk repository.)
+3. On the **Configure Project** page:
+   - **Project Name:** `forge-desk` (this becomes the address, e.g. `forge-desk.vercel.app`; if it's taken Vercel adds a few letters).
+   - **Framework Preset:** **Other**. **Root Directory:** leave it as `./`.
+   - **Build and Output Settings:** leave them alone. The repo's `vercel.json` already sets them (install `ELECTRON_SKIP_BINARY_DOWNLOAD=1 npm ci`, build `npm run build:mobile`, output `dist-mobile`).
+   - **Environment Variables:** add two:
+     - Key `VITE_SUPABASE_URL`, value: the Project URL from step 3.
+     - Key `VITE_SUPABASE_PUBLISHABLE_KEY`, value: the publishable key from step 3.
+4. Press **Deploy** and wait for "Congratulations!" (a few minutes). Copy the address it shows (e.g. `https://forge-desk.vercel.app`).
+5. From now on every push to `main` on GitHub builds and publishes the phone app again by itself. Nothing in Forge Desk pushes; that stays your call.
+
+### 7. Supabase: tell it the app's address
+
+1. Back in Supabase: **Authentication › URL Configuration**. Set **Site URL** to the Vercel address from step 6 (e.g. `https://forge-desk.vercel.app`) and press **Save**.
+
+### 8. Phone
+
+1. On your Android phone open the Vercel address in **Chrome**.
+2. Sign in with the email and password from step 2.
+3. Chrome menu (⋮) › **Add to Home screen › Install** (or **Install app**). Open Forge Desk from the home screen from now on. It works offline and syncs when it's open and online.
+
+### What the hosting config does (`vercel.json`)
+
+- **Single-page app:** any address that isn't a real file opens the app; a missing script or icon gives a plain 404 instead.
+- **Caching:** `sw.js` (the offline service worker), the page and the manifest are always re-checked, so a new build reaches the phone on its next open ("A new version is ready · Reload"). The hashed files in `assets/` are cached for a year (their names change with every build).
+- **Content-Security-Policy:** the app may load only its own files and talk only to Supabase. The header in `vercel.json` allows Supabase projects in general (`https://*.supabase.co`, because `vercel.json` can't read your settings), and the build adds a second policy inside the page that allows **only** the project in `VITE_SUPABASE_URL`; the browser applies both. `'wasm-unsafe-eval'` is there because the phone's SQLite database is WebAssembly. No inline scripts, no other websites, the app can't be framed.
+- `vercel.json` is generated from `src/mobile/deploy.ts`; `npm run test:mobile` fails if they differ. Try the same headers locally: `npm run build:mobile`, then `npx vite preview --config vite.mobile.config.mts` (http://localhost:4174).

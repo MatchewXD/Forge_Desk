@@ -2,9 +2,10 @@
 // dist-mobile/ (static files; deployed by task 10). `npm run dev:mobile` serves it on localhost only.
 import { readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs'
 import { join, relative, resolve } from 'node:path'
-import { defineConfig, type Plugin } from 'vite'
+import { defineConfig, loadEnv, type Plugin } from 'vite'
 import react from '@vitejs/plugin-react'
 import { serviceWorkerSource, webManifest } from './src/mobile/pwa.ts'
+import { SUPABASE_ANY, contentSecurityPolicy, metaContentSecurityPolicy, supabaseOrigin, vercelHeaders } from './src/mobile/deploy.ts'
 
 const pkg = JSON.parse(readFileSync(resolve('package.json'), 'utf8')) as { version: string }
 const outDir = resolve('dist-mobile')
@@ -46,17 +47,43 @@ function pwa(): Plugin {
   }
 }
 
-export default defineConfig({
-  root: resolve('src/mobile'),
-  base: './',
-  publicDir: resolve('src/mobile/public'),
-  envDir: resolve('.'),
-  define: { __APP_VERSION__: JSON.stringify(pkg.version) },
-  plugins: [react(), pwa()],
-  // sqlite-wasm finds its .wasm file next to its module; pre-bundling would move it.
-  optimizeDeps: { exclude: ['@sqlite.org/sqlite-wasm'] },
-  worker: { format: 'es' },
-  server: { host: 'localhost', port: 5174, strictPort: false },
-  preview: { host: 'localhost', port: 4174 },
-  build: { outDir, emptyOutDir: true, target: 'es2022', sourcemap: false }
+/**
+ * Forge #308: a production build with VITE_SUPABASE_URL set (the Vercel build) gets a CSP <meta> tag
+ * allowing only that Supabase project, on top of vercel.json's header (src/mobile/deploy.ts).
+ */
+function csp(supabaseUrl: string | undefined): Plugin {
+  return {
+    name: 'forge-desk-csp',
+    apply: 'build',
+    transformIndexHtml() {
+      const content = metaContentSecurityPolicy(supabaseUrl)
+      if (!content) return []
+      return [{ tag: 'meta', attrs: { 'http-equiv': 'Content-Security-Policy', content }, injectTo: 'head-prepend' }]
+    }
+  }
+}
+
+/** `vite preview` sends the same headers as Vercel, so the CSP can be tried on localhost. */
+function previewHeaders(supabaseUrl: string | undefined): Record<string, string> {
+  const all = Object.fromEntries(vercelHeaders()[0].headers.map((h) => [h.key, h.value]))
+  all['Content-Security-Policy'] = contentSecurityPolicy(supabaseOrigin(supabaseUrl) ?? SUPABASE_ANY)
+  return all
+}
+
+export default defineConfig(({ mode }) => {
+  const env = loadEnv(mode, resolve('.'), 'VITE_')
+  return {
+    root: resolve('src/mobile'),
+    base: './',
+    publicDir: resolve('src/mobile/public'),
+    envDir: resolve('.'),
+    define: { __APP_VERSION__: JSON.stringify(pkg.version) },
+    plugins: [react(), pwa(), csp(env.VITE_SUPABASE_URL)],
+    // sqlite-wasm finds its .wasm file next to its module; pre-bundling would move it.
+    optimizeDeps: { exclude: ['@sqlite.org/sqlite-wasm'] },
+    worker: { format: 'es' },
+    server: { host: 'localhost', port: 5174, strictPort: false },
+    preview: { host: 'localhost', port: 4174, headers: previewHeaders(env.VITE_SUPABASE_URL) },
+    build: { outDir, emptyOutDir: true, target: 'es2022', sourcemap: false }
+  }
 })

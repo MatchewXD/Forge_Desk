@@ -45,6 +45,7 @@ import { FOREGROUND_MIN_GAP_MS, initialSyncLoop, syncChip, syncDue, syncLoopRedu
 import { resolveConfig } from '../src/mobile/app/config.ts'
 import { friendly } from '../src/mobile/app/session.ts'
 import { ICONS, THEME, precacheList, serviceWorkerSource, webManifest } from '../src/mobile/pwa.ts'
+import { IMMUTABLE, NO_CACHE, SPA_REWRITE, SUPABASE_ANY, contentSecurityPolicy, metaContentSecurityPolicy, supabaseOrigin, vercelConfig } from '../src/mobile/deploy.ts'
 import { SYNC_DEBOUNCE_MS, SYNC_INTERVAL_MS, SYNC_RETRY_MS } from '../src/shared/sync/model.ts'
 import { createFakeSupabase } from './supabase-pglite.ts'
 
@@ -694,6 +695,55 @@ try {
     const res = (await wait('fetch', req(`${SCOPE}assets/late.js`))) as { body: string }
     assert.equal(res.body, `net ${SCOPE}assets/late.js`)
     assert.ok(cache.has(`${SCOPE}assets/late.js`), 'a missed asset is cached for next time')
+  })
+
+  await test('deploy: vercel.json (SPA fallback, cache headers, CSP for one Supabase project)', () => {
+    const file = JSON.parse(readFileSync(resolve(import.meta.dirname, '../vercel.json'), 'utf8')) as Record<string, unknown>
+    assert.deepEqual(file, vercelConfig(), 'vercel.json matches src/mobile/deploy.ts (regenerate it from vercelConfig())')
+    const pkg = JSON.parse(readFileSync(resolve(import.meta.dirname, '../package.json'), 'utf8')) as { scripts: Record<string, string> }
+    assert.equal(file.buildCommand, 'npm run build:mobile')
+    assert.ok(pkg.scripts['build:mobile'], 'the build command exists')
+    assert.equal(file.outputDirectory, 'dist-mobile')
+    assert.match(String(file.installCommand), /ELECTRON_SKIP_BINARY_DOWNLOAD=1/, 'Vercel never downloads Electron')
+
+    // SPA fallback: deep links get the app, build files never do (a missing script is a 404, not HTML).
+    const rewrite = new RegExp(`^${SPA_REWRITE.source}$`)
+    for (const path of ['/', '/today', '/some/deep/link', '/index.html']) assert.ok(rewrite.test(path), path)
+    for (const path of ['/assets/index-abc.js', '/assets/sqlite3.wasm', '/icons/icon-192.png', '/sw.js', '/manifest.webmanifest']) assert.ok(!rewrite.test(path), path)
+    assert.equal(SPA_REWRITE.destination, '/index.html')
+
+    // Cache headers: the service worker, page and manifest always revalidate; hashed assets are immutable.
+    const headers = file.headers as { source: string; headers: { key: string; value: string }[] }[]
+    const get = (source: string, key: string) => headers.find((h) => h.source === source)?.headers.find((x) => x.key === key)?.value
+    for (const source of ['/sw.js', '/index.html', '/', '/manifest.webmanifest']) assert.equal(get(source, 'Cache-Control'), NO_CACHE, source)
+    assert.equal(get('/assets/(.*)', 'Cache-Control'), IMMUTABLE)
+    assert.equal(get('/(.*)', 'Cache-Control'), undefined, 'no catch-all cache rule that would cover sw.js')
+    assert.equal(get('/(.*)', 'X-Frame-Options'), 'DENY')
+
+    // CSP: the app itself, sqlite-wasm's compile step and Supabase; nothing inline, no eval, no other host.
+    const header = get('/(.*)', 'Content-Security-Policy') ?? ''
+    assert.equal(header, contentSecurityPolicy(SUPABASE_ANY))
+    const directives = (csp: string) => Object.fromEntries(csp.split(';').map((d) => d.trim().split(/\s+/)).map(([k, ...v]) => [k, v]))
+    const h = directives(header)
+    assert.deepEqual(h['script-src'], ["'self'", "'wasm-unsafe-eval'"])
+    assert.deepEqual(h['connect-src'], ["'self'", 'https://*.supabase.co'])
+    assert.deepEqual(h['frame-ancestors'], ["'none'"])
+    assert.doesNotMatch(header, /unsafe-inline|'unsafe-eval'|\bhttp:|\*\s|\* ;/)
+    for (const [k, v] of Object.entries(h)) assert.ok(k === 'connect-src' || v.every((x) => x.startsWith("'") || x === 'data:' || x === 'blob:'), `${k} allows only the app`)
+
+    // The build's <meta> CSP: exactly the project in VITE_SUPABASE_URL.
+    const meta = metaContentSecurityPolicy('https://abcdefgh.supabase.co/')!
+    assert.deepEqual(directives(meta)['connect-src'], ["'self'", 'https://abcdefgh.supabase.co'])
+    assert.equal(directives(meta)['frame-ancestors'], undefined, 'a <meta> CSP cannot carry frame-ancestors')
+    assert.doesNotMatch(meta, /\*/)
+    assert.equal(metaContentSecurityPolicy(undefined), null)
+    assert.equal(supabaseOrigin('http://abc.supabase.co'), null, 'https only')
+    assert.equal(supabaseOrigin('not a url'), null)
+    assert.equal(supabaseOrigin(' https://abc.supabase.co/rest/v1/ '), 'https://abc.supabase.co')
+
+    // index.html has no inline script or style the CSP would block.
+    const html = readFileSync(resolve(import.meta.dirname, '../src/mobile/index.html'), 'utf8')
+    assert.doesNotMatch(html, /<script(?![^>]*\bsrc=)[^>]*>|<style|\sstyle="|\son[a-z]+="/i)
   })
 
   console.log(`mobile-smoke: ${passed} passed`)
