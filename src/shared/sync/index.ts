@@ -1,5 +1,5 @@
 // Public entry point of the sync groundwork (Forge #299, docs/SYNC_PLAN.md). Node-only (node:sqlite
-// types); tables.ts and hlc.ts are pure. The engine, Supabase schema and UI come in later tasks.
+// types); tables.ts, hlc.ts and model.ts are pure. SyncService = Settings › Sync on the PC (Forge #303).
 export * from './tables.ts'
 export * from './hlc.ts'
 export { installSyncTriggers, withSyncApplying, triggerSql, allTriggerSql, triggersVersion } from './triggers.ts'
@@ -17,3 +17,6 @@ export {
   type SyncEngineOptions,
   type SyncRunResult
 } from './engine.ts'
+export * from './model.ts'
+export { SupabaseRest, SupabaseError, type AuthSession, type SupabaseErrorKind, type SupabaseRestOptions } from './supabase-rest.ts'
+export { SyncService, supabaseBackend, type SyncBackend, type SyncBackendFactory, type SyncServiceOptions, type TokenStore } from './service.ts'
