@@ -186,6 +186,10 @@ export interface ForgeApi {
   getQueueStatus(): Promise<QueueStatus>
   /** "Shut down the PC when done" for the running /work-queue session (refused while stopped) */
   setQueueShutdownWhenDone(on: boolean): Promise<QueueStatus>
+  /** Pause / resume one work-queue lane (Forge #310; null = the main lane) */
+  setQueuePaused(paused: boolean, lane: number | null): Promise<QueueStatus>
+  /** Stop one work-queue lane (Forge #310; null = the main lane): its runner ends at its next check */
+  stopQueueLane(lane: number | null): Promise<QueueStatus>
   /** Saved Supabase URL + public anon key for the website taskboard, or null */
   getWebsiteConfig(): Promise<WebsiteConfig | null>
   /** Validate and save it (rejects service-role / secret keys) */
@@ -636,6 +640,8 @@ export const CHANNELS = {
   dbPath: 'app:dbPath',
   getQueueStatus: 'queue:status',
   setQueueShutdownWhenDone: 'queue:setShutdownWhenDone',
+  setQueuePaused: 'queue:setPaused',
+  stopQueueLane: 'queue:stopLane',
   getWebsiteConfig: 'website:getConfig',
   saveWebsiteConfig: 'website:saveConfig',
   getWebsiteTaskboard: 'website:getTaskboard',

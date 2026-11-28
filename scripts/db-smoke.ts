@@ -527,8 +527,9 @@ try {
   // 24 (Forge #299) = sync groundwork (uid on synced tables, sync_outbox / sync_state / sync_conflicts).
   // 25 (Forge #301) = notes may move with their item while the sync engine applies pulled changes.
   // 26 (Forge #301) = sync_conflicts.resolved_at (failed rows are retried).
+  // 27 (Forge #310) = work-queue lanes (queue_lanes, queue_state.runner_id).
   {
-    assert.equal(SCHEMA_VERSION, 26)
+    assert.equal(SCHEMA_VERSION, 27)
     const tableExists = (d: DatabaseSync, name: string): boolean =>
       d.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name) !== undefined
     const columnExists = (d: DatabaseSync, table: string, col: string): boolean =>
@@ -569,7 +570,7 @@ try {
       'ideas', 'idea_tags', 'idea_images', 'time_entries', 'watch_summaries', 'watch_api_usage', 'work_types',
       'time_categories', 'video_stats', 'video_stats_history', 'up_next', 'video_channels',
       'health_exercises', 'health_routines', 'health_workouts', 'health_foods', 'health_recipes', 'health_menus',
-      'health_meal_log', 'health_weighins', 'health_measurements', 'health_usda_cache'
+      'health_meal_log', 'health_weighins', 'health_measurements', 'health_usda_cache', 'queue_lanes'
     ]
     for (const v of variants) {
       const p = join(dir, `variant-${v.version}-${v.apply.join('-')}.db`)
@@ -613,6 +614,7 @@ try {
           assert.ok(columnExists(d, 'tasks', 'work_type_id') && columnExists(d, 'time_entries', 'work_type_id'), v.name)
           assert.equal((d.prepare('SELECT count(*) AS n FROM work_types').get() as { n: number }).n, 7, `${v.name}: work types seeded once`)
           assert.ok(columnExists(d, 'queue_state', 'shutdown_when_done') && columnExists(d, 'queue_state', 'last_task_id'), v.name)
+          assert.ok(columnExists(d, 'queue_state', 'runner_id'), v.name)
           for (const t of tables) assert.ok(tableExists(d, t), `${v.name}: ${t}`)
           const task = d.prepare('SELECT title, daily_minimum FROM tasks WHERE id = 1').get() as {
             title: string

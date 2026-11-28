@@ -53,6 +53,9 @@ export interface ForgeData {
   queue: QueueStatus | null
   /** Switch "shut down the PC when done" for the running /work-queue session */
   setQueueShutdownWhenDone: (on: boolean) => Promise<void>
+  /** Pause / resume or stop one work-queue lane (Forge #310; null = the main lane) */
+  setQueueLanePaused: (lane: number | null, paused: boolean) => Promise<void>
+  stopQueueLane: (lane: number | null) => Promise<void>
   /** Items in Review, newest first (Review & Merge page + sidebar badge) */
   review: ReviewItem[]
   listNotes: (taskId: number) => Promise<Note[]>
@@ -477,6 +480,14 @@ export function useForgeData(): ForgeData {
     queue,
     setQueueShutdownWhenDone: async (on) => {
       const q = await run(() => api.setQueueShutdownWhenDone(on))
+      if (q) setQueue(q)
+    },
+    setQueueLanePaused: async (lane, paused) => {
+      const q = await run(() => api.setQueuePaused(paused, lane))
+      if (q) setQueue(q)
+    },
+    stopQueueLane: async (lane) => {
+      const q = await run(() => api.stopQueueLane(lane))
       if (q) setQueue(q)
     },
     review,

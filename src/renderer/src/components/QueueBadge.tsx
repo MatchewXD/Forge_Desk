@@ -54,13 +54,72 @@ function formatAge(s: number): string {
   return `${Math.round(s / 3600)} h`
 }
 
+/** Project lanes (Forge #310) worth listing: running, or stopped within the last day (the main process filters). */
+export function projectLanes(q: QueueStatus | null): QueueStatus[] {
+  return (q?.lanes ?? []).filter((l) => l.projectId != null)
+}
+
+/**
+ * One line per work-queue lane (Forge #310) with Pause / Resume and Stop, shown once a project lane
+ * has run: the main lane (every project no lane owns) and one runner per project.
+ */
+function QueueLanes({ q }: { q: QueueStatus }): React.JSX.Element | null {
+  const { setQueueLanePaused, stopQueueLane } = useForge()
+  const lanes = q.lanes ?? []
+  if (!projectLanes(q).length) return null
+  return (
+    <ul className="queue-lanes" aria-label="Work-queue lanes">
+      {lanes.map((l) => {
+        const d = describe(l)
+        const name = l.projectId == null ? 'Main lane' : (l.projectTitle ?? `Project #${l.projectId}`)
+        const going = l.status !== 'stopped'
+        return (
+          <li key={l.projectId ?? 'main'} className={`queue-lane tone-${d.tone}`} title={`${name}: ${d.detail}`}>
+            <span className="queue-dot" aria-hidden />
+            <span className="queue-lane-name">{name}</span>
+            <span className="queue-lane-state">{going ? d.label.replace(/^Work queue |^Queue /, '') : 'stopped'}</span>
+            {going && (
+              <span className="queue-lane-actions">
+                <button
+                  className="link-btn"
+                  onClick={() => void setQueueLanePaused(l.projectId, !l.paused)}
+                  title={l.paused ? 'Resume this lane' : 'Pause this lane after its current task'}
+                >
+                  {l.paused ? 'Resume' : 'Pause'}
+                </button>
+                <button
+                  className="link-btn"
+                  onClick={() => {
+                    if (window.confirm(`Stop the ${name} lane? Its runner stops at its next check (a task already running finishes first).`)) {
+                      void stopQueueLane(l.projectId)
+                    }
+                  }}
+                  title="Stop this lane"
+                >
+                  Stop
+                </button>
+              </span>
+            )}
+          </li>
+        )
+      })}
+    </ul>
+  )
+}
+
 /**
  * Sidebar status of the /work-queue runner (data from the queue_state table), plus the
- * "shut down the PC when done" switch while a session is going.
+ * "shut down the PC when done" switch while a session is going, and every lane (Forge #310).
  */
 export function QueueBadge(): React.JSX.Element {
   const { queue, setQueueShutdownWhenDone } = useForge()
-  const { tone, label, detail } = describe(queue)
+  const lanes = projectLanes(queue)
+  const live = lanes.filter((l) => l.alive).length
+  const main = describe(queue)
+  const { tone, label, detail } =
+    lanes.length && (queue?.status === 'stopped' || !queue) && live
+      ? { tone: 'busy' as Tone, label: `${live} lane${live === 1 ? '' : 's'} running`, detail: lanes.map((l) => `${l.projectTitle}: ${describe(l).label}`).join(' · ') }
+      : main
   const running = queue != null && queue.status !== 'stopped'
   const shutdownHint = queue?.shutdownWhenDone
     ? `When the run reaches its time limit${queue.endsAt ? ` (${formatQueueTime(queue.endsAt)})` : ''} and no task is running, this PC shuts down after a 5-minute warning (cancel with shutdown /a).`
@@ -81,6 +140,7 @@ export function QueueBadge(): React.JSX.Element {
           Shut down PC when done
         </label>
       )}
+      {queue && <QueueLanes q={queue} />}
       <PauseAutoMergeSwitch />
     </div>
   )

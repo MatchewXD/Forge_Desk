@@ -18,8 +18,10 @@ async function queueStatus(): Promise<{ alive: boolean; status: string } | null>
     const { TaskRepository, openDatabase, defaultDbPath } = await import('../src/shared/db/index.ts')
     const db = openDatabase(defaultDbPath())
     try {
+      // Any lane (Forge #310): a lane's dispatcher is quiet while its runner is alive.
       const q = new TaskRepository(db).getQueueStatus()
-      return { alive: q.alive, status: q.status }
+      const lanes = q.lanes ?? [q]
+      return { alive: lanes.some((l) => l.alive), status: q.status }
     } finally {
       db.close()
     }

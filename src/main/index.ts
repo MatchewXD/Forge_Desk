@@ -684,6 +684,14 @@ function registerIpc(dbPath: string): void {
   handle(CHANNELS.dbPath, () => dbPath)
   handle(CHANNELS.getQueueStatus, () => repo.getQueueStatus())
   handle(CHANNELS.setQueueShutdownWhenDone, (on: boolean) => repo.setQueueShutdownWhenDone(on))
+  handle(CHANNELS.setQueuePaused, (paused: boolean, lane: number | null) => {
+    repo.setQueuePaused(paused, new Date(), lane)
+    return repo.getQueueStatus()
+  })
+  handle(CHANNELS.stopQueueLane, (lane: number | null) => {
+    repo.queueStop('stopped by Matt', new Date(), lane)
+    return repo.getQueueStatus()
+  })
   // Website taskboard (read-only, from Supabase): the main process does the fetching and caching.
   handle(CHANNELS.getWebsiteConfig, () => website.getConfig())
   handle(CHANNELS.saveWebsiteConfig, (input: WebsiteConfig) => website.saveConfig(input))
@@ -1267,7 +1275,7 @@ app.whenReady().then(() => {
   calendars = new CalendarService()
   email = new EmailService(db, { credentials: new DpapiCredentialStore() })
   autoMerge = new AutoMergeStore(db, repo)
-  review = new ReviewService(repo, { autoMergeRunning: () => autoMerge.running(), autoMergeLog: () => autoMerge.log() })
+  review = new ReviewService(repo, { autoMergeRunning: (repoPath) => autoMerge.runningIn(repoPath), autoMergeLog: () => autoMerge.log() })
   autoMergePipeline = new AutoMergePipeline({ store: autoMerge, review, tasks: repo, dbPath })
   alerts = new AlertService({
     db,

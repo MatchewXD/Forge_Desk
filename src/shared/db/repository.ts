@@ -125,6 +125,16 @@ export const QUEUE_TIME_LIMIT_REASON = 'time limit reached'
 export const QUEUE_NOTICE_KEY = 'queue.lastNotice'
 /** Kinds of runner notice: the queue went idle with nothing to do, or the session stopped. */
 export type QueueNoticeKind = 'idle' | 'stopped'
+/** Project lanes stopped longer ago than this drop out of the status list (Forge #310). */
+export const QUEUE_LANE_LIST_HOURS = 24
+/** The lane's "last notice" key: the main lane keeps the old key. */
+function queueNoticeKey(lane: number | null): string {
+  return lane == null ? QUEUE_NOTICE_KEY : `${QUEUE_NOTICE_KEY}.${lane}`
+}
+/** A random id for a runner session (shown in the status, so two sessions can be told apart). */
+function newRunnerId(): string {
+  return globalThis.crypto.randomUUID()
+}
 
 interface QueueRow {
   id: number
@@ -139,8 +149,15 @@ interface QueueRow {
   shutdown_when_done: number
   shutdown_at: string | null
   last_task_id: number | null
+  /** Random id of the session that started the lane (Forge #310) */
+  runner_id: string | null
   updated_at: string | null
+  /** null for the main lane (queue_state); the project's id for a project lane */
+  project_id: number | null
 }
+
+/** A queue_lanes row (migration 27, Forge #310): one per project lane, keyed by the project. */
+type QueueLaneRow = Omit<QueueRow, 'id'>
 
 /** Work order for /next-task and /work-queue: priority, then earliest deadline (none last), then id. */
 function byQueueOrder(a: Task, b: Task): number {
@@ -718,16 +735,66 @@ export class TaskRepository {
   }
 
   // ---------- /work-queue ----------
+  //
+  // Lanes (Forge #310): several runners at once, one per project. The main lane (`lane` null, the
+  // single queue_state row) takes tasks from every project that no running lane owns; a project lane
+  // (`lane` = the project's id, a queue_lanes row) only takes its own project's tasks. Every queue
+  // method takes the lane as its last argument and defaults to the main lane, so single-runner callers
+  // work as before. A task is claimed in one write transaction (queueClaim), and a repo is never worked
+  // on by two runners at once.
 
   /**
-   * The next item for the work queue: the highest-priority `todo` item assigned to claude-code
-   * under ANY open project that has a repo_path (then earliest deadline — none last — then
-   * lowest id). Same ordering as /next-task, across every linked repo.
+   * The project a `/work-queue <project or repo>` argument names: its repo path (any form
+   * normalizeRepoPath accepts), the repo's folder name, or its title (exact, else a unique part of it).
+   * Only open projects with a Repo path.
    */
-  nextQueueTask(): QueuePick | null {
+  resolveQueueLane(arg: string): Task {
+    const s = arg.trim()
+    if (!s) throw new TaskError('Name a project: its title, its repo folder or its repo path')
+    const projects = this.listTasks({ level: 'project' }).filter((p) => p.repoPath && p.status !== 'done')
+    const key = normalizeRepoPath(s)
+    const byRepo = projects.find((p) => normalizeRepoPath(p.repoPath!) === key)
+    if (byRepo) return byRepo
+    const lower = s.toLowerCase()
+    const byFolder = projects.filter((p) => normalizeRepoPath(p.repoPath!).split('/').pop() === lower)
+    if (byFolder.length === 1) return byFolder[0]
+    const exact = projects.filter((p) => p.title.trim().toLowerCase() === lower)
+    if (exact.length === 1) return exact[0]
+    const partial = exact.length ? exact : projects.filter((p) => p.title.toLowerCase().includes(lower))
+    if (partial.length === 1) return partial[0]
+    if (!partial.length) {
+      throw new TaskError(
+        `No open project with a Repo path matches “${s}”. Projects: ${projects.map((p) => p.title).join(', ') || 'none'}`
+      )
+    }
+    throw new TaskError(
+      `“${s}” matches several projects (${partial.map((p) => `#${p.id} ${p.title}`).join(', ')}); use its full title or repo path`
+    )
+  }
+
+  /**
+   * The next item for a work-queue lane: the highest-priority `todo` item assigned to claude-code
+   * (then earliest deadline — none last — then lowest id; same ordering as /next-task). The main lane
+   * looks under every open project with a repo_path that no running lane owns; a project lane only
+   * under its project. Projects whose repo another running lane is working in right now, or that are
+   * listed in `skipRepos` (e.g. a running auto-merge), are left out.
+   */
+  nextQueueTask(opts: { lane?: number | null; skipRepos?: readonly string[]; now?: Date } = {}): QueuePick | null {
+    const lane = opts.lane ?? null
+    const now = opts.now ?? new Date()
+    const lanes = this.queueLaneStatuses(now)
+    const owned = new Set(lanes.filter((l) => l.projectId != null && l.alive).map((l) => l.projectId))
+    const busy = new Set((opts.skipRepos ?? []).map(normalizeRepoPath))
+    for (const l of lanes) {
+      if (l.projectId === lane || !l.alive || l.currentTaskId == null) continue
+      const repoPath = this.queueTaskRepo(l.currentTaskId)
+      if (repoPath) busy.add(normalizeRepoPath(repoPath))
+    }
     const picks: QueuePick[] = []
     for (const project of this.listTasks({ level: 'project' })) {
       if (!project.repoPath || project.status === 'done') continue
+      if (lane != null ? project.id !== lane : owned.has(project.id)) continue
+      if (busy.has(normalizeRepoPath(project.repoPath))) continue
       for (const task of this.listTasks({ underId: project.id, assignee: 'claude-code', status: 'todo' })) {
         picks.push({ task, project, repoPath: project.repoPath })
       }
@@ -736,9 +803,53 @@ export class TaskRepository {
     return picks[0] ?? null
   }
 
-  getQueueStatus(now: Date = new Date()): QueueStatus {
-    const r = this.queueRow()
+  /**
+   * Pick the lane's next task and claim it in ONE write transaction: the task goes todo →
+   * in_progress and the lane is running on it. Two runners racing can never get the same task (the
+   * second one's transaction sees it in_progress and picks another, or nothing).
+   */
+  queueClaim(opts: { lane?: number | null; skipRepos?: readonly string[]; now?: Date } = {}): QueuePick | null {
+    const lane = opts.lane ?? null
+    const now = opts.now ?? new Date()
+    return this.tx(() => {
+      const pick = this.nextQueueTask({ ...opts, lane, now })
+      if (!pick || this.requireTask(pick.task.id).status !== 'todo') return null
+      this.updateTask(pick.task.id, { status: 'in_progress' })
+      this.queueBegin(pick.task.id, now, lane)
+      return { ...pick, task: this.requireTask(pick.task.id) }
+    })
+  }
+
+  /** The repo path of the project an item belongs to (null if none). */
+  private queueTaskRepo(taskId: number): string | null {
+    const task = this.getTask(taskId)
+    if (!task) return null
+    const project = task.level === 'project' ? task : this.getAncestors(task.id).find((a) => a.level === 'project')
+    return project?.repoPath ?? null
+  }
+
+  /**
+   * One lane's status, plus `lanes`: every lane (the main lane first, then project lanes that are
+   * running or stopped within the last day).
+   */
+  getQueueStatus(now: Date = new Date(), lane: number | null = null): QueueStatus {
+    return { ...this.laneStatus(this.queueRow(lane), now), lanes: this.queueLaneStatuses(now) }
+  }
+
+  /** Every lane without the nested `lanes` list: the main lane first, then project lanes by title. */
+  queueLaneStatuses(now: Date = new Date()): QueueStatus[] {
+    const rows = this.db.prepare('SELECT * FROM queue_lanes').all() as unknown as QueueLaneRow[]
+    const recent = now.getTime() - QUEUE_LANE_LIST_HOURS * 3_600_000
+    const lanes = rows
+      .map((r) => this.laneStatus({ ...r, id: 0 }, now))
+      .filter((l) => l.projectTitle != null && (l.status !== 'stopped' || Date.parse(l.heartbeatAt ?? '') >= recent))
+      .sort((a, b) => (a.projectTitle ?? '').localeCompare(b.projectTitle ?? ''))
+    return [this.laneStatus(this.queueRow(null), now), ...lanes]
+  }
+
+  private laneStatus(r: QueueRow, now: Date): QueueStatus {
     const current = r.current_task_id != null ? this.getTask(r.current_task_id) : null
+    const project = r.project_id != null ? this.getTask(r.project_id) : null
     const age = r.heartbeat_at ? Math.max(0, Math.round((now.getTime() - Date.parse(r.heartbeat_at)) / 1000)) : null
     const limit = r.status === 'running' ? QUEUE_STALE_RUNNING_SECONDS : QUEUE_STALE_SECONDS
     return {
@@ -755,138 +866,167 @@ export class TaskRepository {
       blockedStreak: r.blocked_streak,
       shutdownWhenDone: r.shutdown_when_done === 1,
       shutdownAt: r.shutdown_at,
-      lastTaskId: r.last_task_id
+      lastTaskId: r.last_task_id,
+      projectId: r.project_id,
+      projectTitle: project?.title ?? null,
+      repoPath: project?.repoPath ?? null,
+      runnerId: r.runner_id
     }
   }
 
   /**
-   * Start a queue session for `hours` (0 < hours <= QUEUE_MAX_HOURS = 16). Refuses if another runner is alive,
-   * unless `force` (e.g. the previous session crashed but its heartbeat is still recent).
+   * Start a queue session for `hours` (0 < hours <= QUEUE_MAX_HOURS = 16) in a lane (default the main
+   * lane; `lane` = a project id from resolveQueueLane). Refuses if that lane's runner is alive, unless
+   * `force` (e.g. the previous session crashed but its heartbeat is still recent).
    */
-  queueStart(hours: number, opts: { force?: boolean; shutdownWhenDone?: boolean; now?: Date } = {}): QueueStatus {
+  queueStart(
+    hours: number,
+    opts: { force?: boolean; shutdownWhenDone?: boolean; now?: Date; lane?: number | null } = {}
+  ): QueueStatus {
     if (!(hours > 0 && hours <= QUEUE_MAX_HOURS)) {
       throw new TaskError(`Queue hours must be more than 0 and at most ${QUEUE_MAX_HOURS}`)
     }
     const now = opts.now ?? new Date()
-    const before = this.getQueueStatus(now)
+    const lane = opts.lane ?? null
+    if (lane != null) {
+      const p = this.getTask(lane)
+      if (!p || p.level !== 'project' || !p.repoPath) throw new TaskError(`Lane ${lane} is not a project with a Repo path`)
+    }
+    const before = this.getQueueStatus(now, lane)
     if (before.alive && !opts.force) {
+      const which = lane == null ? 'A work queue' : `A work queue lane for “${before.projectTitle}” (${before.repoPath})`
       throw new TaskError(
-        `A work queue is already ${before.status} (last heartbeat ${before.heartbeatAgeSeconds}s ago). ` +
+        `${which} is already ${before.status} (last heartbeat ${before.heartbeatAgeSeconds}s ago); only one runner per repo. ` +
           'Stop it first, or start with --force if that session is gone.'
       )
     }
     const ends = new Date(now.getTime() + hours * 3_600_000).toISOString()
-    this.updateQueue({
-      status: 'idle', paused: 0, current_task_id: null, started_at: now.toISOString(), ends_at: ends,
-      heartbeat_at: now.toISOString(), stopped_reason: null, blocked_streak: 0,
-      shutdown_when_done: opts.shutdownWhenDone ? 1 : 0, shutdown_at: null, last_task_id: null
-    })
-    return this.getQueueStatus(now)
+    this.updateQueue(
+      {
+        status: 'idle', paused: 0, current_task_id: null, started_at: now.toISOString(), ends_at: ends,
+        heartbeat_at: now.toISOString(), stopped_reason: null, blocked_streak: 0,
+        shutdown_when_done: opts.shutdownWhenDone ? 1 : 0, shutdown_at: null, last_task_id: null,
+        runner_id: newRunnerId()
+      },
+      lane
+    )
+    return this.getQueueStatus(now, lane)
   }
 
   /** Runner is alive and waiting; reports 'paused' while a pause is requested. */
-  queueHeartbeat(now: Date = new Date()): QueueStatus {
-    const r = this.queueRow()
-    if (r.status === 'stopped') return this.getQueueStatus(now)
+  queueHeartbeat(now: Date = new Date(), lane: number | null = null): QueueStatus {
+    const r = this.queueRow(lane)
+    if (r.status === 'stopped') return this.getQueueStatus(now, lane)
     const status: QueueStatusValue = r.status === 'running' ? 'running' : r.paused ? 'paused' : 'idle'
-    this.updateQueue({ status, heartbeat_at: now.toISOString() })
-    return this.getQueueStatus(now)
+    this.updateQueue({ status, heartbeat_at: now.toISOString() }, lane)
+    return this.getQueueStatus(now, lane)
   }
 
   /** Runner picked up `taskId`. */
-  queueBegin(taskId: number, now: Date = new Date()): QueueStatus {
+  queueBegin(taskId: number, now: Date = new Date(), lane: number | null = null): QueueStatus {
     this.requireTask(taskId)
     // Busy again: the next time the queue runs dry is a new "queue empty" transition.
-    this.db.prepare('DELETE FROM app_settings WHERE key = ?').run(QUEUE_NOTICE_KEY)
-    this.updateQueue({ status: 'running', current_task_id: taskId, heartbeat_at: now.toISOString() })
-    return this.getQueueStatus(now)
+    this.db.prepare('DELETE FROM app_settings WHERE key = ?').run(queueNoticeKey(lane))
+    this.updateQueue({ status: 'running', current_task_id: taskId, heartbeat_at: now.toISOString() }, lane)
+    return this.getQueueStatus(now, lane)
   }
 
   /**
    * Runner finished `taskId` (whatever the outcome). Updates the blocked-in-a-row streak from
    * the task's status and goes back to waiting (or paused).
    */
-  queueEnd(taskId: number, now: Date = new Date()): { taskStatus: Status; queue: QueueStatus } {
+  queueEnd(taskId: number, now: Date = new Date(), lane: number | null = null): { taskStatus: Status; queue: QueueStatus } {
     const task = this.requireTask(taskId)
-    const r = this.queueRow()
+    const r = this.queueRow(lane)
     const streak = task.status === 'blocked' ? r.blocked_streak + 1 : 0
     const status: QueueStatusValue = r.status === 'stopped' ? 'stopped' : r.paused ? 'paused' : 'idle'
-    this.updateQueue({
-      status, current_task_id: null, last_task_id: taskId, blocked_streak: streak, heartbeat_at: now.toISOString()
-    })
-    return { taskStatus: task.status, queue: this.getQueueStatus(now) }
+    this.updateQueue(
+      { status, current_task_id: null, last_task_id: taskId, blocked_streak: streak, heartbeat_at: now.toISOString() },
+      lane
+    )
+    return { taskStatus: task.status, queue: this.getQueueStatus(now, lane) }
   }
 
-  queueStop(reason: string, now: Date = new Date()): QueueStatus {
-    this.updateQueue({ status: 'stopped', current_task_id: null, stopped_reason: reason, heartbeat_at: now.toISOString() })
-    return this.getQueueStatus(now)
+  queueStop(reason: string, now: Date = new Date(), lane: number | null = null): QueueStatus {
+    this.updateQueue(
+      { status: 'stopped', current_task_id: null, stopped_reason: reason, heartbeat_at: now.toISOString() },
+      lane
+    )
+    return this.getQueueStatus(now, lane)
   }
 
   /**
-   * Pause or resume the queue (MCP set_queue_paused). A pause takes effect between tasks: a
-   * task already running finishes first.
+   * Pause or resume a lane (MCP set_queue_paused, the app's queue badge), or every lane with 'all'.
+   * A pause takes effect between tasks: a task already running finishes first.
    */
-  setQueuePaused(paused: boolean, now: Date = new Date()): QueueStatus {
-    const r = this.queueRow()
-    let status = r.status
-    if (status === 'idle' && paused) status = 'paused'
-    else if (status === 'paused' && !paused) status = 'idle'
-    this.updateQueue({ paused: paused ? 1 : 0, status })
-    return this.getQueueStatus(now)
+  setQueuePaused(paused: boolean, now: Date = new Date(), lane: number | null | 'all' = null): QueueStatus {
+    const targets = lane === 'all' ? this.queueLaneStatuses(now).map((l) => l.projectId) : [lane]
+    for (const l of targets) {
+      const r = this.queueRow(l)
+      let status = r.status
+      if (status === 'idle' && paused) status = 'paused'
+      else if (status === 'paused' && !paused) status = 'idle'
+      this.updateQueue({ paused: paused ? 1 : 0, status }, l)
+    }
+    return this.getQueueStatus(now, lane === 'all' ? null : lane)
   }
 
   /**
-   * Switch "shut down the PC when done" on or off for the current session (MCP
+   * Switch "shut down the PC when done" on or off for a lane's current session (MCP
    * set_queue_shutdown_when_done, the app's queue badge). Only while a session is going: a stopped
    * runner has nothing left to finish (start one with `/work-queue <hours> shutdown`), and once the
    * shutdown is scheduled it can only be cancelled on the PC itself (`shutdown /a`).
    */
-  setQueueShutdownWhenDone(on: boolean, now: Date = new Date()): QueueStatus {
-    const r = this.queueRow()
+  setQueueShutdownWhenDone(on: boolean, now: Date = new Date(), lane: number | null = null): QueueStatus {
+    const r = this.queueRow(lane)
     if (r.status === 'stopped') {
       throw new TaskError(
         'The work queue is stopped, so there is no run to finish. Start it with "/work-queue <hours> shutdown" in Claude Code.'
       )
     }
-    this.updateQueue({ shutdown_when_done: on ? 1 : 0 })
-    return this.getQueueStatus(now)
+    this.updateQueue({ shutdown_when_done: on ? 1 : 0 }, lane)
+    return this.getQueueStatus(now, lane)
   }
 
   /**
-   * Should the runner schedule the shutdown now? Only when the switch is on, the session has
-   * stopped because its time limit was reached, no task is running, and it isn't scheduled yet.
-   * Stopping for any other reason (Matt, 3 blocked in a row, a denied permission) never shuts down.
+   * Should the runner schedule the shutdown now? Only when the lane's switch is on, its session has
+   * stopped because its time limit was reached, no task is running, it isn't scheduled yet, and no
+   * other lane is still alive (it would be cut off mid-task). Stopping for any other reason (Matt, 3
+   * blocked in a row, a denied permission) never shuts down.
    */
-  queueShutdownDue(): boolean {
-    const r = this.queueRow()
+  queueShutdownDue(lane: number | null = null, now: Date = new Date()): boolean {
+    const r = this.queueRow(lane)
+    const othersAlive = this.queueLaneStatuses(now).some((l) => l.projectId !== lane && l.alive)
     return (
       r.shutdown_when_done === 1 &&
       r.status === 'stopped' &&
       r.stopped_reason === QUEUE_TIME_LIMIT_REASON &&
       r.current_task_id == null &&
-      r.shutdown_at == null
+      r.shutdown_at == null &&
+      !othersAlive
     )
   }
 
   /**
-   * Record a scheduled shutdown at `at`: in the queue status, and as a note on the session's last
+   * Record a scheduled shutdown at `at`: in the lane's queue status, and as a note on the session's last
    * task (`note` is its text; nothing is noted if the session handled no task).
    */
-  queueShutdownScheduled(at: Date, note: string, now: Date = new Date()): QueueStatus {
-    const r = this.queueRow()
-    this.updateQueue({ shutdown_at: at.toISOString() })
+  queueShutdownScheduled(at: Date, note: string, now: Date = new Date(), lane: number | null = null): QueueStatus {
+    const r = this.queueRow(lane)
+    this.updateQueue({ shutdown_at: at.toISOString() }, lane)
     if (r.last_task_id != null && this.getTask(r.last_task_id)) this.addNote(r.last_task_id, note, 'claude-code')
-    return this.getQueueStatus(now)
+    return this.getQueueStatus(now, lane)
   }
 
   /**
-   * Should the runner show the `kind` notice now (Forge #219)? True the first time per transition:
-   * once when the session goes idle with nothing to do (again only after it has picked up a task,
-   * see queueBegin), and once when the session stops. Records it, so a second call says false.
+   * Should the lane's runner show the `kind` notice now (Forge #219)? True the first time per
+   * transition: once when the session goes idle with nothing to do (again only after it has picked up
+   * a task, see queueBegin), and once when the session stops. Records it, so a second call says false.
    */
-  queueNoticeDue(kind: QueueNoticeKind): boolean {
-    const r = this.queueRow()
-    const raw = this.db.prepare('SELECT value FROM app_settings WHERE key = ?').get(QUEUE_NOTICE_KEY) as { value: string } | undefined
+  queueNoticeDue(kind: QueueNoticeKind, lane: number | null = null): boolean {
+    const r = this.queueRow(lane)
+    const key = queueNoticeKey(lane)
+    const raw = this.db.prepare('SELECT value FROM app_settings WHERE key = ?').get(key) as { value: string } | undefined
     let last: { startedAt?: string | null; kind?: string } = {}
     try {
       last = raw ? JSON.parse(raw.value) : {}
@@ -896,19 +1036,35 @@ export class TaskRepository {
     if (last.startedAt === r.started_at && last.kind === kind) return false
     this.db
       .prepare('INSERT INTO app_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
-      .run(QUEUE_NOTICE_KEY, JSON.stringify({ startedAt: r.started_at, kind }))
+      .run(key, JSON.stringify({ startedAt: r.started_at, kind }))
     return true
   }
 
-  private queueRow(): QueueRow {
-    return this.db.prepare('SELECT * FROM queue_state WHERE id = 1').get() as unknown as QueueRow
+  /** The lane's row: queue_state for the main lane, its queue_lanes row (or a stopped blank) otherwise. */
+  private queueRow(lane: number | null): QueueRow {
+    if (lane == null) {
+      const r = this.db.prepare('SELECT * FROM queue_state WHERE id = 1').get() as unknown as QueueRow
+      return { ...r, project_id: null }
+    }
+    const r = this.db.prepare('SELECT * FROM queue_lanes WHERE project_id = ?').get(lane) as unknown as QueueLaneRow | undefined
+    if (r) return { ...r, id: 0 }
+    return {
+      id: 0, project_id: lane, status: 'stopped', paused: 0, current_task_id: null, started_at: null, ends_at: null,
+      heartbeat_at: null, stopped_reason: null, blocked_streak: 0, shutdown_when_done: 0, shutdown_at: null,
+      last_task_id: null, runner_id: null, updated_at: null
+    }
   }
 
-  private updateQueue(fields: Partial<Omit<QueueRow, 'id' | 'updated_at'>>): void {
+  private updateQueue(fields: Partial<Omit<QueueRow, 'id' | 'project_id' | 'updated_at'>>, lane: number | null = null): void {
     const keys = Object.keys(fields) as (keyof typeof fields)[]
     const sets = [...keys.map((k) => `${k} = ?`), 'updated_at = ?']
     const params = [...keys.map((k) => fields[k] as SqlValue), new Date().toISOString()]
-    this.db.prepare(`UPDATE queue_state SET ${sets.join(', ')} WHERE id = 1`).run(...params)
+    if (lane == null) {
+      this.db.prepare(`UPDATE queue_state SET ${sets.join(', ')} WHERE id = 1`).run(...params)
+      return
+    }
+    this.db.prepare('INSERT INTO queue_lanes (project_id) VALUES (?) ON CONFLICT(project_id) DO NOTHING').run(lane)
+    this.db.prepare(`UPDATE queue_lanes SET ${sets.join(', ')} WHERE project_id = ?`).run(...params, lane)
   }
 
   /** Back to todo (and its done ancestors with it). No-op for an item that isn't done. */

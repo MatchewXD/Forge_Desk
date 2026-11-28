@@ -268,6 +268,20 @@ export interface QueueStatus {
   shutdownAt: string | null
   /** The last task this session handled (gets the "shutting down" note) */
   lastTaskId: number | null
+  /**
+   * Lanes (Forge #310): null = the main lane (takes tasks from every project no running lane owns);
+   * else the project this lane works on, with its title and repo path.
+   */
+  projectId: number | null
+  projectTitle: string | null
+  repoPath: string | null
+  /** Random id of the session that started this lane (null before the first start) */
+  runnerId: string | null
+  /**
+   * Every lane: the main lane first, then project lanes that are running or stopped within the last
+   * day (each without its own `lanes`). Only on getQueueStatus() results.
+   */
+  lanes?: QueueStatus[]
 }
 
 /** Warning before a scheduled shutdown (`shutdown /s /t 300`); Matt can cancel it with `shutdown /a`. */
