@@ -140,6 +140,7 @@ import {
   windowAppDetails
 } from '../shared/update/app-identity.ts'
 import { BriefService } from '../shared/brief/index.ts'
+import { ALERTS_CREDENTIAL_TARGET, AlertService, type AlertConfig, type AlertSettings } from '../shared/alerts/index.ts'
 import { UPDATE_CHECK_MINUTES, UpdateService, installerFileName, type UpdateStatus } from '../shared/update/index.ts'
 import { AnthropicSummaryClient, validateApiKey } from '../shared/db/watch-anthropic.ts'
 import { CHANNELS, type IpcResult, type WatchSummarizerStatus } from '../preload/api'
@@ -170,6 +171,8 @@ let review: ReviewService
 let autoMerge: AutoMergeStore
 let autoMergePipeline: AutoMergePipeline
 let brief: BriefService
+/** Phone alerts (Forge #315): ntfy push when work gets stuck; server + topic in Credential Manager only. */
+let alerts: AlertService
 let updates: UpdateService
 let lastUpdate: UpdateStatus | null = null
 let summarizer: WatchSummarizer
@@ -462,6 +465,22 @@ async function refreshFoodFromUsda(foodId: number, fdcId?: number): Promise<unkn
  * Gentle desktop notifications (Forge #202): "Eat now" at each meal time (he forgets to eat during long
  * flow stretches), and the next morning's workout the evening before. Each fires once.
  */
+// ---- Phone alerts (Forge #315): scan the board and send what's new every 30 s ----
+function schedulePhoneAlerts(): void {
+  let busy = false
+  const tick = async (): Promise<void> => {
+    if (busy) return
+    busy = true
+    try {
+      await alerts.tick()
+    } finally {
+      busy = false
+    }
+  }
+  setTimeout(() => void tick(), 20_000)
+  setInterval(() => void tick(), 30_000)
+}
+
 function scheduleHealthReminders(): void {
   const fired = new Set<string>()
   const tick = (): void => {
@@ -903,6 +922,11 @@ function registerIpc(dbPath: string): void {
   })
   handle(CHANNELS.updateInstall, () => installReady())
   // Auto-merge mode (Forge #207)
+  handle(CHANNELS.alertsGet, () => alerts.overview())
+  handle(CHANNELS.alertsSaveSettings, (patch: Partial<Omit<AlertSettings, 'configured'>>) => alerts.saveSettings(patch))
+  handle(CHANNELS.alertsSaveConfig, (config: AlertConfig) => alerts.saveConfig(config))
+  handle(CHANNELS.alertsRemoveConfig, () => alerts.removeConfig())
+  handle(CHANNELS.alertsSendTest, (config?: AlertConfig) => alerts.sendTest(config))
   handle(CHANNELS.autoMergeGet, () => ({ settings: autoMerge.settings(), policies: autoMerge.listPolicies(), log: autoMerge.log().slice(0, 50) }))
   handle(CHANNELS.autoMergeSetPolicy, (projectId: number, policy: MergePolicy | null) => autoMerge.setPolicy(projectId, policy))
   handle(CHANNELS.autoMergeSetEnabled, (on: boolean) => autoMerge.setEnabled(on))
@@ -1253,6 +1277,12 @@ app.whenReady().then(() => {
   autoMerge = new AutoMergeStore(db, repo)
   review = new ReviewService(repo, { autoMergeRunning: (repoPath) => autoMerge.runningIn(repoPath), autoMergeLog: () => autoMerge.log() })
   autoMergePipeline = new AutoMergePipeline({ store: autoMerge, review, tasks: repo, dbPath })
+  alerts = new AlertService({
+    db,
+    tasks: repo,
+    autoMergeLog: () => autoMerge.log(),
+    store: new WindowsCredentialStore(ALERTS_CREDENTIAL_TARGET, 'ntfy server and topic for Forge Desk phone alerts')
+  })
   // Only the installed app offers a rebuild; a dev run is the checkout itself.
   updates = new UpdateService({
     installedVersion: app.getVersion(),
@@ -1326,6 +1356,7 @@ app.whenReady().then(() => {
     scheduleDayJob()
     scheduleHealthReminders()
     scheduleDailyBackups(dbPath)
+    schedulePhoneAlerts()
   }
 
   app.on('activate', () => {

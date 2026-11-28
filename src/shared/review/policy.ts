@@ -121,6 +121,8 @@ export interface AutoMergeEntry {
   outcome: 'merged' | 'manual'
   /** Why it fell back to manual review (empty when merged) */
   reasons: string[]
+  /** The same reasons as short labels ("money", "reviewer concern", …), for phone alerts (Forge #315) */
+  shortReasons?: string[]
   /** Plain-language one-liner (from the reviewer, else the task title) */
   summary: string
   reviewerVerdict: ReviewerVerdict | null

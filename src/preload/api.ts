@@ -96,6 +96,7 @@ import type {
   ReviewItem
 } from '../shared/review/model.ts'
 import type { Brief } from '../shared/brief/model.ts'
+import type { AlertConfig, AlertSendResult, AlertSettings, AlertsOverview } from '../shared/alerts/model.ts'
 import type {
   AutoMergeEntry,
   AutoMergeSettings,
@@ -296,6 +297,7 @@ export interface ForgeApi {
   review: ReviewApi
   update: UpdateApi
   autoMerge: AutoMergeApi
+  alerts: AlertsApi
   ideas: IdeasApi
   time: TimeApi
   dayJob: DayJobApi
@@ -471,6 +473,17 @@ export interface AutoMergeOverview {
   policies: ProjectMergePolicy[]
   /** Newest first (last 50) */
   log: AutoMergeEntry[]
+}
+
+/** Phone alerts (Forge #315): ntfy push when work gets stuck. The topic never comes back to the renderer. */
+export interface AlertsApi {
+  get(): Promise<AlertsOverview>
+  saveSettings(patch: Partial<Omit<AlertSettings, 'configured'>>): Promise<AlertSettings>
+  /** Validate and save the server + topic in Windows Credential Manager */
+  saveConfig(config: AlertConfig): Promise<AlertsOverview>
+  removeConfig(): Promise<AlertsOverview>
+  /** Send a test message now (quiet hours don't apply); with `config`, to those unsaved values */
+  sendTest(config?: AlertConfig): Promise<AlertSendResult>
 }
 
 export interface AutoMergeApi {
@@ -757,6 +770,11 @@ export const CHANNELS = {
   updateReadyInstaller: 'update:readyInstaller',
   updateInstall: 'update:install',
   autoMergeGet: 'autoMerge:get',
+  alertsGet: 'alerts:get',
+  alertsSaveSettings: 'alerts:saveSettings',
+  alertsSaveConfig: 'alerts:saveConfig',
+  alertsRemoveConfig: 'alerts:removeConfig',
+  alertsSendTest: 'alerts:sendTest',
   autoMergeSetPolicy: 'autoMerge:setPolicy',
   autoMergeSetEnabled: 'autoMerge:setEnabled',
   autoMergeSetPaused: 'autoMerge:setPaused',

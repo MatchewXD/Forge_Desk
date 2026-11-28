@@ -75,6 +75,16 @@ One big project can keep the single runner busy for hours while everything else 
 - The sidebar badge lists every lane with **Pause** / **Stop**; Claude in chat sees them in `get_queue_status` (`lanes`) and can pause one (`set_queue_paused` with `lane`) or all (without).
 - **Usage:** every running lane uses your Claude plan at the same time. Two lanes use it about twice as fast as one, so more lanes = you reach the plan's limits sooner.
 
+### Phone alerts when work gets stuck (ntfy)
+
+Forge Desk can push a short alert to your Android phone when an auto-merge stops and waits for you, a task is set to blocked, or the work queue stops, dies or hits its blocked streak (optional: an evening summary). Setup, once:
+
+1. Install **ntfy** from Google Play (free, no account).
+2. In Forge Desk open **Settings › Notifications** and press **Suggest a topic** (a long random name: anyone who knows it can read your alerts). In ntfy tap **+** and subscribe to exactly that topic on ntfy.sh.
+3. Back in Forge Desk press **Save**, then **Send test**: the test alert should show on your phone within seconds.
+
+Alerts are plain text, at most ~200 characters (task number, title, reason; never code, notes or secrets), one per event, grouped when several come within a minute, and held during quiet hours (default 11 PM–7 AM Pacific) until morning. Each kind can be switched off there. The server and topic are kept only in Windows Credential Manager. Alerts are sent by the app (every 30 s while it runs) and by the work-queue runner.
+
 ### Desktop shortcut: Forge Start
 
 Run `npm run install:shortcuts` once (or `npm run install:shortcuts -- -Hours 6` to change the queue length; default 16, max 16; add `-- -Shutdown` to shut the PC down when the run reaches its time limit, off by default). It puts one shortcut on the desktop, **Forge Start** (the Forge Desk icon with an amber play badge), and removes the old **Forge Workday** / **Forge Weekend** shortcuts if they are there. Forge Start opens the Claude desktop app and Forge Desk, then a Windows Terminal tab in `E:\Coding` running `claude --remote-control "Work queue" --permission-mode acceptEdits "/work-queue 16"`, on any day of the week.

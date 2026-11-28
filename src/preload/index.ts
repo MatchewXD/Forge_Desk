@@ -196,6 +196,13 @@ const api: ForgeApi = {
       return () => ipcRenderer.removeListener(CHANNELS.updateOutput, listener)
     }
   },
+  alerts: {
+    get: () => call(CHANNELS.alertsGet),
+    saveSettings: (patch) => call(CHANNELS.alertsSaveSettings, patch),
+    saveConfig: (config) => call(CHANNELS.alertsSaveConfig, config),
+    removeConfig: () => call(CHANNELS.alertsRemoveConfig),
+    sendTest: (config) => call(CHANNELS.alertsSendTest, config)
+  },
   autoMerge: {
     get: () => call(CHANNELS.autoMergeGet),
     setPolicy: (projectId, policy) => call(CHANNELS.autoMergeSetPolicy, projectId, policy),

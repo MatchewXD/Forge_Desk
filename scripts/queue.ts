@@ -42,6 +42,12 @@
 // every poll; a paused queue or a running auto-merge is not "out of work". Shown through
 // ~/.claude/notify.ps1; FORGE_DESK_NOTIFY_CMD (JSON array, message appended; "off" = none) replaces it
 // (see scripts/notify.ts). The JSON gets `notified: <message>` when one was shown.
+//
+// Phone alerts (Forge #315): `wait` (every poll), `done`, `stop` and `automerge` also run the phone
+// alerts' scan + flush (src/shared/alerts): an auto-merge that waits for Matt, a task set to blocked,
+// the queue stopping or going quiet. Nothing is sent unless an ntfy topic is saved in Settings ›
+// Notifications. FORGE_DESK_ALERTS=off skips it; FORGE_DESK_ALERTS_CRED_TARGET replaces the
+// Credential Manager name (tests).
 import { execFileSync, spawn } from 'node:child_process'
 import { existsSync, mkdirSync, openSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -58,6 +64,8 @@ import {
   type QueuePick
 } from '../src/shared/db/index.ts'
 import { AutoMergePipeline, AutoMergeStore, ReviewService } from '../src/shared/review/index.ts'
+import { WindowsCredentialStore } from '../src/shared/db/watch-keystore.ts'
+import { ALERTS_CREDENTIAL_TARGET, AlertService } from '../src/shared/alerts/index.ts'
 import { QUEUE_EMPTY_MESSAGE, notify, queueStoppedMessage } from './notify.ts'
 
 const MAX_BLOCKED_IN_A_ROW = 3
@@ -74,6 +82,24 @@ const dbPath = defaultDbPath()
 const db = openDatabase(dbPath)
 const repo = new TaskRepository(db)
 const autoMerge = new AutoMergeStore(db, repo)
+const alerts =
+  process.env.FORGE_DESK_ALERTS === 'off'
+    ? null
+    : new AlertService({
+        db,
+        tasks: repo,
+        autoMergeLog: () => autoMerge.log(),
+        store: new WindowsCredentialStore(process.env.FORGE_DESK_ALERTS_CRED_TARGET || ALERTS_CREDENTIAL_TARGET, 'ntfy server and topic for Forge Desk phone alerts')
+      })
+
+/** Phone alerts: queue what's new and send it (grouped, quiet hours respected). Never throws. */
+async function alertTick(): Promise<void> {
+  try {
+    await alerts?.tick()
+  } catch {
+    // an alert is never worth failing the runner for
+  }
+}
 
 /** The lane this call is for (Forge #310): the project named by --lane, else null = the main lane. */
 const laneArg = flag('lane')
@@ -275,6 +301,7 @@ async function wait(): Promise<void> {
         ...notice
       })
     }
+    await alertTick()
     await sleep(pollSeconds * 1000)
   }
 }
@@ -376,6 +403,7 @@ try {
     default:
       throw new TaskError('usage: queue start [--hours N] [--shutdown] [--force]|wait|done <id>|stop [reason]|status|brief|automerge <id>  (each with optional --lane <project or repo>)')
   }
+  if (cmd === 'wait' || cmd === 'done' || cmd === 'stop' || cmd === 'automerge') await alertTick()
 } catch (err) {
   print({ error: err instanceof Error ? err.message : String(err) })
   process.exitCode = 1
