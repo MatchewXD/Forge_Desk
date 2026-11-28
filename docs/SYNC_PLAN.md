@@ -406,6 +406,11 @@ Each task: own branch, tests in the repo's style, no network in tests, verificat
 7. **Mobile shell.** `src/mobile/` Vite app, sqlite-wasm (`opfs-sahpool`) worker running the shared
    migrations, auth screen, sync engine wired to supabase-js, service worker + manifest + icons,
    `npm run dev:mobile` / `build:mobile` / `test:mobile` (adapter + engine under sqlite-wasm in Node).
+   *As built (Forge #305):* no `vite-plugin-pwa`: a small build step generates `sw.js` from the built
+   files (`src/mobile/pwa.ts`). The engine runs in the worker, but supabase-js and the session stay on
+   the page: the worker asks the page to run each RPC (`src/mobile/db/protocol.ts`), so no token enters
+   the worker. Sign-in asks for the TOTP code when the account has one. Signing in with a different
+   account wipes the phone's copy first.
 8. **Mobile: Today, tree, quick add, complete/reopen.**
 9. **Mobile: item detail, notes, timer.**
 10. **Deploy config.** `vercel.json` (SPA fallback, cache headers for the service worker, CSP allowing
