@@ -6,6 +6,7 @@ import { useForge } from '../store'
 import { DayJobSettingsSection } from '../components/DayJob'
 import { MergePolicySettings } from '../components/AutoMerge'
 import { PhoneAlertSettings } from '../components/PhoneAlerts'
+import { SyncSettings } from '../components/SyncSettings'
 
 export function SettingsView(): React.JSX.Element {
   return (
@@ -23,6 +24,7 @@ export function SettingsView(): React.JSX.Element {
           <CalendarSettings />
           <MergePolicySettings />
           <PhoneAlertSettings />
+          <SyncSettings />
         </div>
       </div>
     </div>

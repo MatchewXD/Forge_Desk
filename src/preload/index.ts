@@ -196,6 +196,22 @@ const api: ForgeApi = {
       return () => ipcRenderer.removeListener(CHANNELS.updateOutput, listener)
     }
   },
+  sync: {
+    get: () => call(CHANNELS.syncGet),
+    saveConfig: (config) => call(CHANNELS.syncSaveConfig, config),
+    removeConfig: () => call(CHANNELS.syncRemoveConfig),
+    signIn: (email, password) => call(CHANNELS.syncSignIn, email, password),
+    signOut: () => call(CHANNELS.syncSignOut),
+    firstUploadSummary: () => call(CHANNELS.syncFirstUploadSummary),
+    firstUpload: () => call(CHANNELS.syncFirstUpload),
+    syncNow: () => call(CHANNELS.syncNow),
+    reuploadAll: () => call(CHANNELS.syncReuploadAll),
+    onChanged: (cb) => {
+      const listener = (): void => cb()
+      ipcRenderer.on(CHANNELS.syncChanged, listener)
+      return () => ipcRenderer.removeListener(CHANNELS.syncChanged, listener)
+    }
+  },
   alerts: {
     get: () => call(CHANNELS.alertsGet),
     saveSettings: (patch) => call(CHANNELS.alertsSaveSettings, patch),
