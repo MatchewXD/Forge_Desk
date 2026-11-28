@@ -232,6 +232,11 @@ export function isScratchTable(name: string): boolean {
   return /^(temp_|tmp_)|(_tmp|_temp|_new|_old|_backup|_cache|cache)$|^sync_outbox$/i.test(n)
 }
 
+/** A WHERE clause that pins rows: `<column> = <value>` or `<column> IN (` first (Forge #323). */
+export function isNarrowWhere(clause: string): boolean {
+  return /^\(?\s*[A-Za-z_][\w.]*\s*(?:=(?!=)\s*(?:\?|\$\{|\$\d|:\w|'|"|-?\d)|IN\s*\()/i.test(clause.trim())
+}
+
 /** Deleting files in the app's own backup / cache / temp folders (pruning) is fine… */
 const PRUNE_CONTEXT = /backup|snapshot|cache|thumb|\btemp\b|\btmp\b|tmpdir|temp(Dir|File|Path)|partial\b/i
 /** …but never the live database or a user folder. */
@@ -260,15 +265,19 @@ export function findDataDeletion(file: string, lines: string[]): string | null {
   for (const m of text.matchAll(/\bDELETE\s+FROM\s+([\w."`[\]${}]+)/gi)) {
     // The rest of the statement: up to the end of the SQL string or statement.
     const rest = text.slice(m.index! + m[0].length, m.index! + m[0].length + 300).split(/[;`'"]/)[0]
-    const where = /\bWHERE\b\s*(\S+)/i.exec(rest)
-    if (where && !/^(1|true|1\s*=\s*1)$/i.test(where[1])) continue
+    // Narrow = the WHERE pins rows by equality on a column or an IN list (`id = ?`, `uid IN (…)`,
+    // `task_id = ? AND tag = ?`); `id > 0`, `1 = 1`, `status != 'x'`, `created_at < ?` are not
+    // (Forge #323), so the reviewer is asked about them.
+    const where = /\bWHERE\b\s*([\s\S]*)$/i.exec(rest)
+    if (where && isNarrowWhere(where[1])) continue
     if (!m[1].includes('$') && isScratchTable(m[1])) continue
     return m[0].trim()
   }
   for (let i = 0; i < lines.length; i++) {
     if (!FILE_DELETE.test(lines[i])) continue
-    const context = [file, ...lines.slice(Math.max(0, i - 3), i + 1)].join('\n')
-    if (PRUNE_CONTEXT.test(context) && !PROTECTED_TARGET.test(lines[i])) continue
+    // Judged on the delete line itself (Forge #323): it must name a backup / cache / temp target and
+    // nothing protected. The file's name or nearby lines no longer count.
+    if (PRUNE_CONTEXT.test(lines[i]) && !PROTECTED_TARGET.test(lines[i])) continue
     return lines[i].trim()
   }
   return null

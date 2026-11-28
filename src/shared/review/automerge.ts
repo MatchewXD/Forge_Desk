@@ -38,6 +38,7 @@ import {
   isAlwaysManual,
   defaultMergePolicy,
   detectStopConditions,
+  hasManualFlag,
   hasMigration,
   isMergePolicy,
   parseReviewerVerdict,
@@ -642,6 +643,13 @@ export class AutoMergePipeline {
       // that isn't fully contained (can't happen for git's --merged list, but checked) stops it.
       const loose = status.dependsOn.filter((d) => !contained.includes(d))
       if (loose.length) stop(`it is built on unmerged branch(es) ${loose.join(', ')} that aren’t fully contained in it; merge those first`, `built on unmerged ${loose.join(', ')}`, true)
+      // A contained branch's task tagged [manual] (title or a "[manual]" note) is Matt's to merge: a
+      // branch built on it must not merge it past him (Forge #323). Hard stop, never auto-fixed.
+      for (const t of this.containedTasks(taskId, repoPath, contained)) {
+        if (/\[manual\]/i.test(t.title) || hasManualFlag(tasks.listNotes(t.id).map((n) => n.text))) {
+          stop(`it contains the branch of #${t.id} “${t.title}”, which is marked [manual]: Matt merges that himself`, 'manual-tag')
+        }
+      }
       // Uncommitted changes in the repo folder don't matter any more: the merge runs in its own worktree.
     }
     if (policy === 'manual') {
@@ -777,6 +785,21 @@ export class AutoMergePipeline {
    * Tasks in Review whose branch was merged along with this one (fully contained in it): note
    * "merged via #N" and mark them done (Forge #313).
    */
+  /** Open tasks (not done) in this repo whose branch is one of `contained` (Forge #313 / #323). */
+  private containedTasks(taskId: number, repoPath: string, contained: string[]): Task[] {
+    if (!contained.length) return []
+    const { tasks, review } = this.o
+    const out: Task[] = []
+    for (const t of tasks.listTasks({})) {
+      if (t.id === taskId || t.status === 'done' || t.level === 'vision' || t.level === 'project') continue
+      const it = review.item(t)
+      const b = it.branch
+      if (!b || !contained.includes(b) || !it.repoPath || normalizeRepoPath(it.repoPath) !== normalizeRepoPath(repoPath)) continue
+      out.push(t)
+    }
+    return out
+  }
+
   private completeContained(taskId: number, repoPath: string, contained: string[], mergeCommit: string | null): void {
     if (!contained.length) return
     const { tasks, review } = this.o

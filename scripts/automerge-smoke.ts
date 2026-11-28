@@ -156,7 +156,9 @@ try {
         ['src/shared/db/backups.ts'],
         diffOf('src/shared/db/backups.ts', "import { unlinkSync } from 'node:fs'", '    if (existsSync(partial)) unlinkSync(partial)', '  for (const old of list.slice(14)) {', '    unlinkSync(old.path)')
       ),
-      []
+      // Forge #323: `unlinkSync(old.path)` doesn't name a backup on its own line, so it is now a
+      // confirmable hit the reviewer clears (`SAFETY: delete-data: no`); `unlinkSync(partial)` is exempt.
+      ['delete-data']
     )
     // Magus #311: a coloured stripe in game code (and a stripe texture asset).
     assert.deepEqual(
@@ -188,6 +190,20 @@ try {
     }
     // …but a table rebuild's scratch table, a cache and a DROP INDEX are fine.
     assert.deepEqual(cats(['src/db.ts'], diffOf('src/db.ts', 'DROP TABLE IF EXISTS tasks_new;', 'DROP INDEX idx_x;', "db.exec('DELETE FROM thumb_cache')")), [])
+    // Forge #323: a DELETE is narrow only when its WHERE pins rows (equality / IN); the file-delete
+    // exemption looks at the delete line itself, not the file name or the lines before it.
+    for (const line of ["db.exec('DELETE FROM tasks WHERE id > 0')", "db.exec('DELETE FROM notes WHERE 1 = 1')", "db.exec('DELETE FROM ideas WHERE created_at < ?')"]) {
+      assert.deepEqual(cats(['src/db.ts'], diffOf('src/db.ts', line)).map((c) => [c.category, c.confirmable]), [['delete-data', true]], line)
+    }
+    for (const line of ["db.prepare('DELETE FROM tasks WHERE id = ?')", "db.prepare('DELETE FROM idea_tags WHERE idea_id = ? AND tag = ?')", 'db.exec(`DELETE FROM time_entries WHERE uid IN (${list})`)']) {
+      assert.deepEqual(cats(['src/db.ts'], diffOf('src/db.ts', line)), [], line)
+    }
+    assert.deepEqual(
+      cats(['src/thumb-cache.ts'], diffOf('src/thumb-cache.ts', '// clear the backup cache', "rmSync(join(root, 'Art'), { recursive: true })")).map((c) => c.category),
+      ['delete-data'],
+      'a cache-named file or a comment above no longer exempts the delete'
+    )
+    assert.deepEqual(cats(['src/x.ts'], diffOf('src/x.ts', 'for (const f of stale) unlinkSync(join(backupDir, f))')), [], 'the line names the backup folder')
     // Deleting something that names the live DB is a stop even in a backups file.
     assert.deepEqual(cats(['src/backups.ts'], diffOf('src/backups.ts', 'unlinkSync(dbPath)')).map((c) => c.category), ['delete-data'])
     // TFWebsite_2: a money stop no reviewer can clear.
@@ -490,6 +506,28 @@ try {
     assert.equal(repo.getTask(a.id)!.status, 'done', 'the contained task is done')
     assert.ok(notesOf(a.id).some((n) => n.startsWith(`Merged via #${tb.id}`)))
     assert.equal(repo.getTask(tb.id)!.status, 'done')
+  })
+
+  await test('Forge #323: a contained branch whose task is marked [manual] stops the chain (hard stop, never auto-fixed)', async () => {
+    const a = finished('Manual base', { 'manual-a.txt': 'a\n' })
+    repo.addNote(a.id, '[manual] Matt merges this one himself.', 'me')
+    const tb = repo.createTask({ parentId: ms.id, title: 'Built on the manual one', assignee: 'claude-code' })
+    const bBranch = `claude/task-${tb.id}-y`
+    g(work, 'switch', '-q', '-c', bBranch, a.branch)
+    write(work, 'manual-b.txt', 'b\n')
+    commitAll(work, `Forge #${tb.id}: on top`)
+    const bCommit = g(work, 'rev-parse', '--short', 'HEAD')
+    g(work, 'switch', '-q', 'main')
+    repo.addNote(tb.id, `## Done: on top\n**Repo:** \`${work}\` · **Branch:** \`${bBranch}\` · **Commit:** \`${bCommit}\`\n`, 'claude-code')
+    repo.updateTask(tb.id, { status: 'review' })
+    const before = g(work, 'rev-parse', 'main')
+    const r = await pipeline.run(tb.id)
+    assert.equal(r.outcome, 'manual')
+    assert.ok(r.outcome === 'manual' && r.entry.reasons.some((x) => x.includes(`#${a.id}`) && x.includes('[manual]')), JSON.stringify(r))
+    assert.equal(g(work, 'rev-parse', 'main'), before, 'nothing merged')
+    assert.equal(repo.getTask(a.id)!.status, 'review', 'the [manual] task is not closed')
+    assert.equal(fixTasksOf(tb.id).length, 0, 'no auto-fix for a safety stop')
+    for (const t of [a, tb]) repo.updateTask(t.id, { status: 'blocked' })
   })
 
   await test('manual policy: the reviewer still writes a "safe to merge?" note; Matt merges', async () => {
