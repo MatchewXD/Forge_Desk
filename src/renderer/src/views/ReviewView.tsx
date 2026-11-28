@@ -1,13 +1,17 @@
 import { useEffect, useMemo, useState } from 'react'
-import type {
-  CommandRun,
-  MergePlan,
-  MergeResult,
-  ReviewBranchStatus,
-  ReviewDiff,
-  ReviewItem
+import {
+  mergeQueueLabel,
+  type CommandRun,
+  type MergePlan,
+  type MergeQueueEntry,
+  type MergeQueueView,
+  type MergeResult,
+  type ReviewBranchStatus,
+  type ReviewDiff,
+  type ReviewItem
 } from '@shared/review/model.ts'
 import { useForge } from '../store'
+import { useMergeQueue } from '../components/MergeQueueBadge'
 import { ReportMarkdown as Markdown } from '../components/ReportMarkdown'
 import { AutoMergeLog, PolicyChip, useAutoMerge } from '../components/AutoMerge'
 import { samePath } from '@shared/review/policy.ts'
@@ -68,6 +72,10 @@ export function ReviewView({ onOpenTask }: { onOpenTask: (id: number) => void })
   const items = forge.review
   const [statuses, setStatuses] = useState<Map<number, ReviewBranchStatus>>(new Map())
   const [merging, setMerging] = useState<ReviewItem | null>(null)
+  const queue = useMergeQueue()
+  const [showing, setShowing] = useState<MergeQueueEntry | null>(null)
+  const entryOf = (taskId: number): MergeQueueEntry | null =>
+    [...(queue?.entries ?? [])].reverse().find((e) => e.taskId === taskId) ?? null
 
   const ids = items.map((i) => i.task.id).join(',')
   useEffect(() => {
@@ -103,6 +111,7 @@ export function ReviewView({ onOpenTask }: { onOpenTask: (id: number) => void })
           </div>
         </header>
         <div className="review-body">
+          {queue && queue.entries.length > 0 && <MergeQueuePanel queue={queue} onOpenTask={onOpenTask} onShow={setShowing} />}
           {groups.map((g) => (
             <section key={g.key} className="review-group">
               <h2 className="review-group-title">
@@ -118,6 +127,9 @@ export function ReviewView({ onOpenTask }: { onOpenTask: (id: number) => void })
                   byBranch={byBranch}
                   onOpenTask={onOpenTask}
                   onMerge={() => setMerging(item)}
+                  queued={entryOf(item.task.id)}
+                  queue={queue?.entries ?? []}
+                  onShowResult={setShowing}
                 />
               ))}
             </section>
@@ -129,6 +141,7 @@ export function ReviewView({ onOpenTask }: { onOpenTask: (id: number) => void })
         </div>
       </div>
       {merging && <MergeDialog item={merging} onClose={() => setMerging(null)} />}
+      {showing && <MergeResultDialog entry={showing} onClose={() => setShowing(null)} />}
     </div>
   )
 }
@@ -139,8 +152,13 @@ function ReviewCard(props: {
   byBranch: Map<string, ReviewItem>
   onOpenTask: (id: number) => void
   onMerge: () => void
+  /** Its newest merge-queue entry (Forge #325), if any */
+  queued: MergeQueueEntry | null
+  queue: MergeQueueEntry[]
+  onShowResult: (e: MergeQueueEntry) => void
 }): React.JSX.Element {
-  const { item, status } = props
+  const { item, status, queued } = props
+  const inQueue = queued != null && (queued.status === 'queued' || queued.status === 'running')
   const forge = useForge()
   const [showDiff, setShowDiff] = useState(false)
   const [sendingBack, setSendingBack] = useState(false)
@@ -195,6 +213,26 @@ function ReviewCard(props: {
         )}
       </div>
 
+      {queued && queued.status !== 'cancelled' && (
+        <div className={`review-flag merge-queue-state ${queued.status === 'stopped' ? 'warn' : queued.status === 'merged' ? 'ok' : 'info'}`}>
+          {queued.result ? (
+            <button type="button" className="link-btn" onClick={() => props.onShowResult(queued)}>
+              {mergeQueueLabel(queued, props.queue)}
+            </button>
+          ) : (
+            mergeQueueLabel(queued, props.queue)
+          )}
+          {queued.status === 'queued' && (
+            <button
+              type="button"
+              className="link-btn merge-queue-cancel"
+              onClick={() => void act(() => api.review.cancelQueued(queued.id), `Cancelled the merge of #${item.task.id}.`)}
+            >
+              Cancel
+            </button>
+          )}
+        </div>
+      )}
       {status?.error && <div className="review-flag bad">{status.error}</div>}
       {status?.merged && <div className="review-flag ok">Already merged into {status.baseBranch}. Mark it done.</div>}
       {status?.mergeState && (
@@ -259,8 +297,8 @@ function ReviewCard(props: {
         >
           {showDiff ? 'Hide changes' : 'View changes'}
         </button>
-        <button type="button" className="btn primary" disabled={!canMerge || busy} onClick={props.onMerge}>
-          Merge…
+        <button type="button" className="btn primary" disabled={!canMerge || busy || inQueue} onClick={props.onMerge}>
+          {inQueue ? 'In the merge queue' : 'Merge…'}
         </button>
         <button type="button" className="btn" disabled={busy} onClick={() => setSendingBack((v) => !v)}>
           Send back
@@ -379,10 +417,7 @@ function MergeDialog({ item, onClose }: { item: ReviewItem; onClose: () => void 
   const forge = useForge()
   const [plan, setPlan] = useState<MergePlan | null>(null)
   const [error, setError] = useState<string | null>(null)
-  const [running, setRunning] = useState(false)
-  const [result, setResult] = useState<MergeResult | null>(null)
-  const [extra, setExtra] = useState<CommandRun[]>([])
-  const [note, setNote] = useState<string | null>(null)
+  const [adding, setAdding] = useState(false)
 
   useEffect(() => {
     api.review
@@ -391,18 +426,137 @@ function MergeDialog({ item, onClose }: { item: ReviewItem; onClose: () => void 
       .catch((e) => setError((e as Error).message))
   }, [item.task.id])
 
+  // Forge #325: Merge only adds it to the merge queue and closes; the merge runs in the background.
   const merge = async (): Promise<void> => {
     if (!plan) return
-    setRunning(true)
+    setAdding(true)
     try {
-      setResult(await api.review.merge(item.task.id, plan.tip))
-      await forge.refresh()
+      const e = await api.review.merge(item.task.id, plan.tip)
+      const view = await api.review.queue()
+      forge.notify({ kind: 'info', text: `#${item.task.id} added to the merge queue: ${mergeQueueLabel(e, view.entries)}. You can keep working.` })
+      onClose()
     } catch (e) {
-      setError((e as Error).message)
+      setError((e as Error).message.replace(/^Error invoking remote method '[^']+': (Error: )?/, ''))
     } finally {
-      setRunning(false)
+      setAdding(false)
     }
   }
+
+  // Waiting / auto-merge running in this repo don't block queueing: the queue runs them in turn.
+  const blockers = (plan?.blockers ?? []).filter((b) => !/^Not now: auto-merge is working|^Another merge is running/.test(b))
+  return (
+    <div className="modal-backdrop" role="presentation" onClick={() => !adding && onClose()}>
+      <div className="modal review-modal" role="dialog" aria-label="Merge" onClick={(e) => e.stopPropagation()}>
+        <h2>
+          Merge #{item.task.id} {item.task.title}
+        </h2>
+        {error && <div className="review-flag bad">{error}</div>}
+        {!plan && !error && <p className="muted">Checking the repo…</p>}
+
+        {plan && (
+          <>
+            {blockers.map((b, i) => (
+              <div key={i} className="review-flag bad">
+                {b}
+              </div>
+            ))}
+            {plan.warnings.map((w, i) => (
+              <div key={i} className="review-flag warn">
+                {w}
+              </div>
+            ))}
+            <p>
+              This goes into the <strong>merge queue</strong> and runs in the background (one merge at a time per repo, in the
+              order you click), so you can keep using Forge Desk. It runs, in order (stopping at the first failure; nothing is
+              pushed):
+            </p>
+            <pre className="plan-steps">{plan.steps.join('\n')}</pre>
+            {plan.versionBump && (
+              <p className="muted">
+                The version goes from {plan.versionBump.from} to {plan.versionBump.to} (semver minor), amended into the
+                merge commit, so the installed app knows a newer build is ready.
+              </p>
+            )}
+            <p className="muted">
+              On a conflict or a failing check the base branch is left as it was and the card says why. On success the item
+              is marked done. The card and the sidebar show its progress.
+            </p>
+            <div className="review-actions">
+              <button type="button" className="btn primary" disabled={blockers.length > 0 || adding} onClick={() => void merge()}>
+                {adding ? 'Adding…' : `Merge into ${plan.baseBranch} (in the background)`}
+              </button>
+              <button type="button" className="btn ghost" disabled={adding} onClick={onClose}>
+                Cancel
+              </button>
+            </div>
+          </>
+        )}
+      </div>
+    </div>
+  )
+}
+
+/** The merge queue (Forge #325): what's running, what's waiting (Cancel), and the latest results. */
+function MergeQueuePanel(props: {
+  queue: MergeQueueView
+  onOpenTask: (id: number) => void
+  onShow: (e: MergeQueueEntry) => void
+}): React.JSX.Element {
+  const forge = useForge()
+  const active = props.queue.entries.filter((e) => e.status === 'queued' || e.status === 'running')
+  const recent = props.queue.entries.filter((e) => e.status !== 'queued' && e.status !== 'running').slice(-8).reverse()
+  const cancel = async (e: MergeQueueEntry): Promise<void> => {
+    try {
+      await api.review.cancelQueued(e.id)
+      forge.notify({ kind: 'info', text: `Cancelled the merge of #${e.taskId}.` })
+    } catch (err) {
+      forge.notify({ kind: 'error', text: (err as Error).message.replace(/^Error invoking remote method '[^']+': (Error: )?/, '') })
+    }
+  }
+  const line = (e: MergeQueueEntry): React.JSX.Element => (
+    <li key={e.id} className={`merge-queue-line status-${e.status}`}>
+      <button type="button" className="link-btn" onClick={() => props.onOpenTask(e.taskId)}>
+        #{e.taskId} {e.taskTitle}
+      </button>
+      <span className="muted">{e.source === 'auto' ? ' · auto-merge' : ''}</span>
+      <span className="merge-queue-label">
+        {e.result ? (
+          <button type="button" className="link-btn" onClick={() => props.onShow(e)}>
+            {mergeQueueLabel(e, props.queue.entries)}
+          </button>
+        ) : (
+          mergeQueueLabel(e, props.queue.entries)
+        )}
+      </span>
+      {e.status === 'queued' && e.source === 'manual' && (
+        <button type="button" className="link-btn" onClick={() => void cancel(e)}>
+          Cancel
+        </button>
+      )}
+    </li>
+  )
+  return (
+    <section className="review-group merge-queue-panel" id="merge-queue">
+      <h2 className="review-group-title">Merge queue</h2>
+      {active.length > 0 ? <ul className="merge-queue-list">{active.map(line)}</ul> : <p className="muted">Nothing waiting.</p>}
+      {recent.length > 0 && (
+        <details>
+          <summary className="muted">Recent ({recent.length})</summary>
+          <ul className="merge-queue-list">{recent.map(line)}</ul>
+        </details>
+      )}
+    </section>
+  )
+}
+
+/** A finished queued merge: its result, conflicts, checks and follow-ups (what the old dialog showed). */
+function MergeResultDialog({ entry, onClose }: { entry: MergeQueueEntry; onClose: () => void }): React.JSX.Element {
+  const forge = useForge()
+  const result = entry.result as MergeResult
+  const [running, setRunning] = useState(false)
+  const [extra, setExtra] = useState<CommandRun[]>([])
+  const [note, setNote] = useState<string | null>(null)
+  const [error, setError] = useState<string | null>(null)
 
   const step = async (fn: () => Promise<CommandRun | null>, done?: string): Promise<void> => {
     setRunning(true)
@@ -420,133 +574,74 @@ function MergeDialog({ item, onClose }: { item: ReviewItem; onClose: () => void 
 
   return (
     <div className="modal-backdrop" role="presentation" onClick={() => !running && onClose()}>
-      <div className="modal review-modal" role="dialog" aria-label="Merge" onClick={(e) => e.stopPropagation()}>
+      <div className="modal review-modal" role="dialog" aria-label="Merge result" onClick={(e) => e.stopPropagation()}>
         <h2>
-          Merge #{item.task.id} {item.task.title}
+          Merge #{entry.taskId} {entry.taskTitle}
         </h2>
         {error && <div className="review-flag bad">{error}</div>}
-        {!plan && !error && <p className="muted">Checking the repo…</p>}
-
-        {plan && !result && (
-          <>
-            {plan.blockers.map((b, i) => (
-              <div key={i} className="review-flag bad">
-                {b}
-              </div>
+        <div
+          className={`review-flag ${result.outcome === 'merged' ? 'ok' : result.outcome === 'verify-failed' || result.outcome === 'conflict' ? 'warn' : 'bad'}`}
+        >
+          {result.message}
+        </div>
+        {result.conflicts.length > 0 && (
+          <ul className="review-files">
+            {result.conflicts.map((f) => (
+              <li key={f} className="mono">
+                {f}
+              </li>
             ))}
-            {plan.warnings.map((w, i) => (
-              <div key={i} className="review-flag warn">
-                {w}
-              </div>
-            ))}
-            <p>This will run, in order (stopping at the first failure). Nothing is pushed.</p>
-            <pre className="plan-steps">{plan.steps.join('\n')}</pre>
-            {plan.versionBump && (
-              <p className="muted">
-                The version goes from {plan.versionBump.from} to {plan.versionBump.to} (semver minor), amended into the
-                merge commit, so the installed app knows a newer build is ready.
-              </p>
-            )}
-            <p className="muted">
-              On a conflict the merge is aborted and everything is left as it was. If a check fails the merge stays
-              (local only) and you can undo it here. On success the item is marked done.
-            </p>
-            <div className="review-actions">
-              <button
-                type="button"
-                className="btn primary"
-                disabled={plan.blockers.length > 0 || running}
-                onClick={() => void merge()}
-              >
-                {running ? 'Merging and running checks…' : `Merge into ${plan.baseBranch}`}
-              </button>
-              <button type="button" className="btn ghost" disabled={running} onClick={onClose}>
-                Cancel
-              </button>
-            </div>
-          </>
+          </ul>
         )}
-
-        {result && (
-          <>
-            <div
-              className={`review-flag ${result.outcome === 'merged' ? 'ok' : result.outcome === 'verify-failed' || result.outcome === 'conflict' ? 'warn' : 'bad'}`}
+        <RunLog runs={[...result.runs, ...extra]} />
+        {result.outcome === 'merged' && result.version && (
+          <p className="muted">
+            The version is now {result.version}. For Forge Desk itself, the installed app offers to rebuild and install it
+            once the merge queue is empty.
+          </p>
+        )}
+        {note && <div className="review-flag ok">{note}</div>}
+        <div className="review-actions">
+          {result.outcome === 'conflict' && !note && (
+            <button
+              type="button"
+              className="btn primary"
+              disabled={running}
+              onClick={() =>
+                void step(async () => {
+                  const t = await api.review.requestConflictFix(entry.taskId, result.conflicts)
+                  setNote(`Queued #${t.id} for Claude Code: “${t.title}”.`)
+                  return null
+                })
+              }
             >
-              {result.message}
-            </div>
-            {result.conflicts.length > 0 && (
-              <ul className="review-files">
-                {result.conflicts.map((f) => (
-                  <li key={f} className="mono">
-                    {f}
-                  </li>
-                ))}
-              </ul>
-            )}
-            <RunLog runs={[...result.runs, ...extra]} />
-            {result.outcome === 'merged' && result.version && (
-              <p className="muted">
-                The version is now {result.version}. For Forge Desk itself, the installed app then offers to rebuild and
-                install it.
-              </p>
-            )}
-            {note && <div className="review-flag ok">{note}</div>}
-            <div className="review-actions">
-              {result.outcome === 'conflict' && !note && (
+              Ask Claude Code to resolve
+            </button>
+          )}
+          {entry.source === 'manual' &&
+            result.outcome === 'merged' &&
+            result.followUps.map((cmd) => {
+              const ran = extra.some((r) => r.command === cmd)
+              return (
                 <button
+                  key={cmd}
                   type="button"
-                  className="btn primary"
-                  disabled={running}
-                  onClick={() =>
-                    void step(async () => {
-                      const t = await api.review.requestConflictFix(item.task.id, result.conflicts)
-                      setNote(`Queued #${t.id} for Claude Code: “${t.title}”.`)
-                      return null
-                    })
-                  }
-                >
-                  Ask Claude Code to resolve
-                </button>
-              )}
-              {result.outcome === 'verify-failed' && result.mergeCommit && !note && (
-                <button
-                  type="button"
-                  className="btn danger"
-                  disabled={running}
+                  className="btn"
+                  disabled={running || ran}
                   onClick={() => {
-                    if (window.confirm(`Undo merge ${result.mergeCommit}? (git reset --keep HEAD^1 on ${result.baseBranch})`)) {
-                      void step(() => api.review.undoMerge(item.task.id, result.mergeCommit!), 'Merge undone.')
+                    if (window.confirm(`The report lists a follow-up. Run it now in ${entry.repoPath}?\n\n${cmd}`)) {
+                      void step(() => api.review.runFollowUp(entry.taskId, cmd))
                     }
                   }}
                 >
-                  Undo merge
+                  {ran ? 'Ran' : 'Run'} <code>{cmd}</code>
                 </button>
-              )}
-              {result.outcome === 'merged' &&
-                result.followUps.map((cmd) => {
-                  const ran = extra.some((r) => r.command === cmd)
-                  return (
-                    <button
-                      key={cmd}
-                      type="button"
-                      className="btn"
-                      disabled={running || ran}
-                      onClick={() => {
-                        if (window.confirm(`The report lists a follow-up. Run it now in ${plan?.repoPath}?\n\n${cmd}`)) {
-                          void step(() => api.review.runFollowUp(item.task.id, cmd))
-                        }
-                      }}
-                    >
-                      {ran ? 'Ran' : 'Run'} <code>{cmd}</code>
-                    </button>
-                  )
-                })}
-              <button type="button" className="btn ghost" disabled={running} onClick={onClose}>
-                Close
-              </button>
-            </div>
-          </>
-        )}
+              )
+            })}
+          <button type="button" className="btn ghost" disabled={running} onClick={onClose}>
+            Close
+          </button>
+        </div>
       </div>
     </div>
   )

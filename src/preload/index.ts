@@ -173,6 +173,13 @@ const api: ForgeApi = {
     diff: (taskId) => call(CHANNELS.reviewDiff, taskId),
     plan: (taskId) => call(CHANNELS.reviewPlan, taskId),
     merge: (taskId, expectedTip) => call(CHANNELS.reviewMerge, taskId, expectedTip),
+    queue: () => call(CHANNELS.mergeQueueGet),
+    cancelQueued: (entryId) => call(CHANNELS.mergeQueueCancel, entryId),
+    onQueueChanged: (cb) => {
+      const listener = (): void => cb()
+      ipcRenderer.on(CHANNELS.mergeQueueChanged, listener)
+      return () => ipcRenderer.removeListener(CHANNELS.mergeQueueChanged, listener)
+    },
     undoMerge: (taskId, mergeCommit) => call(CHANNELS.reviewUndoMerge, taskId, mergeCommit),
     runFollowUp: (taskId, command) => call(CHANNELS.reviewRunFollowUp, taskId, command),
     requestConflictFix: (taskId, conflicts) => call(CHANNELS.reviewRequestConflictFix, taskId, conflicts),

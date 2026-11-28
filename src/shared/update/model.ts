@@ -21,6 +21,8 @@ export interface UpdateStatus {
   /** A rebuild is running */
   building: boolean
   checkedAt: string
+  /** Merges still queued / running in the checkout's repo (Forge #325): the banner waits until 0 */
+  mergesPending?: number
 }
 
 /** A semver-minor bump of a repo's package.json (the Review page does one with every merge). */

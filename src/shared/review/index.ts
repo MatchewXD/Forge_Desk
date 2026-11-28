@@ -2,6 +2,7 @@
 // Used by the Electron main process. The renderer imports only model.ts.
 export * from './model.ts'
 export { ReviewService } from './service.ts'
+export { MergeQueue, MERGE_QUEUE_KEY, MERGE_QUEUE_KEEP_FINISHED, type MergeQueueOptions } from './merge-queue.ts'
 export {
   parseReport,
   latestReport,

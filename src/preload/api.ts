@@ -90,7 +90,8 @@ import type {
 import type {
   CommandRun,
   MergePlan,
-  MergeResult,
+  MergeQueueEntry,
+  MergeQueueView,
   ReviewBranchStatus,
   ReviewDiff,
   ReviewItem
@@ -437,8 +438,17 @@ export interface ReviewApi {
   diff(taskId: number): Promise<ReviewDiff>
   /** Exactly what Merge would run, for the confirmation dialog */
   plan(taskId: number): Promise<MergePlan>
-  /** Merge (refuses if the branch tip isn't `expectedTip` any more) and run the checks */
-  merge(taskId: number, expectedTip: string): Promise<MergeResult>
+  /**
+   * Add the item to the merge queue (Forge #325) and return at once: the merge (refuses if the branch
+   * tip isn't `expectedTip` any more) and its checks run in the background, one at a time per repo.
+   */
+  merge(taskId: number, expectedTip: string): Promise<MergeQueueEntry>
+  /** The merge queue (oldest first) and how many are queued / running */
+  queue(): Promise<MergeQueueView>
+  /** Cancel a merge that hasn't started yet */
+  cancelQueued(entryId: number): Promise<MergeQueueEntry>
+  /** Called whenever the merge queue changes */
+  onQueueChanged(cb: () => void): () => void
   /** Undo a merge made here whose checks failed */
   undoMerge(taskId: number, mergeCommit: string): Promise<CommandRun>
   /** Run a follow-up command that the item's report listed */
@@ -791,6 +801,9 @@ export const CHANNELS = {
   updateReadyInstaller: 'update:readyInstaller',
   updateInstall: 'update:install',
   autoMergeGet: 'autoMerge:get',
+  mergeQueueGet: 'mergeQueue:get',
+  mergeQueueCancel: 'mergeQueue:cancel',
+  mergeQueueChanged: 'mergeQueue:changed',
   alertsGet: 'alerts:get',
   syncGet: 'sync:get',
   syncSaveConfig: 'sync:saveConfig',

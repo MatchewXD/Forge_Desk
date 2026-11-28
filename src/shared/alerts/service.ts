@@ -64,6 +64,9 @@ interface AlertState {
   initialized: boolean
   knownBlocked: number[]
   lastAutoMergeEntryId: number
+  /** Merge-queue entries already looked at once finished (Forge #325): the floor id + later ones */
+  lastMergeQueueId?: number
+  seenMergeQueue?: number[]
   /** queue_state.started_at of the session whose stop / death was already alerted */
   queueStoppedFor: string | null
   queueDeadFor: string | null
@@ -320,6 +323,8 @@ export class AlertService {
       const log = this.o.autoMergeLog()
       const maxEntry = log.reduce((m, e) => Math.max(m, e.id), 0)
       const q = tasks.getQueueStatus(now)
+      const mergeQueue = this.mergeQueueEntries()
+      const maxQueued = mergeQueue.reduce((m, e) => Math.max(m, e.id), 0)
 
       if (!s.initialized) {
         // First scan ever: remember what is already there, so turning alerts on doesn't replay history.
@@ -328,6 +333,7 @@ export class AlertService {
           initialized: true,
           knownBlocked: blocked,
           lastAutoMergeEntryId: maxEntry,
+          lastMergeQueueId: maxQueued,
           queueStoppedFor: q.status === 'stopped' ? q.startedAt : null,
           queueDeadFor: null,
           laneStoppedFor: Object.fromEntries(
@@ -350,6 +356,19 @@ export class AlertService {
         add('waiting', `${taskLabel(e.taskId, t?.title ?? e.taskTitle)} waiting: ${plain}`)
       }
       s.lastAutoMergeEntryId = Math.max(s.lastAutoMergeEntryId, maxEntry)
+
+      // 1b. A Review-page merge from the merge queue stopped (Forge #325): one alert each. Auto-merge
+      // stops are covered by 1. Only finished entries are passed, so a running one is seen later.
+      const floor = s.lastMergeQueueId ?? 0
+      const seen = new Set(s.seenMergeQueue ?? [])
+      for (const e of mergeQueue) {
+        if (e.id <= floor || seen.has(e.id) || e.status === 'queued' || e.status === 'running') continue
+        seen.add(e.id)
+        if (e.source !== 'manual' || e.status !== 'stopped') continue
+        const t = tasks.getTask(e.taskId)
+        add('waiting', `${taskLabel(e.taskId, t?.title ?? e.taskTitle)} merge stopped: ${cut(scrubAlertText(e.message ?? 'see the Review page'), 90)}`)
+      }
+      s.seenMergeQueue = [...seen].sort((a, b) => a - b).slice(-100)
 
       // 2. Tasks that became blocked since the last scan.
       const known = new Set(s.knownBlocked)
@@ -409,6 +428,18 @@ export class AlertService {
       this.saveState(s)
       return { queued }
     })
+  }
+
+  /** The merge queue's entries (app_settings `mergeQueue`, Forge #325), oldest first; [] when none. */
+  private mergeQueueEntries(): { id: number; taskId: number; taskTitle: string; source: string; status: string; message: string | null }[] {
+    const row = this.o.db.prepare("SELECT value FROM app_settings WHERE key = 'mergeQueue'").get() as { value: string } | undefined
+    if (!row) return []
+    try {
+      const v = JSON.parse(row.value) as { entries?: unknown }
+      return Array.isArray(v.entries) ? (v.entries as never) : []
+    } catch {
+      return []
+    }
   }
 
   private todoQueueCount(): number {

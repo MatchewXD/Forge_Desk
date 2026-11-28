@@ -67,7 +67,7 @@ import {
   defaultDbPath,
   type QueuePick
 } from '../src/shared/db/index.ts'
-import { AutoMergePipeline, AutoMergeStore, ReviewService } from '../src/shared/review/index.ts'
+import { AutoMergePipeline, AutoMergeStore, MergeQueue, ReviewService } from '../src/shared/review/index.ts'
 import { WindowsCredentialStore } from '../src/shared/db/watch-keystore.ts'
 import { ALERTS_CREDENTIAL_TARGET, AlertService } from '../src/shared/alerts/index.ts'
 import { QUEUE_EMPTY_MESSAGE, notify, queueStoppedMessage } from './notify.ts'
@@ -141,7 +141,9 @@ const laneFields = laneProject ? { lane: laneProject.id, laneProject: laneProjec
 
 function pipeline(log?: (line: string) => void): AutoMergePipeline {
   const review = new ReviewService(repo)
-  return new AutoMergePipeline({ store: autoMerge, review, tasks: repo, dbPath, log })
+  // Forge #325: the merge step takes its turn in the merge queue the Review page uses.
+  const mergeQueue = new MergeQueue({ db, tasks: repo, review })
+  return new AutoMergePipeline({ store: autoMerge, review, tasks: repo, dbPath, log, mergeQueue })
 }
 
 function autoMergeLogPath(taskId: number): string {
