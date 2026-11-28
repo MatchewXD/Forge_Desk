@@ -230,7 +230,8 @@ export class AutoMergeStore {
   }
 }
 
-function processAlive(pid: number): boolean {
+/** Is a process still running? (also the merge queue's liveness check, Forge #325) */
+export function processAlive(pid: number): boolean {
   if (!Number.isInteger(pid) || pid <= 0) return false
   try {
     process.kill(pid, 0) // signal 0 = existence check only

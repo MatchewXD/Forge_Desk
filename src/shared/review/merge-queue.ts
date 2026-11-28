@@ -17,6 +17,7 @@ import { TaskError, normalizeRepoPath, type TaskRepository } from '../db/reposit
 import { baseBranch, isAncestor, gitOut } from './git.ts'
 import type { MergeQueueEntry, MergeQueueSource, MergeQueueView, MergeResult } from './model.ts'
 import type { ReviewService } from './service.ts'
+import { processAlive } from './automerge.ts'
 
 export const MERGE_QUEUE_KEY = 'mergeQueue'
 /** Finished entries kept for the list (newest). */
@@ -42,16 +43,6 @@ export interface MergeQueueOptions {
   sleep?: (ms: number) => Promise<void>
 }
 
-function defaultAlive(pid: number): boolean {
-  if (!Number.isInteger(pid) || pid <= 0) return false
-  try {
-    process.kill(pid, 0) // signal 0 = existence check only
-    return true
-  } catch (err) {
-    return (err as NodeJS.ErrnoException).code === 'EPERM'
-  }
-}
-
 const isActive = (e: MergeQueueEntry): boolean => e.status === 'queued' || e.status === 'running'
 
 /** Keep stored results small: each run's output cut to its last 4,000 characters. */
@@ -68,7 +59,7 @@ export class MergeQueue {
     this.o = {
       pid: process.pid,
       now: () => new Date(),
-      alive: defaultAlive,
+      alive: processAlive,
       sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
       ...opts
     }

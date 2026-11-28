@@ -6630,3 +6630,10 @@ a.brief-line-link:hover {
 .merge-queue-line.status-merged .merge-queue-label { color: var(--success); }
 .merge-queue-state { display: flex; gap: 12px; align-items: baseline; }
 .merge-queue-cancel { margin-left: auto; }
+/* Settings › Sync + sidebar sync badge (Forge #303) */
+.sync-badge { width: 100%; text-align: left; cursor: pointer; font: inherit; background: transparent; margin-top: 4px; }
+.sync-warning { border-left: 3px solid var(--warning); padding: 6px 10px; background: rgba(240, 180, 60, 0.08); color: var(--text-2); }
+.sync-error { color: var(--danger); }
+.sync-status { margin: 4px 0 8px; padding-left: 18px; }
+.sync-first-upload { margin-top: 8px; }
+.sync-conflicts { margin-top: 10px; }

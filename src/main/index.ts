@@ -142,6 +142,7 @@ import {
 } from '../shared/update/app-identity.ts'
 import { BriefService } from '../shared/brief/index.ts'
 import { ALERTS_CREDENTIAL_TARGET, AlertService, type AlertConfig, type AlertSettings } from '../shared/alerts/index.ts'
+import { SYNC_REFRESH_TOKEN_TARGET, SyncService, type SyncConfig, type SyncRunSummary } from '../shared/sync/index.ts'
 import { UPDATE_CHECK_MINUTES, UpdateService, installerFileName, type UpdateStatus } from '../shared/update/index.ts'
 import { AnthropicSummaryClient, validateApiKey } from '../shared/db/watch-anthropic.ts'
 import { CHANNELS, type IpcResult, type WatchSummarizerStatus } from '../preload/api'
@@ -176,6 +177,8 @@ let brief: BriefService
 let alerts: AlertService
 /** The merge queue (Forge #325): Review-page merges run in the background, one at a time per repo. */
 let mergeQueue: MergeQueue
+/** Settings › Sync (Forge #303): the phone-sync connection; refresh token in Credential Manager only. */
+let sync: SyncService
 let updates: UpdateService
 let lastUpdate: UpdateStatus | null = null
 let summarizer: WatchSummarizer
@@ -482,6 +485,29 @@ function scheduleMergeQueue(): void {
   mergeQueue.recover()
   pumpMergeQueue()
   setInterval(pumpMergeQueue, 5_000)
+// ---- Sync (Forge #303): every 5 s ask whether a sync is due (start, every 60 s, 3 s after a local change) ----
+/** After a sync run (or a connection change): tell the renderer; pulled rows also refresh the board. */
+function syncFinished(r: SyncRunSummary | null): void {
+  mainWindow?.webContents.send(CHANNELS.syncChanged)
+  if (r && r.pulled > 0) mainWindow?.webContents.send(CHANNELS.dbChanged)
+}
+
+function scheduleSync(): void {
+  let busy = false
+  const tick = async (): Promise<void> => {
+    if (busy) return
+    busy = true
+    try {
+      const r = await sync.tick()
+      if (r) syncFinished(r)
+    } catch {
+      // never breaks the app: the next tick tries again
+    } finally {
+      busy = false
+    }
+  }
+  setTimeout(() => void tick(), 10_000)
+  setInterval(() => void tick(), 5_000)
 }
 
 // ---- Phone alerts (Forge #315): scan the board and send what's new every 30 s ----
@@ -945,6 +971,28 @@ function registerIpc(dbPath: string): void {
   handle(CHANNELS.updateInstall, () => installReady())
   // Auto-merge mode (Forge #207)
   handle(CHANNELS.alertsGet, () => alerts.overview())
+  // Settings › Sync (Forge #303)
+  const syncAction = async <T>(fn: () => Promise<T>): Promise<T> => {
+    try {
+      return await fn()
+    } finally {
+      syncFinished(null)
+    }
+  }
+  handle(CHANNELS.syncGet, () => sync.overview())
+  handle(CHANNELS.syncSaveConfig, (config: SyncConfig) => syncAction(async () => (sync.saveConfig(config), sync.overview())))
+  handle(CHANNELS.syncRemoveConfig, () => syncAction(() => sync.removeConfig()))
+  handle(CHANNELS.syncSignIn, (email: string, password: string) => syncAction(() => sync.signIn(email, password)))
+  handle(CHANNELS.syncSignOut, () => syncAction(() => sync.signOut()))
+  handle(CHANNELS.syncFirstUploadSummary, () => sync.firstUploadSummary())
+  const syncRun = async (fn: () => Promise<SyncRunSummary>): Promise<SyncRunSummary> => {
+    const r = await fn()
+    syncFinished(r)
+    return r
+  }
+  handle(CHANNELS.syncFirstUpload, () => syncRun(() => sync.firstUpload()))
+  handle(CHANNELS.syncNow, () => syncRun(() => sync.syncNow()))
+  handle(CHANNELS.syncReuploadAll, () => syncRun(() => sync.reuploadAll()))
   handle(CHANNELS.alertsSaveSettings, (patch: Partial<Omit<AlertSettings, 'configured'>>) => alerts.saveSettings(patch))
   handle(CHANNELS.alertsSaveConfig, (config: AlertConfig) => alerts.saveConfig(config))
   handle(CHANNELS.alertsRemoveConfig, () => alerts.removeConfig())
@@ -1318,6 +1366,11 @@ app.whenReady().then(() => {
     autoMergeLog: () => autoMerge.log(),
     store: new WindowsCredentialStore(ALERTS_CREDENTIAL_TARGET, 'ntfy server and topic for Forge Desk phone alerts')
   })
+  sync = new SyncService({
+    db,
+    dir: dirname(dbPath === ':memory:' ? defaultThumbBase() : dbPath),
+    store: new WindowsCredentialStore(SYNC_REFRESH_TOKEN_TARGET, 'Forge Desk sync sign-in (Supabase refresh token)')
+  })
   // Only the installed app offers a rebuild; a dev run is the checkout itself.
   updates = new UpdateService({
     installedVersion: app.getVersion(),
@@ -1393,6 +1446,7 @@ app.whenReady().then(() => {
     scheduleDailyBackups(dbPath)
     schedulePhoneAlerts()
     scheduleMergeQueue()
+    scheduleSync()
   }
 
   app.on('activate', () => {

@@ -98,6 +98,7 @@ import type {
 } from '../shared/review/model.ts'
 import type { Brief } from '../shared/brief/model.ts'
 import type { AlertConfig, AlertSendResult, AlertSettings, AlertsOverview } from '../shared/alerts/model.ts'
+import type { FirstUploadSummary, SyncConfig, SyncOverview, SyncRunSummary } from '../shared/sync/model.ts'
 import type {
   AutoMergeEntry,
   AutoMergeSettings,
@@ -299,6 +300,8 @@ export interface ForgeApi {
   update: UpdateApi
   autoMerge: AutoMergeApi
   alerts: AlertsApi
+  /** Settings › Sync (Forge #303): the phone-sync connection. Tokens never reach the renderer. */
+  sync: SyncApi
   ideas: IdeasApi
   time: TimeApi
   dayJob: DayJobApi
@@ -494,6 +497,24 @@ export interface AlertsApi {
   removeConfig(): Promise<AlertsOverview>
   /** Send a test message now (quiet hours don't apply); with `config`, to those unsaved values */
   sendTest(config?: AlertConfig): Promise<AlertSendResult>
+}
+
+/** Settings › Sync (Forge #303). The password goes to the main process only for sign-in; tokens never come back. */
+export interface SyncApi {
+  get(): Promise<SyncOverview>
+  /** Validate and save the Project URL + publishable key (secret / service-role keys are refused) */
+  saveConfig(config: SyncConfig): Promise<SyncOverview>
+  /** Sign out and forget the connection */
+  removeConfig(): Promise<SyncOverview>
+  signIn(email: string, password: string): Promise<SyncOverview>
+  signOut(): Promise<SyncOverview>
+  firstUploadSummary(): Promise<FirstUploadSummary>
+  /** Switch sync on, upload the whole board, sync */
+  firstUpload(): Promise<SyncRunSummary>
+  syncNow(): Promise<SyncRunSummary>
+  reuploadAll(): Promise<SyncRunSummary>
+  /** Called after every sync run (and connection change) */
+  onChanged(cb: () => void): () => void
 }
 
 export interface AutoMergeApi {
@@ -784,6 +805,16 @@ export const CHANNELS = {
   mergeQueueCancel: 'mergeQueue:cancel',
   mergeQueueChanged: 'mergeQueue:changed',
   alertsGet: 'alerts:get',
+  syncGet: 'sync:get',
+  syncSaveConfig: 'sync:saveConfig',
+  syncRemoveConfig: 'sync:removeConfig',
+  syncSignIn: 'sync:signIn',
+  syncSignOut: 'sync:signOut',
+  syncFirstUploadSummary: 'sync:firstUploadSummary',
+  syncFirstUpload: 'sync:firstUpload',
+  syncNow: 'sync:now',
+  syncReuploadAll: 'sync:reuploadAll',
+  syncChanged: 'sync:changed',
   alertsSaveSettings: 'alerts:saveSettings',
   alertsSaveConfig: 'alerts:saveConfig',
   alertsRemoveConfig: 'alerts:removeConfig',
