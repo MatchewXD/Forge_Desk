@@ -453,12 +453,16 @@ export interface ReviewApi {
   /**
    * Add the item to the merge queue (Forge #325) and return at once: the merge (refuses if the branch
    * tip isn't `expectedTip` any more) and its checks run in the background, one at a time per repo.
+   * Returns the entry's state right after the queue was pumped: a merge that stops at once (a
+   * conflict) comes back already `stopped` (Forge #339).
    */
   merge(taskId: number, expectedTip: string): Promise<MergeQueueEntry>
   /** The merge queue (oldest first) and how many are queued / running */
   queue(): Promise<MergeQueueView>
   /** Cancel a merge that hasn't started yet */
   cancelQueued(entryId: number): Promise<MergeQueueEntry>
+  /** Hide a finished merge's result on its card (Forge #339) */
+  dismissQueued(entryId: number): Promise<MergeQueueEntry>
   /** Called whenever the merge queue changes */
   onQueueChanged(cb: () => void): () => void
   /** Undo a merge made here whose checks failed */
@@ -870,6 +874,7 @@ export const CHANNELS = {
   autoMergeGet: 'autoMerge:get',
   mergeQueueGet: 'mergeQueue:get',
   mergeQueueCancel: 'mergeQueue:cancel',
+  mergeQueueDismiss: 'mergeQueue:dismiss',
   mergeQueueChanged: 'mergeQueue:changed',
   alertsGet: 'alerts:get',
   syncGet: 'sync:get',

@@ -365,7 +365,7 @@ export class ReviewService {
           )
           return result({
             outcome: 'conflict',
-            message: `Conflicts in ${conflicts.length} file(s). The merge was aborted; ${base} is unchanged.`,
+            message: `Conflict in ${conflicts.slice(0, 6).join(', ')}${conflicts.length > 6 ? ', …' : ''}. The merge was aborted; ${base} is unchanged.`,
             conflicts,
             runs
           })

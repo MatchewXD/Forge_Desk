@@ -186,6 +186,8 @@ export interface MergeQueueEntry {
   message: string | null
   /** The merge result (runs trimmed), for the result dialog */
   result: MergeResult | null
+  /** When Matt dismissed a stopped result on its card (Forge #339); missing / null = still shown */
+  dismissedAt?: string | null
 }
 
 export interface MergeQueueView {
@@ -199,11 +201,80 @@ export function mergeQueueLabel(e: MergeQueueEntry, all: MergeQueueEntry[]): str
   if (e.status === 'running') return `Merging… (${e.step ?? 'starting'})`
   if (e.status === 'merged') return 'Merged ✓'
   if (e.status === 'cancelled') return 'Cancelled'
-  if (e.status === 'stopped') return `Stopped: ${e.message ?? 'see the task'}`
+  if (e.status === 'stopped') return `Stopped: ${mergeStopReason(e)}`
   const ahead = all.filter((x) => (x.status === 'queued' || x.status === 'running') && x.id < e.id && sameRepo(x.repoPath, e.repoPath)).length
   const n = ahead + 1
   const ord = n === 1 ? '1st' : n === 2 ? '2nd' : n === 3 ? '3rd' : `${n}th`
   return `Queued (${ord})`
+}
+
+/** Why a stopped merge stopped, short: "conflict in CLAUDE.md", else its message (Forge #339). */
+export function mergeStopReason(e: MergeQueueEntry): string {
+  const files = e.result?.outcome === 'conflict' ? e.result.conflicts : []
+  if (files.length) {
+    const shown = files.slice(0, 3).join(', ') + (files.length > 3 ? ` and ${files.length - 3} more` : '')
+    return `conflict in ${shown}`
+  }
+  return e.message ?? 'see the task'
+}
+
+/** A finished entry whose result the card should still show: not cancelled, not dismissed (Forge #339). */
+export function mergeEntryShown(e: MergeQueueEntry | null): boolean {
+  return Boolean(e && e.status !== 'cancelled' && !e.dismissedAt)
+}
+
+/**
+ * Before queueing a merge again (Forge #339): the conflicting files when it would only stop on a
+ * conflict again: its last merge stopped on a conflict (not dismissed) and the branch hasn't moved
+ * since (`currentTip`), or git predicts conflicts right now. Null = go ahead.
+ */
+export function mergeConflictGate(
+  last: MergeQueueEntry | null,
+  currentTip: string | null,
+  predicted: string[] = []
+): { files: string[]; lastStopped: boolean } | null {
+  const sameTip = !currentTip || !last || shortSha(last.tip) === shortSha(currentTip)
+  if (last && last.status === 'stopped' && !last.dismissedAt && last.result?.outcome === 'conflict' && sameTip) {
+    return { files: last.result.conflicts, lastStopped: true }
+  }
+  if (predicted.length) return { files: predicted, lastStopped: false }
+  return null
+}
+
+function shortSha(s: string): string {
+  return s.trim().toLowerCase().slice(0, 7)
+}
+
+/** A toast for a finished merge: "Merge of #12 stopped: conflict in CLAUDE.md" / "#12 merged". */
+export function mergeFinishedNotice(e: MergeQueueEntry): { kind: 'info' | 'error'; text: string } | null {
+  if (e.status === 'merged') return { kind: 'info', text: `#${e.taskId} ${e.taskTitle} merged${e.result?.version ? ` (version ${e.result.version})` : ''}.` }
+  if (e.status === 'stopped') return { kind: 'error', text: `Merge of #${e.taskId} ${e.taskTitle} stopped: ${mergeStopReason(e)}.` }
+  return null
+}
+
+/**
+ * Which entries just finished and should get a toast (Forge #339): manual entries this window saw
+ * queued / running before (`seenActive`) or added itself (`watched`), now merged or stopped, and not
+ * announced yet (`announced`). Updates the sets; returns the entries to announce.
+ */
+export function mergeQueueFinishedSince(
+  entries: MergeQueueEntry[],
+  state: { seenActive: Set<number>; watched: Set<number>; announced: Set<number> }
+): MergeQueueEntry[] {
+  const out: MergeQueueEntry[] = []
+  for (const e of entries) {
+    if (e.status === 'queued' || e.status === 'running') {
+      state.seenActive.add(e.id)
+      continue
+    }
+    if (e.source !== 'manual' || state.announced.has(e.id)) continue
+    if (!state.seenActive.has(e.id) && !state.watched.has(e.id)) continue
+    state.announced.add(e.id)
+    state.seenActive.delete(e.id)
+    state.watched.delete(e.id)
+    if (e.status === 'merged' || e.status === 'stopped') out.push(e)
+  }
+  return out
 }
 
 function sameRepo(a: string, b: string): boolean {
