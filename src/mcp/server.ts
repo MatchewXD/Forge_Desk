@@ -7,6 +7,7 @@
 // DB:    %APPDATA%\ForgeDesk\forge-desk.db, or FORGE_DESK_DB to override.
 //
 // stdout is the MCP channel — log only to stderr.
+import { dirname } from 'node:path'
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js'
@@ -64,6 +65,7 @@ import { DpapiCredentialStore, EMAIL_CATEGORIES, EmailService } from '../shared/
 import { MoneyService, getMoneyAiAccess, moneySummaryForAi } from '../shared/money/index.ts'
 import { BriefService, briefToText } from '../shared/brief/index.ts'
 import { AutoMergeStore } from '../shared/review/index.ts'
+import { SYNC_REFRESH_TOKEN_TARGET, SyncService, getSyncState, listConflicts } from '../shared/sync/index.ts'
 
 // Who this server speaks for: authors notes when add_note gets no explicit author.
 // Set FORGE_DESK_AGENT=claude-code in Claude Code's config; Claude Desktop uses the default.
@@ -147,9 +149,62 @@ const brief = new BriefService(db, {
 
 const server = new McpServer({ name: 'forge-desk', version: '0.1.0' })
 
+// Phone sync (Forge #304, docs/SYNC_PLAN.md section 8): when Settings › Sync is set up and the app
+// isn't syncing (last pull older than 2 min, nobody holds the lease), pull once before a tool runs,
+// at most 4 s (offline / slow = answer from local data). Not set up = one file check, nothing else.
+const SYNC_STALE_MS = 2 * 60_000
+const SYNC_WAIT_MS = 4_000
+const sync = new SyncService({
+  db,
+  dir: dirname(dbPath),
+  store: new WindowsCredentialStore(credPrefix ? `${credPrefix}/Sync refresh token` : SYNC_REFRESH_TOKEN_TARGET, 'Forge Desk sync sign-in (Supabase refresh token)'),
+  holder: `mcp:${process.pid}`
+})
+async function syncTick(): Promise<void> {
+  if (dbPath === ':memory:') return
+  try {
+    const r = await sync.syncIfStale({ maxAgeMs: SYNC_STALE_MS, timeoutMs: SYNC_WAIT_MS })
+    if (r && r.status !== 'ok' && r.status !== 'skipped') console.error(`[forge-desk-mcp] sync ${r.status}: ${r.reason ?? ''}`)
+  } catch (err) {
+    console.error('[forge-desk-mcp] sync failed:', err instanceof Error ? err.message : err)
+  }
+}
+
+type SyncMark = { uid: string | null; syncState: 'synced' | 'pending' | 'conflict' }
+/**
+ * `uid` + `syncState` per item for list_tasks / get_task (Forge #304): pending = a local change still
+ * waiting to be pushed, conflict = an open sync conflict, else synced. Only while sync is on (off =
+ * the answers stay exactly as before).
+ */
+function syncMarks(): ((id: number) => SyncMark) | null {
+  if (!getSyncState(db).enabled) return null
+  const uids = new Map((db.prepare('SELECT id, uid FROM tasks').all() as { id: number; uid: string | null }[]).map((r) => [r.id, r.uid]))
+  const pending = new Set((db.prepare("SELECT uid FROM sync_outbox WHERE table_name = 'tasks'").all() as { uid: string }[]).map((r) => r.uid))
+  const conflicts = new Set(listConflicts(db).filter((c) => c.table === 'tasks' && !c.resolvedAt).map((c) => c.uid))
+  return (id) => {
+    const uid = uids.get(id) ?? null
+    return { uid, syncState: uid && conflicts.has(uid) ? 'conflict' : uid && pending.has(uid) ? 'pending' : 'synced' }
+  }
+}
+/** Add the marks to an item and (recursively) its children / ancestors. */
+function marked<T>(value: T, mark: (id: number) => SyncMark): T {
+  if (Array.isArray(value)) return value.map((v) => marked(v, mark)) as T
+  if (!value || typeof value !== 'object') return value
+  const o = value as Record<string, unknown>
+  const out: Record<string, unknown> = { ...o }
+  if (typeof o.id === 'number' && typeof o.level === 'string') Object.assign(out, mark(o.id))
+  for (const k of ['children', 'ancestors', 'task']) if (k in o) out[k] = marked(o[k], mark)
+  return out as T
+}
+function withSync<T>(value: T): T {
+  const mark = syncMarks()
+  return mark ? marked(value, mark) : value
+}
+
 /** Run a repository call and return its result as JSON (or a tool error). */
 async function run(fn: () => unknown): Promise<CallToolResult> {
   dayJobTick()
+  await syncTick()
   try {
     const result = await fn()
     return { content: [{ type: 'text', text: JSON.stringify(result ?? { ok: true }, null, 2) }] }
@@ -245,7 +300,7 @@ server.registerTool(
   },
   (a) =>
     run(() =>
-      a.tree
+      withSync(a.tree
         ? repo.getTree({ rootId: a.root_id, view: a.view, assignee: a.assignee })
         : repo.listTasks({
             parentId: a.parent_id,
@@ -256,7 +311,7 @@ server.registerTool(
             assignee: a.assignee,
             underId: a.under_id,
             repoPath: a.repo_path
-          })
+          }))
     )
 )
 
@@ -272,7 +327,7 @@ server.registerTool(
     inputSchema: { id },
     annotations: { readOnlyHint: true }
   },
-  (a) => run(() => repo.getTaskDetail(a.id))
+  (a) => run(() => withSync(repo.getTaskDetail(a.id)))
 )
 
 server.registerTool(
