@@ -16,6 +16,7 @@ import {
   openDatabase,
   saveForLaterAndSync,
   syncWatchLater,
+  dropReorder,
   type FeedVideo,
   type PlaylistSettings
 } from '../src/shared/db/index.ts'
@@ -188,6 +189,40 @@ try {
     await assert.rejects(fresh.addVideo('aaaaaaaaaa2'), /expired or was removed: connect YouTube again/)
     const st = await fresh.disconnect()
     assert.deepEqual(st, { configured: false, connected: false, playlist: null })
+  })
+
+  await test('Forge #337: drag to reorder (down one, to the end, up), a sign-in with no code doesn’t hang, Retry after disconnecting, twins leave too', async () => {
+    assert.deepEqual(dropReorder(['a', 'b', 'c'], 'a', 'b'), ['b', 'a', 'c'], 'down one place')
+    assert.deepEqual(dropReorder(['a', 'b', 'c'], 'a', 'c'), ['b', 'c', 'a'], 'to the end')
+    assert.deepEqual(dropReorder(['a', 'b', 'c'], 'c', 'a'), ['c', 'a', 'b'], 'to the top')
+    assert.deepEqual(dropReorder(['a', 'b'], 'a', 'a'), ['a', 'b'])
+    // A redirect with the right state but neither a code nor an error answers at once instead of hanging.
+    await store.set(JSON.stringify({ clientId: '123-abc.apps.googleusercontent.com', clientSecret: SECRET, refreshToken: null }))
+    const noCode = new YoutubePlaylistService({
+      store,
+      settings,
+      fetch: fakeFetch as never,
+      signInTimeoutMs: 60_000,
+      openBrowser: async (url) => {
+        const u = new URL(url)
+        await fetch(`${u.searchParams.get('redirect_uri')}/?state=${u.searchParams.get('state')}`)
+      }
+    })
+    const t = Date.now()
+    await assert.rejects(noCode.connect(), /no sign-in code/)
+    assert.ok(Date.now() - t < 5_000, 'answered at once')
+    // Retry once YouTube isn't set up any more: the old failure is cleared, not left as "failed".
+    await noCode.disconnect()
+    watch.setWatchLaterYoutube('aaaaaaaaaa2', 'failed', 'YouTube: quotaExceeded')
+    const item = watch.listWatchLater().find((i) => i.video.videoId === 'aaaaaaaaaa2')!
+    const r = await syncWatchLater(watch, noCode, item)
+    assert.deepEqual([r.youtube, r.youtubeError], ['none', null])
+    // An unsure Patreon twin of a saved YouTube video leaves the Watch List too (and back again when unsaved).
+    db.prepare(
+      `INSERT INTO watch_videos (video_id, channel_id, title, description, url, thumbnail_url, published_at, is_short, status, first_seen_at, source, media, match_video_id, match_sure)
+       VALUES ('patreon:twin2', ?, 'Episode two (Patreon)', '', 'https://www.patreon.com/posts/2', NULL, ?, 0, 'unwatched', ?, 'patreon', 'audio', 'aaaaaaaaaa2', 0)`
+    ).run(CH, t0.toISOString(), t0.toISOString())
+    assert.ok(!watch.getWatchList().unwatched.some((v) => v.videoId === 'patreon:twin2'), 'twin of a saved video is hidden')
   })
 
   await test('no token or client secret in any log line or message', () => {

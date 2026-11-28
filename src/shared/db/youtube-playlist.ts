@@ -143,13 +143,20 @@ export class YoutubePlaylistService {
         }
         if (u.searchParams.get('state') !== state) return done(false, 'This sign-in link doesn’t belong to Forge Desk. Close this tab.')
         const err = u.searchParams.get('error')
-        clearTimeout(timer)
+        const c = u.searchParams.get('code')
+        // Settle only on an answer (a code or an error); anything else keeps waiting until the timeout,
+        // so Connect YouTube can never hang (Forge #337).
         if (err) {
+          clearTimeout(timer)
           done(false, 'YouTube wasn’t connected. You can close this tab.')
           return reject(new YoutubePlaylistError(`Google said: ${scrub(err)}`))
         }
-        const c = u.searchParams.get('code')
-        if (!c) return done(false, 'No code from Google. Close this tab and try again.')
+        if (!c) {
+          clearTimeout(timer)
+          done(false, 'No code from Google. Close this tab and try again.')
+          return reject(new YoutubePlaylistError('Google sent no sign-in code. Try Connect YouTube again.'))
+        }
+        clearTimeout(timer)
         done(true, 'YouTube is connected to Forge Desk. You can close this tab.')
         resolve({ code: c, redirectUri })
       })
@@ -300,7 +307,11 @@ export async function syncWatchLater(
   const id = item.video.videoId
   if (item.video.source !== 'youtube' || item.youtube === 'added') return item
   const st = youtube ? await youtube.status().catch(() => null) : null
-  if (!st?.configured) return item
+  if (!st?.configured) {
+    // Not set up (any more): nothing to retry, and an old failure is no longer true.
+    if (item.youtubeError || item.youtube === 'failed') watch.setWatchLaterYoutube(id, 'none')
+    return watch.listWatchLater().find((i) => i.video.videoId === id) ?? item
+  }
   try {
     if (!st.connected) throw new YoutubePlaylistError('YouTube isn’t connected (Watch later › YouTube playlist › Connect YouTube).')
     await youtube!.addVideo(id)

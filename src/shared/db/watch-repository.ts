@@ -212,7 +212,10 @@ const READ = `(c.mode = 'summarize' AND COALESCE(s.status, '') IN ('pending','do
 /** Watch later (Forge #328): the saved list lives in app_settings `watch.later` (JSON array). */
 export const WATCH_LATER_KEY = 'watch.later'
 // Saved videos stay unwatched but leave the Watch List / Read list and the counts.
-const NOT_LATER = `v.video_id NOT IN (SELECT json_extract(j.value, '$.videoId') FROM app_settings a, json_each(a.value) j WHERE a.key = '${WATCH_LATER_KEY}')`
+const LATER_IDS = `(SELECT json_extract(j.value, '$.videoId') FROM app_settings a, json_each(a.value) j WHERE a.key = '${WATCH_LATER_KEY}')`
+// …and so does an unsure Patreon / YouTube twin of a saved video (Forge #337).
+const NOT_LATER = `(v.video_id NOT IN ${LATER_IDS} AND COALESCE(v.match_video_id, '') NOT IN ${LATER_IDS}
+  AND v.video_id NOT IN (SELECT t.match_video_id FROM watch_videos t WHERE t.match_video_id IS NOT NULL AND t.video_id IN ${LATER_IDS}))`
 
 interface LaterEntry {
   videoId: string

@@ -542,6 +542,18 @@ export interface WatchVideo {
 /** Watch later (Forge #328): did the video also go onto Matt's YouTube playlist? */
 export type WatchLaterYoutubeStatus = 'none' | 'added' | 'failed'
 
+/**
+ * Drag-and-drop order (Forge #337): dropping `from` on `to` puts it in `to`'s place: below it when
+ * dragging down, above it when dragging up, so an item can move down one place or to the very end.
+ */
+export function dropReorder(ids: readonly string[], from: string, to: string): string[] {
+  if (from === to || !ids.includes(from) || !ids.includes(to)) return [...ids]
+  const down = ids.indexOf(from) < ids.indexOf(to)
+  const next = ids.filter((id) => id !== from)
+  next.splice(next.indexOf(to) + (down ? 1 : 0), 0, from)
+  return next
+}
+
 /** A video saved with Watch later (it leaves the Watch List until watched or removed). */
 export interface WatchLaterItem {
   video: WatchVideo

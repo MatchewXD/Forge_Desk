@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import type { HotTopicSettings, HotTopicStats, WatchChannel, WatchChannelMode, WatchLaterItem, WatchVideo } from '@shared/db/model.ts'
 import type { YoutubePlaylistStatus } from '@shared/db/youtube-playlist-model.ts'
-import { DEFAULT_WATCH_BACKFILL_HOURS, SUMMARY_MODELS, WATCH_BACKFILL_MAX_HOURS, WATCH_CHECK_INTERVAL_MINUTES } from '@shared/db/model.ts'
+import { DEFAULT_WATCH_BACKFILL_HOURS, SUMMARY_MODELS, dropReorder, WATCH_BACKFILL_MAX_HOURS, WATCH_CHECK_INTERVAL_MINUTES } from '@shared/db/model.ts'
 import { useForge } from '../store'
 import { loadPref, savePref } from '../lib'
 
@@ -315,9 +315,10 @@ function WatchLaterTab(props: { items: WatchLaterItem[] }): React.JSX.Element {
     void fn()
       .then(() => done && notify({ kind: 'info', text: done }))
       .catch((e) => notify({ kind: 'error', text: cleanError(e) }))
+  // Dropping on an item puts the dragged one in its place: below it when dragging down, above it when
+  // dragging up (so an item can move down one place, or to the very end).
   const move = (from: string, to: string): void => {
-    const next = shown.filter((id) => id !== from)
-    next.splice(next.indexOf(to), 0, from)
+    const next = dropReorder(shown, from, to)
     setOrder(next)
     act(() => window.forge.watchLater.reorder(next))
   }
