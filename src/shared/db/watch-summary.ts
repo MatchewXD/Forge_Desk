@@ -82,7 +82,7 @@ export interface SummaryCall {
   outputTokens: number
   costUsd: number
   /** What the call was for (default 'summary'); hot-topic calls carry their topic */
-  purpose?: 'summary' | 'topics' | 'research'
+  purpose?: 'summary' | 'topics' | 'research' | 'ai_news'
   topicId?: number | null
   webSearches?: number
 }

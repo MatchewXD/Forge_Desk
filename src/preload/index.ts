@@ -221,6 +221,22 @@ const api: ForgeApi = {
       return () => ipcRenderer.removeListener(CHANNELS.syncChanged, listener)
     }
   },
+  aiNews: {
+    get: () => call(CHANNELS.aiNewsGet),
+    refresh: () => call(CHANNELS.aiNewsRefresh),
+    gotIt: (id) => call(CHANNELS.aiNewsGotIt, id),
+    mute: (id) => call(CHANNELS.aiNewsMute, id),
+    restore: (id) => call(CHANNELS.aiNewsRestore, id),
+    setSaved: (id, saved) => call(CHANNELS.aiNewsSetSaved, id, saved),
+    addToIdeas: (id) => call(CHANNELS.aiNewsAddToIdeas, id),
+    addFeed: (url, title) => call(CHANNELS.aiNewsAddFeed, url, title),
+    removeFeed: (id) => call(CHANNELS.aiNewsRemoveFeed, id),
+    onChanged: (cb) => {
+      const listener = (): void => cb()
+      ipcRenderer.on(CHANNELS.aiNewsChanged, listener)
+      return () => ipcRenderer.removeListener(CHANNELS.aiNewsChanged, listener)
+    }
+  },
   alerts: {
     get: () => call(CHANNELS.alertsGet),
     saveSettings: (patch) => call(CHANNELS.alertsSaveSettings, patch),

@@ -1,5 +1,6 @@
 // Node-only: builds the Brief ("Since you were last here") from the repositories, and keeps the
 // last-visit time in app_settings so the app and the MCP server share it.
+import { AI_NEWS_BRIEF_CARDS, type AiNewsCard } from '../db/ai-news-model.ts'
 import type { DatabaseSync } from 'node:sqlite'
 import { addDays, toLocalDateString } from '../db/dates.ts'
 import type { CalendarEvent, HotTopic, Idea, WeekTime } from '../db/model.ts'
@@ -76,6 +77,8 @@ export interface BriefServiceOptions {
   hotTopics?: HotTopicSourceLike | null
   health?: HealthSourceLike | null
   autoMerges?: AutoMergeSourceLike | null
+  /** AI News (Forge #326): the Brief shows the top new cards */
+  aiNews?: { top(n?: number): AiNewsCard[] } | null
   /** Cards to build (default BRIEF_CARDS) */
   providers?: BriefCardProvider[]
   /** Don't hold the Brief up longer than this for the website (default 4 s); its card is skipped instead */
@@ -187,7 +190,8 @@ export class BriefService {
       dayJob: sync(o.dayJob ? () => o.dayJob!.getWeek(today) : null),
       ideas: sync(o.ideas ? () => ({ inbox: o.ideas!.counts().inbox, newest: o.ideas!.search({ limit: 50 }).ideas }) : null),
       health: sync(o.health ? () => o.health!.getToday(now) : null),
-      autoMerges: sync(o.autoMerges ? () => o.autoMerges!.onDay(today) : null)
+      autoMerges: sync(o.autoMerges ? () => o.autoMerges!.onDay(today) : null),
+      aiNews: sync(o.aiNews ? () => o.aiNews!.top(AI_NEWS_BRIEF_CARDS) : null)
     }
   }
 
