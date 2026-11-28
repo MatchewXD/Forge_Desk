@@ -18,8 +18,11 @@ import { migrate } from '../src/shared/db/schema.ts'
 import { RpcSyncTransport, SyncEngine, outboxCount, setSyncEnabled } from '../src/shared/sync/index.ts'
 import { installSyncTriggers } from '../src/shared/sync/triggers.ts'
 import { wrapWasmDb, WASM_PRAGMAS, type WasmDb } from '../src/mobile/db/wasm-db.ts'
-import { DbHost, HOST_METHODS, PHONE_USER_KEY, hostMethods, type PhoneStatus, type PhoneSyncResult } from '../src/mobile/db/host.ts'
-import type { Task, TaskNode, TodayView } from '../src/shared/db/model.ts'
+import { DbHost, HOST_METHODS, PHONE_USER_KEY, hostMethods, type ItemDetail, type PhoneStatus, type PhoneSyncResult } from '../src/mobile/db/host.ts'
+import type { Note, RunningTimer, Task, TaskNode, TimeEntryWithPath, TodayView } from '../src/shared/db/model.ts'
+import { TimeRepository } from '../src/shared/db/time.ts'
+import { DAY_JOB_SETTINGS_KEY } from '../src/shared/db/day-job.ts'
+import { clock, detailForm, detailPatch, elapsedSeconds, isDayJobRefusal, isEmptyPatch, noteAuthor, tracked } from '../src/mobile/app/detail.ts'
 import { addDays, toLocalDateString } from '../src/shared/db/dates.ts'
 import {
   PHONE_ID_FLOOR,
@@ -282,7 +285,10 @@ try {
   }
 
   await test('board: Today, the tree and quick add through the worker bridge (the shared rules, offline)', async () => {
-    assert.deepEqual([...HOST_METHODS].sort(), ['complete', 'open', 'quickAdd', 'reopen', 'signedIn', 'status', 'sync', 'today', 'tree', 'wipe'])
+    assert.deepEqual(
+      [...HOST_METHODS].sort(),
+      ['addNote', 'complete', 'detail', 'open', 'quickAdd', 'reopen', 'signedIn', 'startTimer', 'status', 'stopTimer', 'sync', 'timer', 'today', 'tree', 'update', 'wipe']
+    )
     clients.get(MATT)!.offline = true
     const before = (await page.call<PhoneStatus>('status')).pending
     const all = await page.call<TaskNode[]>('tree', 'all')
@@ -427,6 +433,125 @@ try {
     assert.deepEqual(quickAddInput('  Buy milk ', 3, null), { ok: true, input: { parentId: 3, title: 'Buy milk', deadline: null } })
     assert.deepEqual(quickAddInput(' ', 3, null), { ok: false, error: 'Type a title first.' })
     assert.deepEqual(quickAddInput('x', null, null), { ok: false, error: 'Pick where it goes.' })
+  })
+
+  // ----- item detail, notes, timer (Forge #307) -----
+  await test('detail: fields, notes and the timer through the worker bridge, offline, then reaching the PC', async () => {
+    clients.get(MATT)!.offline = true
+    const before = (await page.call<PhoneStatus>('status')).pending
+    const tree = await page.call<TaskNode[]>('tree', 'all')
+    const item = findIn(tree, 'No date')!
+    const other = findIn(tree, 'Was due yesterday')!
+    const vision = tree[0]
+    let d = await page.call<ItemDetail>('detail', item.id)
+    assert.deepEqual(
+      [d.task.title, d.ancestors.map((a) => a.title), d.notes.length, d.canTime, d.timing],
+      ['No date', ['Together Forge', 'Forge Desk', 'Phone app'], 0, true, false]
+    )
+    assert.equal((await page.call<ItemDetail>('detail', vision.id)).canTime, false, 'no timer on a vision')
+    await assert.rejects(page.call('detail', 987654321), /not found/)
+    // Fields: only what the detail screen edits, with the shared rules.
+    const deadline = addDays(today, 2)
+    const t = await page.call<Task>('update', item.id, { title: 'Edited on the phone', description: 'Line 1\nLine 2', priority: 'urgent', status: 'in_progress', deadline })
+    assert.deepEqual([t.title, t.description, t.priority, t.status, t.deadline], ['Edited on the phone', 'Line 1\nLine 2', 'urgent', 'in_progress', deadline])
+    await assert.rejects(page.call('update', item.id, { assignee: 'claude-code' }), /can't change assignee/)
+    await assert.rejects(page.call('update', item.id, { repoPath: 'C:\\x' }), /can't change repoPath/)
+    await assert.rejects(page.call('update', item.id, { title: '  ' }), /required/i)
+    await assert.rejects(page.call('update', item.id, { status: 'nope' }), /status/i)
+    assert.equal((await page.call<Task>('update', item.id, { deadline: null })).deadline, null, 'clearing the deadline')
+    await page.call<Task>('update', item.id, { deadline })
+    // Notes: append, oldest first, author me.
+    const n = await page.call<Note>('addNote', item.id, '  Thought of this on the bus  ')
+    assert.deepEqual([n.text, n.author], ['Thought of this on the bus', 'me'])
+    await page.call<Note>('addNote', item.id, 'Second note')
+    await assert.rejects(page.call('addNote', item.id, '   '), /Note text is required/)
+    d = await page.call<ItemDetail>('detail', item.id)
+    assert.deepEqual(d.notes.map((x) => x.text), ['Thought of this on the bus', 'Second note'])
+    // Timer: one at a time; switching stops the first one; a vision is refused.
+    assert.equal(await page.call<RunningTimer | null>('timer'), null)
+    const r1 = await page.call<RunningTimer>('startTimer', other.id)
+    assert.deepEqual([r1.entry.taskId, r1.entry.endedAt, r1.task?.title], [other.id, null, 'Was due yesterday'])
+    assert.equal((await page.call<RunningTimer>('startTimer', other.id)).entry.id, r1.entry.id, 'starting the running item again changes nothing')
+    const r2 = await page.call<RunningTimer>('startTimer', item.id)
+    assert.equal(r2.entry.taskId, item.id)
+    assert.notEqual(new TimeRepository(host.database).getEntry(r1.entry.id)!.endedAt, null, 'the first timer stopped')
+    assert.equal((await page.call<ItemDetail>('detail', item.id)).timing, true)
+    assert.equal((await page.call<ItemDetail>('detail', other.id)).timing, false)
+    await assert.rejects(page.call('startTimer', vision.id), /vision|timer/i)
+    const stopped = await page.call<TimeEntryWithPath>('stopTimer')
+    assert.deepEqual([stopped.id, typeof stopped.endedAt], [r2.entry.id, 'string'])
+    assert.equal(await page.call('timer'), null)
+    assert.equal(await page.call('stopTimer'), null, 'stopping with nothing running is harmless')
+    // The day-job timer only stops by hand (Forge #198): starting another is refused until the page asks.
+    host.database.prepare('INSERT INTO app_settings (key, value) VALUES (?, ?)').run(DAY_JOB_SETTINGS_KEY, JSON.stringify({ enabled: true, taskId: other.id }))
+    await page.call<RunningTimer>('startTimer', other.id)
+    const refused = await page.call('startTimer', item.id).then(
+      () => null,
+      (e: Error) => e.message
+    )
+    assert.ok(refused && isDayJobRefusal(refused), String(refused))
+    assert.equal((await page.call<RunningTimer>('timer')).entry.taskId, other.id, 'still the day job')
+    assert.equal((await page.call<RunningTimer>('startTimer', item.id, true)).entry.taskId, item.id, 'replaced after asking')
+    await page.call('stopTimer')
+    host.database.prepare('DELETE FROM app_settings WHERE key = ?').run(DAY_JOB_SETTINGS_KEY)
+    assert.ok((await page.call<PhoneStatus>('status')).pending > before, 'every change waits in the outbox while offline')
+    // Back online: the PC has the fields, the notes and the time.
+    clients.get(MATT)!.offline = false
+    assert.equal((await phoneSync()).result.status, 'ok')
+    await pcSync()
+    assert.equal((await phoneSync()).status.pending, 0)
+    const pc = pcTasks.getTaskDetail(item.id)
+    assert.deepEqual(
+      [pc.task.title, pc.task.description, pc.task.priority, pc.task.status, pc.task.deadline],
+      ['Edited on the phone', 'Line 1\nLine 2', 'urgent', 'in_progress', deadline]
+    )
+    assert.deepEqual(pc.notes.map((x) => [x.text, x.author]), [
+      ['Thought of this on the bus', 'me'],
+      ['Second note', 'me']
+    ])
+    const pcTime = new TimeRepository(pcDb)
+    assert.equal(pcTime.listEntries({ taskId: item.id }).length, 2)
+    assert.equal(pcTime.listEntries({ taskId: other.id }).length, 2)
+    assert.equal(pcTime.getRunning(), null)
+    // A timer started on the PC shows on the phone (the running-timer bar) and stops from there.
+    pcTime.startTimer(other.id)
+    await pcSync()
+    await phoneSync()
+    assert.equal((await page.call<RunningTimer>('timer')).entry.taskId, other.id)
+    assert.equal((await page.call<ItemDetail>('detail', other.id)).timing, true)
+    await page.call('stopTimer')
+    await phoneSync()
+    await pcSync()
+    assert.equal(pcTime.getRunning(), null, 'stopped on the phone = stopped on the PC')
+    // A note added on the PC (e.g. Claude Code's hand-back) reaches the phone's detail.
+    pcTasks.addNote(item.id, 'Hand-back from Claude Code', 'claude-code')
+    await pcSync()
+    await phoneSync()
+    d = await page.call<ItemDetail>('detail', item.id)
+    assert.deepEqual(d.notes.map((x) => noteAuthor(x)), ['You', 'You', 'Claude Code'])
+    assert.ok(d.task.trackedSeconds >= 0)
+  })
+
+  await test('detail helpers: the patch of what changed, clocks, note authors', () => {
+    const t = { title: 'A', description: '', status: 'todo', priority: 'medium', deadline: null } as const
+    const f = detailForm(t)
+    assert.deepEqual(f, { title: 'A', description: '', status: 'todo', priority: 'medium', deadline: '' })
+    const same = detailPatch(t, f)
+    assert.ok(same.ok && isEmptyPatch(same.patch), 'nothing changed = nothing to save')
+    assert.deepEqual(detailPatch(t, { ...f, title: ' B ', deadline: '2026-12-01', status: 'done' }), {
+      ok: true,
+      patch: { title: 'B', status: 'done', deadline: '2026-12-01' }
+    })
+    assert.deepEqual(detailPatch({ ...t, deadline: '2026-12-01' }, { ...f, deadline: '' }), { ok: true, patch: { deadline: null } })
+    assert.deepEqual(detailPatch(t, { ...f, description: 'x', priority: 'high' }), { ok: true, patch: { description: 'x', priority: 'high' } })
+    assert.deepEqual(detailPatch(t, { ...f, title: '  ' }), { ok: false, error: 'The title can’t be empty.' })
+    assert.deepEqual(detailPatch(t, { ...f, deadline: '2026-02-30' }), { ok: false, error: 'Pick a valid date.' })
+    assert.deepEqual([clock(7), clock(754), clock(3723), clock(-5)], ['0:07', '12:34', '1:02:03', '0:00'])
+    assert.deepEqual([tracked(0), tracked(45 * 60 + 59), tracked(2 * 3600 + 5 * 60)], ['0m', '45m', '2h 05m'])
+    assert.equal(elapsedSeconds('2026-11-28T10:00:00.000Z', Date.parse('2026-11-28T10:01:05.500Z')), 65)
+    assert.equal(elapsedSeconds('2026-11-28T10:00:00.000Z', Date.parse('2026-11-28T09:00:00.000Z')), 0, 'a clock behind never shows negative')
+    assert.deepEqual([noteAuthor({ author: 'me' }), noteAuthor({ author: 'claude-code' }), noteAuthor({ author: 'claude' })], ['You', 'Claude Code', 'Claude'])
+    assert.equal(isDayJobRefusal('Something else'), false)
   })
   port1.close()
   port2.close()

@@ -1,6 +1,7 @@
 // The phone app's shell (Forge #305): connection + sign-in, then the board (Forge #306: Today, the
 // task tree, quick add, complete / reopen; Board.tsx) with the sync status chip in the header and a
-// Phone tab (sync facts, sign out). Item detail, notes and the timer come in 9/11.
+// Phone tab (sync facts, sign out), and (Forge #307) the item detail screen (fields, notes, timer) and
+// the running-timer bar above the tabs (Detail.tsx).
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react'
 import { connectHost, type HostClient } from '../db/protocol.ts'
 import type { PhoneStatus, PhoneSyncResult } from '../db/host.ts'
@@ -9,6 +10,7 @@ import { CONFIG_STORAGE_KEY, resolveConfig } from './config.ts'
 import { Session } from './session.ts'
 import { initialSyncLoop, syncChip, syncDue, syncLoopReduce } from './sync-loop.ts'
 import { QuickAdd, TodayScreen, TreeScreen, type BoardActions } from './Board.tsx'
+import { ItemDetailScreen, TimerBar } from './Detail.tsx'
 
 type Tab = 'today' | 'tasks' | 'phone'
 const TAB_KEY = 'forge:mobile:tab'
@@ -64,6 +66,7 @@ export function App({ worker, onUpdateReady }: { worker: Worker; onUpdateReady: 
   const [version, setVersion] = useState(0)
   const [changes, setChanges] = useState(0)
   const [adding, setAdding] = useState<{ parentId: number | null } | null>(null)
+  const [openId, setOpenId] = useState<number | null>(null)
   const [toast, setToast] = useState<{ text: string; undo?: () => void; id: number } | null>(null)
   useEffect(() => {
     if (!toast) return
@@ -77,7 +80,7 @@ export function App({ worker, onUpdateReady }: { worker: Worker; onUpdateReady: 
   }, [host])
   const bumpVersion = useCallback(() => setVersion((v) => v + 1), [])
   const showToast = useCallback((text: string, undo?: () => void) => setToast({ text, undo, id: Date.now() }), [])
-  const board: BoardActions = { host, version, onChanged, toast: showToast }
+  const board: BoardActions = { host, version, onChanged, toast: showToast, onOpen: setOpenId }
   useEffect(() => onUpdateReady(() => setUpdateReady(true)), [onUpdateReady])
 
   const enterHome = useCallback(
@@ -176,7 +179,9 @@ export function App({ worker, onUpdateReady }: { worker: Worker; onUpdateReady: 
       </main>
       {phase.kind === 'home' && (
         <>
+          {openId !== null && <ItemDetailScreen {...board} id={openId} onClose={() => setOpenId(null)} />}
           {adding && <QuickAdd {...board} parentId={adding.parentId} onClose={() => setAdding(null)} />}
+          {openId === null && <TimerBar {...board} />}
           {toast && (
             <div className="toast" role="status">
               <span>{toast.text}</span>
@@ -194,7 +199,7 @@ export function App({ worker, onUpdateReady }: { worker: Worker; onUpdateReady: 
               )}
             </div>
           )}
-          {!adding && (
+          {!adding && openId === null && (
             <button className="fab" onClick={() => setAdding({ parentId: null })} aria-label="Quick add">
               +
             </button>

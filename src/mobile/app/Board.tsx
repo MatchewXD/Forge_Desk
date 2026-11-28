@@ -49,6 +49,8 @@ export interface BoardActions {
   onChanged: () => void
   /** Show a short message, optionally with an Undo */
   toast: (text: string, undo?: () => void) => void
+  /** Open an item's detail screen (Forge #307) */
+  onOpen: (id: number) => void
 }
 
 /** Complete (asking first when open sub-items would be closed too) and reopen, shared by both screens. */
@@ -104,12 +106,12 @@ function Due({ deadline, today }: { deadline: string | null; today: string }): R
   return <span className={`due ${d.tone}`}>{d.label}</span>
 }
 
-function ItemRow({ item, today, onToggle, sub }: { item: Task; today: string; onToggle: () => void; sub?: string }): React.JSX.Element {
+function ItemRow({ item, today, onToggle, onOpen, sub }: { item: Task; today: string; onToggle: () => void; onOpen: (id: number) => void; sub?: string }): React.JSX.Element {
   const done = item.status === 'done'
   return (
     <li className={`item ${done ? 'done' : ''}`}>
       <Check done={done} onToggle={onToggle} label={item.title} />
-      <div className="item-body">
+      <button className="item-body" onClick={() => onOpen(item.id)}>
         <div className="item-title">
           {item.priority === 'urgent' || item.priority === 'high' ? <span className={`prio ${item.priority}`} aria-label={item.priority} /> : null}
           {item.title}
@@ -120,7 +122,7 @@ function ItemRow({ item, today, onToggle, sub }: { item: Task; today: string; on
           {item.recurrence && <span className="tag">↻ {item.recurrence}</span>}
           {item.status !== 'todo' && item.status !== 'done' && <span className="tag">{item.status.replace('_', ' ')}</span>}
         </div>
-      </div>
+      </button>
       <Due deadline={done ? null : item.deadline} today={today} />
     </li>
   )
@@ -158,12 +160,12 @@ export function TodayScreen(props: BoardActions): React.JSX.Element {
         <section>
           <h3>Daily minimums</h3>
           {view.goals.map((g) => (
-            <Goal key={g.goal.id} goal={g} today={view.today} onToggle={toggle} />
+            <Goal key={g.goal.id} goal={g} today={view.today} onToggle={toggle} onOpen={props.onOpen} />
           ))}
         </section>
       )}
-      <Section title="Overdue" tone="overdue" items={view.overdue} today={view.today} onToggle={toggle} path={path} />
-      <Section title="Due today" tone="today" items={view.dueToday} today={view.today} onToggle={toggle} path={path} />
+      <Section title="Overdue" tone="overdue" items={view.overdue} today={view.today} onToggle={toggle} onOpen={props.onOpen} path={path} />
+      <Section title="Due today" tone="today" items={view.dueToday} today={view.today} onToggle={toggle} onOpen={props.onOpen} path={path} />
       {view.upcoming.length > 0 && (
         <section>
           <h3>Next 7 days</h3>
@@ -172,7 +174,7 @@ export function TodayScreen(props: BoardActions): React.JSX.Element {
               <div className="day">{dueLabel(g.date, view.today).label}</div>
               <ul className="list">
                 {g.items.map((t) => (
-                  <ItemRow key={t.id} item={t} today={view.today} onToggle={() => toggle(t)} sub={path(t)} />
+                  <ItemRow key={t.id} item={t} today={view.today} onToggle={() => toggle(t)} onOpen={props.onOpen} sub={path(t)} />
                 ))}
               </ul>
             </div>
@@ -189,6 +191,7 @@ function Section(props: {
   items: TaskWithPath[]
   today: string
   onToggle: (t: Task) => void
+  onOpen: (id: number) => void
   path: (t: TaskWithPath) => string
 }): React.JSX.Element | null {
   if (props.items.length === 0) return null
@@ -199,14 +202,14 @@ function Section(props: {
       </h3>
       <ul className="list">
         {props.items.map((t) => (
-          <ItemRow key={t.id} item={t} today={props.today} onToggle={() => props.onToggle(t)} sub={props.path(t)} />
+          <ItemRow key={t.id} item={t} today={props.today} onToggle={() => props.onToggle(t)} onOpen={props.onOpen} sub={props.path(t)} />
         ))}
       </ul>
     </section>
   )
 }
 
-function Goal({ goal, today, onToggle }: { goal: GoalStatus; today: string; onToggle: (t: Task) => void }): React.JSX.Element {
+function Goal({ goal, today, onToggle, onOpen }: { goal: GoalStatus; today: string; onToggle: (t: Task) => void; onOpen: (id: number) => void }): React.JSX.Element {
   const done = Math.min(goal.doneToday, goal.dailyMinimum)
   return (
     <div className={`goal ${goal.metToday ? 'met' : ''}`}>
@@ -227,7 +230,7 @@ function Goal({ goal, today, onToggle }: { goal: GoalStatus; today: string; onTo
       </div>
       <ul className="list">
         {goal.todayItems.map((t) => (
-          <ItemRow key={t.id} item={t} today={today} onToggle={() => onToggle(t)} sub={t.path.join(' › ')} />
+          <ItemRow key={t.id} item={t} today={today} onToggle={() => onToggle(t)} onOpen={onOpen} sub={t.path.join(' › ')} />
         ))}
       </ul>
     </div>
@@ -301,7 +304,7 @@ export function TreeScreen(props: BoardActions & { onAddUnder: (parentId: number
               ) : (
                 <Check done={done} onToggle={() => (done ? reopen(node) : complete(node, openDescendants(node)))} label={node.title} />
               )}
-              <button className="node-body" onClick={() => hasChildren && toggleOpen(node.id)}>
+              <button className="node-body" onClick={() => props.onOpen(node.id)}>
                 <span className="node-title">{node.title}</span>
                 <span className="item-meta">
                   <span className="num">{itemNumber(node.id)}</span>
