@@ -78,6 +78,12 @@ try {
     assert.deepEqual(r.followUps, ['npm run install:commands'])
     assert.equal(latestReport([note(1, report('X', 'b', 'c'))])!.attention.length, 0, '"Nothing." is not a point')
     assert.equal(latestReport([note(1, 'just a note')]), null)
+    // Forge #327: the reviewer's note is never the hand-back report, even when it says "**Branch:** …".
+    {
+      const r2 = latestReport([note(1, report('Fix', 'claude/task-9-x', 'abc1234')), note(2, '## Reviewer: PASS\n- **Branch:** it is main plus the fix.')])
+      assert.equal(r2?.branch, 'claude/task-9-x')
+      assert.equal(r2?.noteId, 1)
+    }
     assert.equal(startedBranch([note(1, 'Started by Claude Code on branch `claude/task-9-y` in `E:/r`.')]), 'claude/task-9-y')
     assert.deepEqual(extractCommands('`git push origin main` `node x.mjs` `src/file.ts` `npx foo`'), ['node x.mjs', 'npx foo'])
   })

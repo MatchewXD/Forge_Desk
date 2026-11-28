@@ -241,6 +241,25 @@ try {
   take()
   advance(30 * 60)
   assert.equal((await alerts.tick()).waiting, 'nothing', 'one alert per dead session')
+  // Forge #327: a runner on a long task can't heartbeat (its subagent works): no alarm at 25 min or
+  // 3 h while todo work waits; only once the repository calls it dead (past 4 h on a task).
+  {
+    advance(120)
+    repo.queueStart(4, { now: now(), force: true })
+    const long = task('A long task')
+    task('Waiting behind the long task')
+    repo.queueBegin(long.id, now())
+    advance(25 * 60)
+    assert.equal((await alerts.tick()).waiting, 'nothing', 'busy on a 25-minute task is not dead')
+    advance(3 * 3600)
+    assert.equal((await alerts.tick()).waiting, 'nothing', 'still within the 4 h running limit')
+    advance(40 * 60)
+    r = await alerts.tick()
+    assert.match(r.sent ?? '', /^Work queue not responding \(no heartbeat for \d+ min\), \d+ tasks? waiting: restart \/work-queue$/)
+    take()
+    repo.queueEnd(long.id, now())
+    repo.updateTask(long.id, { status: 'done' })
+  }
   // Not dead when nothing waits.
   repo.updateTask(waiting.id, { status: 'done' })
   for (const t of repo.listTasks({ status: 'todo' })) repo.updateTask(t.id, { status: 'done' })
