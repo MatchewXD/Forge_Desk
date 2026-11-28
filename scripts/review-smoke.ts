@@ -159,6 +159,7 @@ try {
   mkdirSync(work, { recursive: true })
   g(root, 'init', '-q', '--bare', '-b', 'main', remote)
   g(work, 'init', '-q', '-b', 'main')
+  g(work, 'config', 'core.autocrlf', 'false')
   write(work, 'CLAUDE.md', '# Alpha\n\n**Verification commands:** `node check.mjs`\n')
   write(
     work,
@@ -251,49 +252,56 @@ try {
     assert.equal(d.truncated, false)
   })
 
-  await test('plan: exact steps, dependency warning, no blockers', () => {
+  await test('plan: exact steps (in the merge worktree), dependency warning, no blockers', () => {
     const p = review.planMerge(tB.id)
     assert.deepEqual(p.blockers, [])
     assert.equal(p.tip, hB)
-    assert.equal(p.steps.length, 5, 'already on main: merge + version bump (3 lines) + one check')
-    assert.match(p.steps[0], /^git -C .* merge --no-ff --no-edit -m "Merge claude\/task-b \(Forge #\d+: Task B\)" claude\/task-b$/)
+    assert.equal(p.worktree, join(work, '.git', 'forge-merge'))
+    assert.equal(p.steps.length, 7, 'worktree + merge + version bump (3 lines) + one check + move main')
+    assert.match(p.steps[0], /merge worktree .*forge-merge, detached at main; the repo folder isn’t touched/)
+    assert.match(p.steps[1], /^git -C .*forge-merge.* merge --no-ff --no-edit -m "Merge claude\/task-b \(Forge #\d+: Task B\)" claude\/task-b$/)
     assert.deepEqual(p.versionBump, { from: '0.1.0', to: '0.2.0', files: ['package.json', 'package-lock.json'] })
-    assert.match(p.steps[1], /bump version 0\.1\.0 → 0\.2\.0 in package\.json, package-lock\.json/)
-    assert.match(p.steps[2], / add -- package\.json package-lock\.json$/)
-    assert.match(p.steps[3], / commit --amend --no-edit$/)
-    assert.equal(p.steps[4], `cd "${work}" && node check.mjs`)
+    assert.match(p.steps[2], /bump version 0\.1\.0 → 0\.2\.0 in package\.json, package-lock\.json/)
+    assert.match(p.steps[3], / add -- package\.json package-lock\.json$/)
+    assert.match(p.steps[4], / commit --amend --no-edit$/)
+    assert.equal(p.steps[5], `cd "${p.worktree}" && node check.mjs`)
+    assert.match(p.steps[6], /move main to the merge commit/)
     assert.ok(p.warnings.some((w) => w.includes('claude/task-a') && w.includes(`#${tA.id}`)))
     assert.ok(!p.steps.some((s) => /\bpush\b/.test(s)))
   })
 
-  await test('refused: dirty tree, queue working in this repo, branch moved', async () => {
+  await test('merge state: ready / conflicts in (read-only merge-tree)', () => {
+    assert.deepEqual(review.status(tE.id).mergeState, { kind: 'ready', text: 'Ready to merge', conflicts: [], fixTaskId: null })
+    const c = review.status(tC.id).mergeState!
+    assert.equal(c.kind, 'conflicts')
+    assert.equal(c.text, 'Conflicts in: shared.txt')
+    assert.ok(review.planMerge(tC.id).warnings.some((w) => w.includes('Conflicts in: shared.txt')))
+    assert.equal(g(work, 'status', '--porcelain'), '', 'predicting conflicts touches nothing')
+  })
+
+  await test('refused only when the branch moved: a dirty repo folder or a busy queue no longer block', async () => {
     const head = g(work, 'rev-parse', 'HEAD')
     write(work, 'scratch.txt', 'dirty\n')
-    let r = await review.merge(tA.id, hA)
-    assert.equal(r.outcome, 'refused')
-    assert.match(r.message, /uncommitted changes/)
-    rmSync(join(work, 'scratch.txt'))
-
     repo.queueStart(1)
     repo.queueBegin(tE.id)
-    r = await review.merge(tA.id, hA)
-    assert.equal(r.outcome, 'refused')
-    assert.match(r.message, /work queue is working on/)
+    const p = review.planMerge(tA.id)
+    assert.deepEqual(p.blockers, [], 'merging works while the queue runs and the folder is dirty')
+    assert.match(review.queueBusy(work) ?? '', /working on/)
     repo.queueEnd(tE.id)
-    assert.equal(review.queueBusy(work), null, 'waiting queue does not block')
     repo.queueStop('test')
+    rmSync(join(work, 'scratch.txt'))
 
-    r = await review.merge(tA.id, 'deadbee')
+    const r = await review.merge(tA.id, 'deadbee')
     assert.equal(r.outcome, 'refused')
     assert.match(r.message, /moved/)
     assert.equal(g(work, 'rev-parse', 'HEAD'), head, 'nothing touched')
   })
 
-  await test('conflict: merge aborted, previous branch back, nothing changed; ask Claude Code to resolve', async () => {
+  await test('conflict: merge aborted in the worktree, main and the repo folder untouched; ask Claude Code to resolve', async () => {
     g(work, 'switch', '-q', 'claude/task-e') // start somewhere other than main
     const mainBefore = g(work, 'rev-parse', 'main')
     const plan = review.planMerge(tC.id)
-    assert.match(plan.steps[0], /switch main$/)
+    assert.ok(!plan.steps.some((st) => / switch /.test(st)), 'never switches branches in the repo folder')
     const r = await review.merge(tC.id, plan.tip)
     assert.equal(r.outcome, 'conflict')
     assert.deepEqual(r.conflicts, ['shared.txt'])
@@ -301,6 +309,7 @@ try {
     assert.equal(g(work, 'rev-parse', 'main'), mainBefore)
     assert.equal(g(work, 'status', '--porcelain'), '')
     assert.ok(!existsSync(join(work, '.git', 'MERGE_HEAD')))
+    assert.equal(g(plan.worktree, 'status', '--porcelain'), '', 'the merge worktree is left clean')
     assert.equal(repo.getTask(tC.id)!.status, 'review')
     const fix = review.requestConflictFix(tC.id, r.conflicts)
     assert.equal(fix.assignee, 'claude-code')
@@ -313,22 +322,50 @@ try {
     g(work, 'switch', '-q', 'main')
   })
 
+  await test('merge works while another branch is checked out with uncommitted changes (the queue busy in the folder)', async () => {
+    const t = inReview('Task F', 'claude/task-f', branch('claude/task-f', 'main', 'f.txt', 'F\n'))
+    g(work, 'switch', '-q', '-c', 'claude/task-busy')
+    write(work, 'wip.txt', 'half done\n')
+    write(work, 'shared.txt', 'line 1 from main\nqueue is editing this\n')
+    repo.queueStart(1)
+    repo.queueBegin(tSend.id)
+    const mainBefore = g(work, 'rev-parse', 'main')
+    const r = await review.merge(t.id, '')
+    repo.queueEnd(tSend.id)
+    repo.queueStop('test')
+    assert.equal(r.outcome, 'merged', r.message)
+    assert.equal(g(work, 'rev-parse', '--abbrev-ref', 'HEAD'), 'claude/task-busy', 'the folder stays on its branch')
+    assert.equal(readFileSync(join(work, 'wip.txt'), 'utf8'), 'half done\n')
+    assert.match(readFileSync(join(work, 'shared.txt'), 'utf8'), /queue is editing this/)
+    assert.equal(g(work, 'rev-parse', 'main^1'), mainBefore, 'main moved to the merge commit')
+    assert.equal(g(work, 'show', 'main:f.txt'), 'F')
+    assert.equal(r.version, '0.2.0')
+    // Put the folder back on main (stash the queue's work away).
+    rmSync(join(work, 'wip.txt'))
+    g(work, 'checkout', '-q', '--', 'shared.txt')
+    g(work, 'switch', '-q', 'main')
+    assert.equal(g(work, 'status', '--porcelain'), '')
+    assert.deepEqual(versions(), ['0.2.0', '0.2.0', '0.2.0'])
+  })
+
   await test('merge: --no-ff on main, checks run, item done with a note, follow-up only after asking', async () => {
     const r = await review.merge(tE.id, hE)
     assert.equal(r.outcome, 'merged', r.message)
-    assert.equal(r.runs.at(-1)?.command, 'node check.mjs')
-    assert.match(r.runs.at(-1)!.output, /checks ok/)
+    const check = r.runs.filter((x) => x.command === 'node check.mjs')
+    assert.equal(check.length, 1)
+    assert.match(check[0].output, /checks ok/)
+    assert.match(r.runs.at(-1)!.command, /move main to/)
     assert.equal(g(work, 'rev-parse', '--abbrev-ref', 'HEAD'), 'main')
     assert.equal(g(work, 'rev-list', '--parents', '-n', '1', 'HEAD').split(' ').length, 3, 'a merge commit')
     assert.equal(r.mergeCommit, g(work, 'rev-parse', '--short', 'HEAD'))
     // The minor bump is amended into the merge commit itself, formatting kept.
-    assert.equal(r.version, '0.2.0')
-    assert.deepEqual(versions(), ['0.2.0', '0.2.0', '0.2.0'])
-    assert.equal(readFileSync(join(work, 'package.json'), 'utf8'), '{\n  "name": "alpha",\n  "version": "0.2.0",\n  "private": true\n}\n')
+    assert.equal(r.version, '0.3.0')
+    assert.deepEqual(versions(), ['0.3.0', '0.3.0', '0.3.0'])
+    assert.equal(readFileSync(join(work, 'package.json'), 'utf8'), '{\n  "name": "alpha",\n  "version": "0.3.0",\n  "private": true\n}\n')
     assert.deepEqual(g(work, 'diff', '--name-only', 'HEAD^1', 'HEAD').split('\n').sort(), ['e.txt', 'package-lock.json', 'package.json'])
     assert.equal(g(work, 'status', '--porcelain'), '')
-    assert.match(r.message, /Version bumped to 0\.2\.0/)
-    assert.match(repo.listNotes(tE.id).at(-1)!.text, /Version bumped to 0\.2\.0/)
+    assert.match(r.message, /Version bumped to 0\.3\.0/)
+    assert.match(repo.listNotes(tE.id).at(-1)!.text, /Version bumped to 0\.3\.0/)
     assert.equal(repo.getTask(tE.id)!.status, 'done')
     assert.ok(repo.listNotes(tE.id).at(-1)!.text.includes(r.mergeCommit!))
     assert.deepEqual(r.followUps, ['node followup.mjs'])
@@ -339,19 +376,43 @@ try {
     assert.ok(existsSync(join(work, 'followup-ran.txt')))
   })
 
-  await test('checks fail: merge stays, item stays in Review with a note; undo takes it out', async () => {
+  await test('checks fail (also on the re-run): main is never changed, item stays in Review with a note', async () => {
     const before = g(work, 'rev-parse', 'HEAD')
     const r = await review.merge(tD.id, hD)
     assert.equal(r.outcome, 'verify-failed')
-    assert.match(r.runs.at(-1)!.output, /BREAK exists/)
-    assert.equal(r.version, '0.3.0')
+    const checks = r.runs.filter((x) => x.command === 'node check.mjs')
+    assert.equal(checks.length, 2, 'a failing check is run once more')
+    assert.equal(checks[1].retry, true)
+    assert.match(checks[1].output, /BREAK exists/)
+    assert.equal(r.mergeCommit, null)
+    assert.deepEqual(r.flaky, [])
     assert.equal(repo.getTask(tD.id)!.status, 'review')
-    assert.match(repo.listNotes(tD.id).at(-1)!.text, /failed/)
-    assert.throws(() => review.undoMerge(tD.id, 'deadbee'), /no longer the merge commit/)
-    review.undoMerge(tD.id, r.mergeCommit!)
+    assert.match(repo.listNotes(tD.id).at(-1)!.text, /failed twice.*was \*\*not\*\* changed/s)
     assert.equal(g(work, 'rev-parse', 'HEAD'), before)
     assert.equal(g(work, 'status', '--porcelain'), '')
-    assert.deepEqual(versions(), ['0.2.0', '0.2.0', '0.2.0'], 'undo takes the bump out too')
+    assert.deepEqual(versions(), ['0.3.0', '0.3.0', '0.3.0'], 'no bump on main either')
+  })
+
+  await test('a flaky check (fails once, passes on the re-run): merged, "flaky check" note, one low-priority fix task', async () => {
+    // check.mjs fails the first time it sees FLAKY (and leaves a marker), then passes.
+    const flakyCheck =
+      "import { existsSync, writeFileSync } from 'node:fs'\n" +
+      "if (existsSync('BREAK')) { console.error('check failed: BREAK exists'); process.exit(1) }\n" +
+      "if (existsSync('FLAKY') && !existsSync('flaky-seen.txt')) { writeFileSync('flaky-seen.txt', '1'); console.error('flaked'); process.exit(1) }\n" +
+      "console.log('checks ok')\n"
+    write(work, 'check.mjs', flakyCheck)
+    write(work, '.gitignore', 'followup-ran.txt\nflaky-seen.txt\n')
+    commitAll(work, 'flaky-capable check')
+    const t = inReview('Task G', 'claude/task-g', branch('claude/task-g', 'main', 'FLAKY', 'x\n'))
+    const r = await review.merge(t.id, '')
+    assert.equal(r.outcome, 'merged', r.message)
+    assert.deepEqual(r.flaky, ['node check.mjs'])
+    assert.match(r.message, /Flaky: node check\.mjs/)
+    assert.ok(repo.listNotes(t.id).some((n) => n.text.startsWith('flaky check: `node check.mjs`')))
+    const fixes = repo.listTasks({ assignee: 'claude-code' }).filter((x) => x.title === 'Make the flaky check deterministic: node check.mjs')
+    assert.equal(fixes.length, 1)
+    assert.equal(fixes[0].priority, 'low')
+    assert.equal(fixes[0].parentId, ms.id)
   })
 
   await test('dependent branches: merging A first clears B’s warning', async () => {
@@ -359,7 +420,7 @@ try {
     assert.deepEqual(review.status(tB.id).dependsOn, [])
     assert.equal(review.planMerge(tB.id).warnings.some((w) => w.includes('claude/task-a')), false)
     assert.equal((await review.merge(tB.id, hB)).outcome, 'merged')
-    assert.deepEqual(versions(), ['0.4.0', '0.4.0', '0.4.0'], 'one minor bump per merge')
+    assert.deepEqual(versions(), ['0.6.0', '0.6.0', '0.6.0'], 'one minor bump per merge')
     const again = review.planMerge(tA.id)
     assert.match(again.blockers.join(' '), /already merged/)
   })

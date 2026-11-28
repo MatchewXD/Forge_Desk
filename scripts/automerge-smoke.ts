@@ -223,38 +223,132 @@ try {
     assert.match(merges[1], /Add feature A/)
   })
 
-  await test('reviewer CONCERN → manual: nothing merged, task stays in Review with the reason', async () => {
+  /** The open "Fix and re-hand-back" tasks for `origin`. */
+  const fixTasksOf = (origin: number) =>
+    repo.listTasks({ assignee: 'claude-code' }).filter((t) => t.title.startsWith(`Fix and re-hand-back #${origin}:`))
+  /** A fix task done by "Claude Code": one more commit on the same branch, handed back with a report. */
+  const handBackFix = (fixId: number, branch: string, files: Record<string, string>): void => {
+    g(work, 'switch', '-q', branch)
+    for (const [f, text] of Object.entries(files)) write(work, f, text)
+    commitAll(work, `Forge #${fixId}: fix`)
+    const commit = g(work, 'rev-parse', '--short', 'HEAD')
+    g(work, 'switch', '-q', 'main')
+    repo.addNote(fixId, `## Done: fix\n**Repo:** \`${work}\` · **Branch:** \`${branch}\` · **Commit:** \`${commit}\`\n\n### Needs your attention\n- Nothing.\n`, 'claude-code')
+    repo.updateTask(fixId, { status: 'review' })
+  }
+
+  await test('reviewer CONCERN → exactly one auto-fix task, right after it, on the same branch; 2 rounds, then Matt', async () => {
     verdict = 'CONCERN'
     const before = g(work, 'rev-parse', 'main')
     const t = finished('Risky change', { 'c.txt': 'c\n' })
     const r = await pipeline.run(t.id)
-    verdict = 'PASS'
     assert.equal(r.outcome, 'manual')
     assert.equal(g(work, 'rev-parse', 'main'), before)
     assert.equal(repo.getTask(t.id)!.status, 'review')
-    if (r.outcome === 'manual') assert.match(r.entry.reasons.join(' '), /reviewer raised a concern/)
-    assert.ok(notesOf(t.id).some((n) => n.startsWith('**Auto-merge stopped; left in Review for Matt.**')))
+    if (r.outcome !== 'manual') return
+    assert.match(r.entry.reasons.join(' '), /reviewer raised a concern/)
+    const fixes = fixTasksOf(t.id)
+    assert.equal(fixes.length, 1, 'exactly one fix task')
+    const fix = fixes[0]
+    assert.equal(r.entry.autoFixTaskId, fix.id)
+    assert.match(fix.title, new RegExp(`^Fix and re-hand-back #${t.id}: reviewer concern$`))
+    assert.deepEqual([fix.assignee, fix.status, fix.parentId, fix.priority], ['claude-code', 'todo', ms.id, 'high'])
+    assert.match(fix.description, new RegExp(`Work on the existing branch \`${t.branch}\``))
+    assert.match(fix.description, /Checked the diff\./, 'the reviewer note is in the fix task')
+    assert.match(fix.description, /round 1 of 2/)
+    const order = repo.listTasks({ parentId: ms.id }).sort((a, b) => a.sortOrder - b.sortOrder).map((x) => x.id)
+    assert.equal(order[order.indexOf(t.id) + 1], fix.id, 'right after the current one')
+    assert.ok(notesOf(t.id).some((n) => n.startsWith(`**Auto-merge stopped; auto-fix queued: #${fix.id}**`)))
+    // The Review page shows it.
+    const reviewWithLog = new ReviewService(repo, { autoMergeLog: () => store.log() })
+    assert.deepEqual(reviewWithLog.status(t.id).mergeState, { kind: 'autofix', text: `Auto-fix queued (#${fix.id})`, conflicts: [], fixTaskId: fix.id })
+    // Round 1 hands back; the reviewer still has a concern → round 2, round 1 closed.
+    handBackFix(fix.id, t.branch, { 'c.txt': 'c, renamed\n' })
+    const r2 = await pipeline.run(fix.id)
+    assert.equal(r2.outcome, 'manual')
+    const after2 = fixTasksOf(t.id)
+    assert.equal(after2.length, 2)
+    const fix2 = after2.find((x) => x.id !== fix.id)!
+    assert.match(fix2.title, new RegExp(`^Fix and re-hand-back #${t.id}:`), 'still named after the original task')
+    assert.match(fix2.description, /round 2 of 2/)
+    assert.equal(repo.getTask(fix.id)!.status, 'done', 'round 1 is closed in favour of round 2')
+    assert.equal(reviewWithLog.status(t.id).mergeState?.fixTaskId, fix2.id)
+    // Round 2 hands back, still a concern → no third round: waits for Matt with a clear note.
+    handBackFix(fix2.id, t.branch, { 'c.txt': 'c, renamed again\n' })
+    const r3 = await pipeline.run(fix2.id)
+    verdict = 'PASS'
+    assert.equal(r3.outcome, 'manual')
+    assert.equal(fixTasksOf(t.id).length, 2, 'stops after 2 rounds')
+    if (r3.outcome === 'manual') assert.equal(r3.entry.autoFixTaskId, null)
+    assert.ok(notesOf(fix2.id).some((n) => n.includes('Auto-fix already tried 2 rounds, so it waits for Matt now.')))
+    assert.match(reviewWithLog.status(fix2.id).mergeState?.text ?? '', /^Waiting for Matt: the reviewer raised a concern/)
+    assert.equal(g(work, 'rev-parse', 'main'), before)
+    for (const id of [t.id, fix2.id]) repo.updateTask(id, { status: 'blocked' }) // out of the way
   })
 
-  await test('a failing check → manual: the merge is taken back out', async () => {
+  await test('auto-fix that passes: the fix merges, and the original task is done too', async () => {
+    verdict = 'CONCERN'
+    const t = finished('Easy rename left undone', { 'r.txt': 'old name\n' })
+    await pipeline.run(t.id)
+    verdict = 'PASS'
+    const [fix] = fixTasksOf(t.id)
+    assert.ok(fix)
+    handBackFix(fix.id, t.branch, { 'r.txt': 'new name\n' })
+    const r = await pipeline.run(fix.id)
+    assert.equal(r.outcome, 'merged')
+    assert.equal(readFileSync(join(work, 'r.txt'), 'utf8'), 'new name\n')
+    assert.equal(repo.getTask(fix.id)!.status, 'done')
+    assert.equal(repo.getTask(t.id)!.status, 'done')
+    assert.ok(notesOf(t.id).some((n) => n.startsWith(`Merged through auto-fix #${fix.id}`)))
+  })
+
+  await test('a failing check → auto-fix with the failing output; main never changed', async () => {
     const before = g(work, 'rev-parse', 'main')
+    const v = version(work)
     const t = finished('Breaks the checks', { BREAK: 'x\n' })
     const r = await pipeline.run(t.id)
     assert.equal(r.outcome, 'manual')
-    if (r.outcome === 'manual') assert.match(r.entry.reasons[0], /node check\.mjs.*failed/)
-    assert.equal(g(work, 'rev-parse', 'main'), before, 'main is back where it was')
-    assert.equal(version(work), '0.3.0')
+    if (r.outcome === 'manual') assert.match(r.entry.reasons[0], /node check\.mjs.*failed after merging, also on the re-run/)
+    assert.equal(g(work, 'rev-parse', 'main'), before, 'main is where it was')
+    assert.equal(version(work), v)
     assert.equal(repo.getTask(t.id)!.status, 'review')
     assert.deepEqual(g(work, 'status', '--porcelain'), '')
+    const [fix] = fixTasksOf(t.id)
+    assert.ok(fix, 'a fix task')
+    assert.match(fix.title, /failing check node check\.mjs/)
+    assert.match(fix.description, /check failed: BREAK exists/, 'the failing output is in the fix task')
+    repo.updateTask(t.id, { status: 'blocked' })
+    repo.updateTask(fix.id, { status: 'blocked' })
   })
 
-  await test('a stop condition in the diff (PC control) → manual', async () => {
+  await test('a stop condition in the diff (PC control) → manual, never auto-fixed', async () => {
     const before = g(work, 'rev-parse', 'main')
     const t = finished('Power button', { 'src/power.mjs': "run('shutdown /s /t 0')\n" })
     const r = await pipeline.run(t.id)
     assert.equal(r.outcome, 'manual')
     if (r.outcome === 'manual') assert.match(r.entry.reasons.join(' '), /controls the PC/)
     assert.equal(g(work, 'rev-parse', 'main'), before)
+    assert.equal(fixTasksOf(t.id).length, 0)
+    assert.ok(notesOf(t.id).some((n) => n.startsWith('**Auto-merge stopped; left in Review for Matt.**')))
+  })
+
+  await test('a safety stop plus a reviewer concern → still waits for Matt (no auto-fix)', async () => {
+    verdict = 'CONCERN'
+    const t = finished('Stores a key', { 'src/k.mjs': "CredWrite('x')\n" })
+    const r = await pipeline.run(t.id)
+    verdict = 'PASS'
+    assert.equal(r.outcome, 'manual')
+    assert.equal(fixTasksOf(t.id).length, 0)
+  })
+
+  await test('TFWebsite_2 is always manual: can’t be set to auto, a saved "auto" is ignored', () => {
+    const tf = repo.createTask({ parentId: v.id, title: 'TF Website', repoPath: 'E:\\Coding\\TFWebsite_2' })
+    assert.throws(() => store.setPolicy(tf.id, 'auto'), /always merged by Matt/)
+    db.prepare("INSERT INTO app_settings (key, value) VALUES (?, 'auto') ON CONFLICT(key) DO UPDATE SET value = 'auto'").run(`mergePolicy.${tf.id}`)
+    const p = store.getPolicy(tf.id)
+    assert.deepEqual([p.policy, p.locked], ['manual', true])
+    assert.equal(store.policyForRepo('e:/coding/tfwebsite_2'), 'manual')
+    repo.updateTask(tf.id, { repoPath: null })
   })
 
   await test('a [manual] task / "Matt reviews" spec → manual', async () => {
@@ -264,6 +358,7 @@ try {
     const r = await pipeline.run(t2.id)
     assert.equal(r.outcome, 'manual')
     if (r.outcome === 'manual') assert.match(r.entry.reasons.join(' '), /Matt reviews/)
+    assert.equal(fixTasksOf(t1.id).length + fixTasksOf(t2.id).length, 0, 'safety stops never auto-fix')
   })
 
   await test('manual policy: the reviewer still writes a "safe to merge?" note; Matt merges', async () => {
@@ -287,6 +382,7 @@ try {
     store.setPaused(false)
     assert.equal(r.outcome, 'manual')
     if (r.outcome === 'manual') assert.equal(r.entry.reasons[0], 'auto-merge is paused')
+    assert.equal(fixTasksOf(t.id).length, 0, 'paused: never auto-fixed')
     store.setEnabled(false)
     const t2 = finished('While off', { 'h.txt': 'h\n' })
     const notesBefore = notesOf(t2.id).length
@@ -326,18 +422,18 @@ try {
 
   await test('Undo: git revert -m 1 with a later merge on top, version moved forward, rebuild, back in Review', async () => {
     const entry = store.entry(first!.entryId)
-    const beforeVersion = version(work) // 0.4.0 after the migration merge
+    const beforeVersion = version(work) // 0.5.0 after the migration merge
     const r = await pipeline.undo(first!.entryId)
     assert.equal(g(work, 'rev-parse', '--abbrev-ref', 'HEAD'), 'main')
     assert.ok(!existsSync(join(work, 'a.txt')), 'feature A is reverted')
     assert.ok(existsSync(join(work, 'b.txt')), 'the later merge stays')
     assert.equal(g(work, 'rev-list', '--parents', '-n', '1', 'HEAD').split(' ').length, 2, 'a plain revert commit')
     assert.match(g(work, 'log', '-1', '--format=%s'), /^Revert auto-merge of claude\/task-\d+-x/)
-    assert.equal(beforeVersion, '0.4.0')
-    assert.equal(version(work), '0.5.0', 'version is newer than anything installed')
-    assert.equal(JSON.parse(readFileSync(join(work, 'package-lock.json'), 'utf8')).packages[''].version, '0.5.0')
-    assert.equal(r.version, '0.5.0')
-    assert.ok(r.build?.ok && existsSync(join(work, 'dist', 'built-0.5.0.txt')), 'rebuilt')
+    assert.equal(beforeVersion, '0.5.0')
+    assert.equal(version(work), '0.6.0', 'version is newer than anything installed')
+    assert.equal(JSON.parse(readFileSync(join(work, 'package-lock.json'), 'utf8')).packages[''].version, '0.6.0')
+    assert.equal(r.version, '0.6.0')
+    assert.ok(r.build?.ok && existsSync(join(work, 'dist', 'built-0.6.0.txt')), 'rebuilt')
     assert.equal(r.backupPath, null, 'that merge had no migration')
     assert.equal(repo.getTask(first!.id)!.status, 'review')
     assert.ok(store.entry(first!.entryId).undoneAt)

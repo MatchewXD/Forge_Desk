@@ -1,6 +1,8 @@
 // Git and shell helpers for the Review & Merge page. Node-only (node:child_process).
 // Every git call is `git -C <repo> …` with an argument list (no shell). Nothing here pushes.
 import { spawn, spawnSync } from 'node:child_process'
+import { existsSync, symlinkSync } from 'node:fs'
+import { isAbsolute, join, resolve } from 'node:path'
 import type { ChangedFile, CommandRun } from './model.ts'
 
 export interface GitResult {
@@ -160,4 +162,121 @@ export function runCommand(command: string, cwd: string, timeoutMs = 20 * 60_000
       resolve({ command, ok: code === 0, exitCode: code, output: trimmed })
     })
   })
+}
+
+// ---------- the merge worktree (Forge #298) ----------
+//
+// Merges (the Review page's button and auto-merge) never check out the base branch in the repo
+// folder, where the work queue may be busy on a task branch with uncommitted changes. They happen
+// in a separate, detached worktree inside the repo's git folder (`.git/forge-merge`), so they work
+// while the queue runs, and the base branch is only moved once the merge and every check passed.
+
+/** The repo's shared git folder (absolute). */
+export function gitCommonDir(repo: string): string {
+  const dir = gitOut(repo, ['rev-parse', '--git-common-dir'])
+  return isAbsolute(dir) ? dir : resolve(repo, dir)
+}
+
+/** Where the merge worktree of `repo` lives: `<git common dir>/forge-merge`. */
+export function mergeWorktreePath(repo: string): string {
+  return join(gitCommonDir(repo), 'forge-merge')
+}
+
+const normPath = (p: string): string => resolve(p).replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+const samePathText = (a: string, b: string): boolean => normPath(a) === normPath(b)
+
+export interface WorktreeInfo {
+  path: string
+  head: string | null
+  /** Branch checked out there (short name), null when detached */
+  branch: string | null
+}
+
+export function listWorktrees(repo: string): WorktreeInfo[] {
+  const out = git(repo, ['worktree', 'list', '--porcelain']).stdout
+  const list: WorktreeInfo[] = []
+  let cur: WorktreeInfo | null = null
+  for (const line of out.split(/\r?\n/)) {
+    if (line.startsWith('worktree ')) {
+      cur = { path: line.slice(9).trim(), head: null, branch: null }
+      list.push(cur)
+    } else if (cur && line.startsWith('HEAD ')) cur.head = line.slice(5).trim()
+    else if (cur && line.startsWith('branch ')) cur.branch = line.slice(7).trim().replace(/^refs\/heads\//, '')
+  }
+  return list
+}
+
+/** The folder where `branch` is checked out (not the merge worktree), or null. */
+export function checkoutOf(repo: string, branch: string): string | null {
+  const merge = mergeWorktreePath(repo)
+  return listWorktrees(repo).find((w) => w.branch === branch && !samePathText(w.path, merge))?.path ?? null
+}
+
+/**
+ * A clean, detached merge worktree at `base`'s tip. Created on first use; afterwards any leftover
+ * merge is aborted and tracked changes / untracked files are thrown away (only there; ignored build
+ * caches stay). The repo's node_modules is linked in (junction) so its checks can run without an
+ * install. Throws when the worktree can't be prepared (nothing in the repo folder is touched).
+ */
+export function prepareMergeWorktree(repo: string, base: string): string {
+  const path = mergeWorktreePath(repo)
+  const registered = listWorktrees(repo).some((w) => samePathText(w.path, path))
+  if (!registered) {
+    git(repo, ['worktree', 'prune'])
+    if (existsSync(path)) throw new Error(`${path} exists but isn’t a git worktree of ${repo}; move it away`)
+    gitOut(repo, ['worktree', 'add', '--detach', '-q', path, base])
+  } else {
+    // Safety: only ever clean the merge worktree itself.
+    if (!samePathText(gitCommonDir(path), gitCommonDir(repo)) || samePathText(path, repo)) {
+      throw new Error(`${path} isn’t this repo’s merge worktree`)
+    }
+    if (mergeInProgress(path)) git(path, ['merge', '--abort'])
+    if (git(path, ['rev-parse', '-q', '--verify', 'REVERT_HEAD']).ok) git(path, ['revert', '--abort'])
+    gitOut(path, ['reset', '--hard', '-q'])
+    gitOut(path, ['clean', '-fdq'])
+    gitOut(path, ['checkout', '--detach', '-q', base])
+  }
+  const modules = join(repo, 'node_modules')
+  const linked = join(path, 'node_modules')
+  if (existsSync(modules) && !existsSync(linked)) {
+    try {
+      symlinkSync(modules, linked, 'junction')
+    } catch {
+      // Checks that need it will fail and say so.
+    }
+  }
+  return path
+}
+
+/**
+ * Move `branch` from `from` to `to` (a commit that contains `from`). Where the branch is checked
+ * out (e.g. main in the repo folder), that checkout is fast-forwarded (`merge --ff-only`, which keeps
+ * unrelated uncommitted changes and refuses to overwrite any); elsewhere the ref is updated with a
+ * compare-and-swap (`update-ref <new> <old>`). Returns null on success, else why it didn't move.
+ */
+export function advanceBranch(repo: string, branch: string, from: string, to: string): string | null {
+  const now = git(repo, ['rev-parse', `refs/heads/${branch}`]).stdout.trim()
+  if (now !== from) return `${branch} moved while merging (now ${now.slice(0, 7)}); nothing was changed, try again`
+  const checkout = checkoutOf(repo, branch)
+  if (checkout) {
+    const r = git(checkout, ['merge', '--ff-only', '-q', to])
+    if (!r.ok) {
+      return `${branch} is checked out in ${checkout} and couldn’t be fast-forwarded (${(r.stderr || r.stdout).trim().split(/\r?\n/)[0]}); nothing was changed`
+    }
+    return null
+  }
+  const r = git(repo, ['update-ref', '-m', 'Forge Desk merge', `refs/heads/${branch}`, to, from])
+  return r.ok ? null : `couldn’t move ${branch}: ${(r.stderr || r.stdout).trim()}`
+}
+
+/**
+ * Would merging `branch` into `base` conflict? Read-only (`git merge-tree --write-tree`, git ≥ 2.38).
+ * Returns the conflicting files ([] = merges cleanly), or null when git can't tell.
+ */
+export function predictConflicts(repo: string, base: string, branch: string): string[] | null {
+  const r = git(repo, ['merge-tree', '--write-tree', '--name-only', '--no-messages', base, branch])
+  if (r.code === 0) return []
+  if (r.code !== 1) return null
+  const lines = r.stdout.split(/\r?\n/).slice(1).map((l) => l.trim()).filter(Boolean)
+  return [...new Set(lines)]
 }

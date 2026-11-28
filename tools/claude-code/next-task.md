@@ -85,7 +85,14 @@ Arguments: `$ARGUMENTS`
 ## 5. Claim it
 
 - `update_task` → `{ "status": "in_progress" }`.
-- `git switch <base branch>`, then `git switch -c claude/task-<id>-<short-kebab-slug-of-title>`.
+- Note the time you start (for the hand-back report) and the newest note's timestamp (see step 8b).
+- **Existing branch:** if the spec says to work on an existing branch (e.g. an auto-fix task
+  "Fix and re-hand-back #N: …", or "Resolve merge conflicts: …"), `git switch <that branch>` and work
+  there; don't create a new one. Otherwise: `git switch <base branch>`, then
+  `git switch -c claude/task-<id>-<short-kebab-slug-of-title>`.
+- **Always build on the base branch, never on another task's unmerged branch.** If an earlier task in
+  this project is still in Review unmerged and this one needs its work, still branch from the base
+  branch, and say "Depends on #<id> (`<branch>`), not merged yet" in the start note and the report.
 - `add_note`: "Started by Claude Code on branch `<branch>` in `<repo root>`."
 
 ## 6. Implement
@@ -104,13 +111,20 @@ to `blocked` instead of `review`, and put the failing command and the relevant o
 For a `[setup]` task, run none of them: only the read-only checks from step 4. In the report, list the
 commands you found and where each came from, marked "not run (setup task)".
 
-## 8. Commit
+## 8. Commit, then bring the branch up to date
 
 - `git add` only the files you changed (for a `[setup]` task: only `CLAUDE.md`; never `.env`, local
   settings, databases or build output), then commit on the task branch with a message like `Forge #<id>: <title>` plus a short body.
 - Don't push and don't merge. In repos whose merge policy is `auto`, the work queue's auto-merge
   pipeline (an independent reviewer + every check) may merge it after you hand back; otherwise the
   user reviews and merges. You never merge, in any repo.
+- **8b. Before handing back (Forge #298), so the branch merges cleanly and nothing is missed:**
+  1. `list_notes` for the item: if Matt (or Claude) added notes while you worked, apply what they ask,
+     verify and commit again.
+  2. Merge the latest base branch into the task branch: `git merge <base branch>` (no rebase, no
+     push). Resolve any conflicts, keeping both sides' intent, and commit the merge.
+  3. If that merge brought anything in, run **every verification command again** and fix what
+     breaks (commit the fixes). The hand-back must describe the branch as it is now.
 - Record the short commit hash (`git rev-parse --short HEAD`).
 
 ## 9. Hand back
@@ -120,6 +134,7 @@ commands you found and where each came from, marked "not run (setup task)".
 ```
 ## Done: <title>
 **Repo:** `<repo root>` · **Branch:** `<branch>` · **Commit:** `<hash>`
+**Time:** <start> – <end> (local)
 
 ### What was built
 - …
