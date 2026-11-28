@@ -87,6 +87,7 @@ import {
   defaultDbPath,
   openDatabase
 } from '../shared/db/index.ts'
+import { takeDailySnapshot } from '../shared/db/backups.ts'
 import { WebsiteTaskboardService, type WebsiteConfig } from '../shared/website/index.ts'
 import { CALENDAR_REFRESH_MS, CalendarService } from '../shared/calendar/index.ts'
 import {
@@ -493,6 +494,21 @@ function scheduleHealthReminders(): void {
   }
   setTimeout(tick, 15_000)
   setInterval(tick, 60_000)
+}
+
+// ---- Daily database snapshots (Forge #309): backups/forge-desk-YYYY-MM-DD.db, newest 14 kept ----
+function scheduleDailyBackups(dbPath: string): void {
+  const run = (): void => {
+    try {
+      const r = takeDailySnapshot(dbPath)
+      if (r.created) console.log(`[backup] ${r.created}${r.removed.length ? ` (removed ${r.removed.length} old)` : ''}`)
+    } catch (err) {
+      console.error('[backup] daily snapshot failed:', err instanceof Error ? err.message : err)
+    }
+  }
+  // A minute after start (out of the way of the first refreshes), then hourly: once a day it writes one.
+  setTimeout(run, 60_000)
+  setInterval(run, 60 * 60_000)
 }
 
 // ---- "A newer Forge Desk is ready" (Forge #175): installed version vs the checkout's base branch ----
@@ -1301,6 +1317,7 @@ app.whenReady().then(() => {
     scheduleVideoRefresh()
     scheduleDayJob()
     scheduleHealthReminders()
+    scheduleDailyBackups(dbPath)
   }
 
   app.on('activate', () => {
