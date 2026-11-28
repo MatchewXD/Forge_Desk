@@ -2,7 +2,7 @@
 // The Claude Code session (see tools/claude-code/work-queue.md) calls it between tasks; every
 // command prints ONE line of JSON on stdout and exits 0 (1 + {"error"} on a bad call).
 //
-//   node scripts/queue.ts start --hours 4 [--shutdown] [--force]
+//   node scripts/queue.ts start --hours 4 [--shutdown] [--force] [--lane <project or repo>]
 //                                                      begin a session (default 4h, max 16);
 //                                                      --shutdown = shut the PC down when it's done
 //   node scripts/queue.ts wait  [--max-seconds 540]    block until a task is ready, time is up, or
@@ -20,6 +20,13 @@
 // DB) and records it in app_settings; `wait` hands out no task while it runs, so the next task is
 // built on the freshly merged main. FORGE_DESK_AUTOMERGE_INLINE=1 runs it inside `done` instead
 // (tests). FORGE_DESK_REVIEWER_CMD replaces the reviewer command (see review/automerge.ts).
+//
+// Lanes (Forge #310): `--lane <project title, repo folder or repo path>` on every command runs a lane
+// that only takes that project's tasks (one runner per repo; a second start for the same project
+// refuses). Without --lane it is the main lane: every project no running lane owns. `wait` claims
+// its task atomically (todo -> in_progress in one write transaction), never hands out a task in a repo
+// another lane is working in, and skips repos with a running auto-merge (merges in different repos
+// run in parallel, one at a time per repo). `status` lists every lane under `lanes`.
 //
 // `npm run queue:wait` = `node scripts/queue.ts wait`. Uses the same DB as the app
 // (FORGE_DESK_DB to override). FORGE_DESK_QUEUE_POLL_SECONDS overrides the poll interval (tests).
@@ -93,6 +100,22 @@ async function alertTick(): Promise<void> {
     // an alert is never worth failing the runner for
   }
 }
+
+/** The lane this call is for (Forge #310): the project named by --lane, else null = the main lane. */
+const laneArg = flag('lane')
+const laneProject = ((): ReturnType<TaskRepository['resolveQueueLane']> | null => {
+  if (laneArg === undefined) return null
+  try {
+    return repo.resolveQueueLane(laneArg)
+  } catch (err) {
+    print({ error: err instanceof Error ? err.message : String(err) })
+    db.close()
+    process.exit(1)
+  }
+})()
+const lane = laneProject?.id ?? null
+/** Fields that say which lane a printed event belongs to (none for the main lane, as before). */
+const laneFields = laneProject ? { lane: laneProject.id, laneProject: laneProject.title, laneRepo: laneProject.repoPath } : {}
 
 function pipeline(log?: (line: string) => void): AutoMergePipeline {
   const review = new ReviewService(repo)
@@ -168,8 +191,8 @@ function repoProblem(pick: QueuePick, sessionDir: string): { reason: string; roo
  * If the session just ended at its time limit with "shut down when done" on (and no task running),
  * schedule the Windows shutdown and record it. Returns the fields to add to the printed JSON.
  */
-function shutdownIfDue(): { shutdownAt?: string; shutdownError?: string } {
-  if (!repo.queueShutdownDue()) return {}
+function shutdownIfDue(forLane: number | null = lane): { shutdownAt?: string; shutdownError?: string } {
+  if (!repo.queueShutdownDue(forLane)) return {}
   const override = process.env.FORGE_DESK_SHUTDOWN_CMD
   const [program, ...pre] = override ? (JSON.parse(override) as string[]) : ['shutdown']
   const args = [...pre, '/s', '/t', String(QUEUE_SHUTDOWN_DELAY_SECONDS), '/c', 'Forge Desk work queue finished']
@@ -184,29 +207,37 @@ function shutdownIfDue(): { shutdownAt?: string; shutdownError?: string } {
   repo.queueShutdownScheduled(
     at,
     `Work queue finished (time limit reached). Shutting down this PC at ${time}, as asked ("shut down when done"). ` +
-      'To cancel, run `shutdown /a` within 5 minutes.'
+      'To cancel, run `shutdown /a` within 5 minutes.',
+    new Date(),
+    forLane
   )
   return { shutdownAt: at.toISOString() }
 }
 
 /** Show the "queue stopped" notice once per session. Returns the fields to add to the printed JSON. */
 function stoppedNotice(reason: string | null): { notified?: string } {
-  if (!repo.queueNoticeDue('stopped')) return {}
-  const message = queueStoppedMessage(reason)
+  if (!repo.queueNoticeDue('stopped', lane)) return {}
+  const message = withLane(queueStoppedMessage(reason))
   return notify(message) ? { notified: message } : {}
 }
 
 /** Show the "queue empty" notice once per idle stretch (until the next task is picked up). */
 function idleNotice(): { notified?: string } {
-  if (!repo.queueNoticeDue('idle')) return {}
-  return notify(QUEUE_EMPTY_MESSAGE) ? { notified: QUEUE_EMPTY_MESSAGE } : {}
+  if (!repo.queueNoticeDue('idle', lane)) return {}
+  const message = withLane(QUEUE_EMPTY_MESSAGE)
+  return notify(message) ? { notified: message } : {}
 }
 
+/** A notice from a project lane names it ("Queue stopped (Magus Ascendant): ..."). */
+function withLane(message: string): string {
+  return laneProject ? message.replace(/^Queue (\w+)/, `Queue $1 (${laneProject.title})`) : message
+}
+
+/** A claimed task whose repo can't be worked on: block it with a note and end it for the lane. */
 function blockPick(pick: QueuePick, reason: string): number {
-  repo.queueBegin(pick.task.id)
   repo.addNote(pick.task.id, `Blocked by /work-queue: ${reason}. Nothing was started. Fix that, then set this back to todo.`, 'claude-code')
   repo.updateTask(pick.task.id, { status: 'blocked' })
-  return repo.queueEnd(pick.task.id).queue.blockedStreak
+  return repo.queueEnd(pick.task.id, new Date(), lane).queue.blockedStreak
 }
 
 async function wait(): Promise<void> {
@@ -216,18 +247,22 @@ async function wait(): Promise<void> {
   const skipped: { taskId: number; title: string; reason: string }[] = []
   const notice: { notified?: string } = {}
   for (;;) {
-    const q = repo.queueHeartbeat()
+    const q = repo.queueHeartbeat(new Date(), lane)
     if (q.status === 'stopped') {
       return print({ event: 'stopped', reason: q.stoppedReason, skipped, ...shutdownIfDue(), ...stoppedNotice(q.stoppedReason) })
     }
     if (q.endsAt && Date.now() >= Date.parse(q.endsAt)) {
-      repo.queueStop(QUEUE_TIME_LIMIT_REASON)
+      repo.queueStop(QUEUE_TIME_LIMIT_REASON, new Date(), lane)
       return print({ event: 'stopped', reason: QUEUE_TIME_LIMIT_REASON, skipped, ...shutdownIfDue(), ...stoppedNotice(QUEUE_TIME_LIMIT_REASON) })
     }
-    // One at a time: while an auto-merge runs, the next task waits for the freshly merged main.
-    const merging = autoMerge.running()
-    if (!q.paused && !merging) {
-      const pick = repo.nextQueueTask()
+    // One at a time per repo: while an auto-merge runs in a repo, its next task waits for the freshly
+    // merged main (other repos go on). A lane only waits for a merge in its own repo.
+    const merges = autoMerge.runningAll()
+    const merging = laneProject
+      ? merges.find((m) => normalizeRepoPath(m.repoPath) === normalizeRepoPath(laneProject.repoPath!)) ?? null
+      : merges[0] ?? null
+    if (!q.paused) {
+      const pick = repo.queueClaim({ lane, skipRepos: merges.map((m) => m.repoPath) })
       if (pick) {
         const problem = repoProblem(pick, process.cwd())
         if (problem) {
@@ -235,12 +270,11 @@ async function wait(): Promise<void> {
           skipped.push({ taskId: pick.task.id, title: pick.task.title, reason: problem.reason })
           if (streak >= MAX_BLOCKED_IN_A_ROW) {
             const reason = `${MAX_BLOCKED_IN_A_ROW} tasks in a row ended blocked`
-            repo.queueStop(reason)
+            repo.queueStop(reason, new Date(), lane)
             return print({ event: 'stopped', reason, skipped, ...stoppedNotice(reason) })
           }
           continue // look for the next task right away
         }
-        repo.queueBegin(pick.task.id)
         const root = execFileSync('git', ['-C', pick.repoPath, 'rev-parse', '--show-toplevel'], { encoding: 'utf8' }).trim()
         return print({
           event: 'task',
@@ -250,6 +284,7 @@ async function wait(): Promise<void> {
           projectId: pick.project.id,
           project: pick.project.title,
           repo: root,
+          ...laneFields,
           skipped
         })
       }
@@ -261,6 +296,7 @@ async function wait(): Promise<void> {
         event: 'keep-waiting',
         status: q.paused ? 'paused' : merging ? `auto-merging #${merging.taskId}` : 'idle',
         endsAt: q.endsAt,
+        ...laneFields,
         skipped,
         ...notice
       })
@@ -275,8 +311,8 @@ try {
     case 'start': {
       const hours = Number(flag('hours') ?? 4)
       const shutdownWhenDone = args.includes('--shutdown')
-      const q = repo.queueStart(hours, { force: args.includes('--force'), shutdownWhenDone })
-      print({ event: 'started', endsAt: q.endsAt, hours, shutdownWhenDone })
+      const q = repo.queueStart(hours, { force: args.includes('--force'), shutdownWhenDone, lane })
+      print({ event: 'started', endsAt: q.endsAt, hours, shutdownWhenDone, runnerId: q.runnerId, ...laneFields })
       break
     }
     case 'wait':
@@ -298,38 +334,47 @@ try {
         )
         repo.updateTask(id, { status: 'blocked' })
       }
-      const { taskStatus, queue } = repo.queueEnd(id)
+      const { taskStatus, queue } = repo.queueEnd(id, new Date(), lane)
       let next: 'wait' | 'stop' = 'wait'
       let reason: string | null = null
       if (queue.status === 'stopped') [next, reason] = ['stop', queue.stoppedReason]
       else if (queue.blockedStreak >= MAX_BLOCKED_IN_A_ROW) [next, reason] = ['stop', `${MAX_BLOCKED_IN_A_ROW} tasks in a row ended blocked`]
       else if (queue.endsAt && Date.now() >= Date.parse(queue.endsAt)) [next, reason] = ['stop', QUEUE_TIME_LIMIT_REASON]
-      if (next === 'stop' && queue.status !== 'stopped') repo.queueStop(reason!)
+      if (next === 'stop' && queue.status !== 'stopped') repo.queueStop(reason!, new Date(), lane)
       const am = await startAutoMerge(id)
       // The task has finished (queueEnd cleared it), so a time-limit stop may shut the PC down now,
       // unless an auto-merge is still running in the background (it checks when it finishes).
       const shutdown = next === 'stop' && !am.background ? shutdownIfDue() : {}
       const finalStatus = repo.getTask(id)?.status ?? taskStatus
       const notice = next === 'stop' ? stoppedNotice(reason) : {}
-      print({ event: 'done', taskId: id, taskStatus: finalStatus, blockedStreak: queue.blockedStreak, next, reason, autoMerge: am.autoMerge, ...shutdown, ...notice })
+      print({ event: 'done', taskId: id, taskStatus: finalStatus, blockedStreak: queue.blockedStreak, next, reason, autoMerge: am.autoMerge, ...laneFields, ...shutdown, ...notice })
       break
     }
     case 'stop': {
-      const q = repo.queueStop(args.slice(1).join(' ') || 'stopped by the session')
-      print({ event: 'stopped', reason: q.stoppedReason, ...stoppedNotice(q.stoppedReason) })
+      const words = args.slice(1)
+      const li = words.indexOf('--lane')
+      if (li >= 0) words.splice(li, 2)
+      const q = repo.queueStop(words.join(' ') || 'stopped by the session', new Date(), lane)
+      print({ event: 'stopped', reason: q.stoppedReason, ...laneFields, ...stoppedNotice(q.stoppedReason) })
       break
     }
     case 'status':
-      print({ ...repo.getQueueStatus(), autoMerge: autoMerge.settings() })
+      print({ ...repo.getQueueStatus(new Date(), lane), autoMerge: { ...autoMerge.settings(), runningAll: autoMerge.runningAll() } })
       break
     case 'automerge': {
       const id = Number(args[1])
       if (!Number.isInteger(id)) throw new TaskError('usage: queue automerge <taskId>')
       const log = (line: string): void => console.error(`[${new Date().toISOString()}] ${line}`)
       const p = pipeline(log)
+      const amRepo = new ReviewService(repo).item(id).repoPath ?? ''
+      // One auto-merge at a time per repo (Forge #310); different repos may run in parallel.
+      const other = amRepo ? autoMerge.runningIn(amRepo) : null
+      if (other && other.pid !== process.pid) {
+        throw new TaskError(`Auto-merge is already running in ${amRepo} (#${other.taskId}, pid ${other.pid}); try again when it finishes`)
+      }
       autoMerge.setRunning({
         taskId: id,
-        repoPath: new ReviewService(repo).item(id).repoPath ?? '',
+        repoPath: amRepo,
         pid: process.pid,
         startedAt: new Date().toISOString(),
         logPath: null
@@ -340,9 +385,14 @@ try {
       } finally {
         autoMerge.clearRunning(process.pid)
       }
-      // A session that stopped at its time limit while this ran may shut the PC down now.
-      const shutdown = shutdownIfDue()
-      if (shutdown.shutdownAt || shutdown.shutdownError) print(shutdown)
+      // A session (any lane) that stopped at its time limit while this ran may shut the PC down now.
+      for (const l of repo.queueLaneStatuses()) {
+        const shutdown = shutdownIfDue(l.projectId)
+        if (shutdown.shutdownAt || shutdown.shutdownError) {
+          print(shutdown)
+          break
+        }
+      }
       break
     }
     case 'brief':
@@ -351,7 +401,7 @@ try {
       process.stdout.write(readFileSync(resolve(import.meta.dirname, '../tools/claude-code/next-task.md'), 'utf8'))
       break
     default:
-      throw new TaskError('usage: queue start [--hours N] [--shutdown] [--force]|wait|done <id>|stop [reason]|status|brief|automerge <id>')
+      throw new TaskError('usage: queue start [--hours N] [--shutdown] [--force]|wait|done <id>|stop [reason]|status|brief|automerge <id>  (each with optional --lane <project or repo>)')
   }
   if (cmd === 'wait' || cmd === 'done' || cmd === 'stop' || cmd === 'automerge') await alertTick()
 } catch (err) {

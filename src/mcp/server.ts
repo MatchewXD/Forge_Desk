@@ -422,12 +422,22 @@ server.registerTool(
       'claude-code in every project with a repo_path). status: running (on a task, see currentTaskId) / ' +
       'idle (waiting for work) / paused / stopped (see stoppedReason). alive=false means stopped, or no ' +
       'heartbeat for too long (the session was probably closed). endsAt is when it stops taking tasks; ' +
-      'blockedStreak counts tasks in a row that ended blocked (it stops at 3).',
-    inputSchema: {},
+      'blockedStreak counts tasks in a row that ended blocked (it stops at 3). Lanes (Forge #310): the top-level ' +
+      'fields are the main lane (takes tasks from every project no running lane owns); `lanes` lists every lane ' +
+      '(the main lane first, projectId null; then one runner per project: projectId, projectTitle, repoPath, ' +
+      'current task, heartbeat, endsAt, blockedStreak). Pass `lane` (a project id, title or repo path) for that lane at the top.',
+    inputSchema: { lane: z.union([id, z.string().min(1)]).optional() },
     annotations: { readOnlyHint: true }
   },
-  () => run(() => repo.getQueueStatus())
+  (a) => run(() => repo.getQueueStatus(new Date(), queueLane(a.lane)))
 )
+
+/** A work-queue lane argument (Forge #310): a project id, title or repo path; "main" or none = the main lane. */
+function queueLane(lane: number | string | undefined): number | null {
+  if (lane === undefined || lane === 'main') return null
+  if (typeof lane === 'number') return lane
+  return repo.resolveQueueLane(lane).id
+}
 
 server.registerTool(
   'set_queue_paused',
@@ -436,11 +446,12 @@ server.registerTool(
     description:
       'Pause (paused=true) or resume (paused=false) the /work-queue runner. A pause takes effect between ' +
       'tasks: a task already running finishes first, then the runner waits until resumed. It cannot ' +
-      'start a stopped runner (that needs /work-queue in Claude Code).',
-    inputSchema: { paused: z.boolean() },
+      'start a stopped runner (that needs /work-queue in Claude Code). Lanes (Forge #310): without `lane` every ' +
+      'lane is paused / resumed; with `lane` (a project id, title or repo path; "main" = the main lane) only that one.',
+    inputSchema: { paused: z.boolean(), lane: z.union([id, z.string().min(1)]).optional() },
     annotations: { idempotentHint: true }
   },
-  (a) => run(() => repo.setQueuePaused(a.paused))
+  (a) => run(() => repo.setQueuePaused(a.paused, new Date(), a.lane === undefined ? 'all' : queueLane(a.lane)))
 )
 
 server.registerTool(
@@ -509,11 +520,12 @@ server.registerTool(
       '5-minute warning (Matt can cancel it with `shutdown /a`); it never shuts down mid-task, and never ' +
       'when the run stops for another reason (stopped by Matt, 3 blocked in a row). get_queue_status shows ' +
       'shutdownWhenDone and, once scheduled, shutdownAt. Fails if the queue is stopped (start it with ' +
-      '"/work-queue <hours> shutdown" in Claude Code).',
-    inputSchema: { on: z.boolean() },
+      '"/work-queue <hours> shutdown" in Claude Code). `lane` (a project id, title or repo path) = that lane\'s run; ' +
+      'default the main lane.',
+    inputSchema: { on: z.boolean(), lane: z.union([id, z.string().min(1)]).optional() },
     annotations: { idempotentHint: true }
   },
-  (a) => run(() => repo.setQueueShutdownWhenDone(a.on))
+  (a) => run(() => repo.setQueueShutdownWhenDone(a.on, new Date(), queueLane(a.lane)))
 )
 
 server.registerTool(

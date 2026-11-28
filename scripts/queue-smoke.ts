@@ -6,12 +6,15 @@
 // 3 blocked in a row, the time limit, and "shut down when done" (against a stub shutdown command:
 // FORGE_DESK_SHUTDOWN_CMD is set for every runner call, so the real `shutdown` never runs), the
 // "out of work" notices (Forge #219) against a stub notify command (FORGE_DESK_NOTIFY_CMD), and the
-// Stop hook's "is Claude Code really done?" decision on sample transcripts.
+// Stop hook's "is Claude Code really done?" decision on sample transcripts; work-queue lanes (Forge #310):
+// lane names, the lane filter, one runner per repo, a two-process claim race, per-repo auto-merge,
+// pause per lane / all, lane notices, shutdown waiting for every lane, and the start-lanes dry run.
 import assert from 'node:assert/strict'
 import { execFile, execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { promisify } from 'node:util'
 import { TaskRepository, openDatabase } from '../src/shared/db/index.ts'
 import { AutoMergeStore } from '../src/shared/review/index.ts'
@@ -175,7 +178,7 @@ try {
   assert.equal(w.taskId, stuck.id)
   d = await q('done', String(stuck.id))
   assert.deepEqual([d.taskStatus, d.blockedStreak, d.next], ['blocked', 1, 'wait'])
-  assert.match(repo.listNotes(stuck.id).at(-1)!.text, /ended without handing back \(status was still todo\)/)
+  assert.match(repo.listNotes(stuck.id).at(-1)!.text, /ended without handing back \(status was still in_progress\)/)
   w = await q('wait', '--max-seconds', '2')
   assert.equal(w.event, 'keep-waiting') // not handed out again
   const ok = todo(mA.id, 'fine one', 'low')
@@ -610,6 +613,206 @@ try {
       } catch {
         /* best effort */
       }
+    }
+  }
+
+  // ---- Lanes (Forge #310): one runner per project, several at once ----
+  // Own DB and repos, so nothing left over from the tests above is picked up.
+  {
+    const lanesDb = join(root, 'lanes.db')
+    const lenv: NodeJS.ProcessEnv = { ...env, FORGE_DESK_DB: lanesDb }
+    const ql = async (...a: string[]): Promise<any> => {
+      let stdout: string
+      try {
+        stdout = (await run(process.execPath, [QUEUE, ...a], { cwd: session, env: lenv })).stdout
+      } catch (err) {
+        stdout = (err as { stdout?: string }).stdout ?? ''
+        if (!stdout.includes('"error"')) throw err
+      }
+      return JSON.parse(stdout.trim().split('\n').pop()!)
+    }
+    const ldb = openDatabase(lanesDb)
+    const lr = new TaskRepository(ldb)
+    try {
+      const repoD = makeRepo(join(session, 'delta'))
+      const repoE = makeRepo(join(session, 'epsilon'))
+      const lv = lr.createTask({ title: 'V' })
+      const pD = lr.createTask({ parentId: lv.id, title: 'Magus Ascendant', repoPath: repoD })
+      const pE = lr.createTask({ parentId: lv.id, title: 'Forge Desk', repoPath: repoE })
+      const pE2 = lr.createTask({ parentId: lv.id, title: 'Forge Desk Docs', repoPath: join(session, 'zeta') })
+      const mD = lr.createTask({ parentId: pD.id, title: 'mD' })
+      const mE = lr.createTask({ parentId: pE.id, title: 'mE' })
+      const ltodo = (parentId: number, title: string, priority: 'low' | 'medium' | 'high' | 'urgent' = 'medium') =>
+        lr.createTask({ parentId, title, assignee: 'claude-code', priority })
+
+      // A lane is named by title, repo folder or repo path; unknown and ambiguous names are refused.
+      assert.equal(lr.resolveQueueLane('Magus Ascendant').id, pD.id)
+      assert.equal(lr.resolveQueueLane('magus').id, pD.id, 'a unique part of the title')
+      assert.equal(lr.resolveQueueLane('delta').id, pD.id, 'the repo folder')
+      assert.equal(lr.resolveQueueLane(repoD.replace(/\\/g, '/').toUpperCase()).id, pD.id, 'the repo path, any form')
+      assert.equal(lr.resolveQueueLane('Forge Desk').id, pE.id, 'an exact title wins over a longer one')
+      assert.throws(() => lr.resolveQueueLane('Forge'), /matches several projects/)
+      assert.throws(() => lr.resolveQueueLane('Nope'), /No open project/)
+      assert.match((await ql('start', '--lane', 'Nope')).error, /No open project/)
+
+      // Old single-runner status still works: a fresh DB's main lane, with the lane list.
+      const fresh = lr.getQueueStatus()
+      assert.deepEqual([fresh.status, fresh.alive, fresh.projectId], ['stopped', false, null])
+      assert.equal(fresh.lanes!.length, 1, 'only the main lane before any lane ran')
+
+      // Start a lane for Magus Ascendant: a second runner for the same project (= repo) refuses;
+      // the main lane starts independently.
+      const sD = await ql('start', '--hours', '1', '--lane', 'Magus Ascendant')
+      assert.deepEqual([sD.event, sD.lane, sD.laneProject], ['started', pD.id, 'Magus Ascendant'])
+      assert.ok(sD.runnerId, 'a runner id')
+      assert.match((await ql('start', '--hours', '1', '--lane', 'delta')).error, /lane for “Magus Ascendant”.*only one runner per repo/)
+      assert.equal((await ql('start', '--hours', '1')).event, 'started')
+
+      // Status lists every lane; the top-level fields stay the main lane's.
+      const st = await ql('status')
+      assert.equal(st.projectId, null)
+      assert.deepEqual(st.lanes.map((l: any) => [l.projectId, l.projectTitle, l.status]), [
+        [null, null, 'idle'],
+        [pD.id, 'Magus Ascendant', 'idle']
+      ])
+      assert.equal((await ql('status', '--lane', 'Magus Ascendant')).projectId, pD.id)
+
+      // Lane filter: the lane takes only its project's tasks; the main lane leaves the lane's project
+      // alone, even for a higher-priority task.
+      const tD = ltodo(mD.id, 'magus task', 'urgent')
+      const tE = ltodo(mE.id, 'forge desk task', 'low')
+      let lw = await ql('wait', '--max-seconds', '5')
+      assert.deepEqual([lw.event, lw.taskId], ['task', tE.id], 'main lane: not the lane-owned urgent task')
+      assert.equal(lr.getTask(tE.id)!.status, 'in_progress', 'claimed: todo -> in_progress')
+      lw = await ql('wait', '--max-seconds', '5', '--lane', 'Magus Ascendant')
+      assert.deepEqual([lw.event, lw.taskId, lw.laneProject], ['task', tD.id, 'Magus Ascendant'])
+      const both = lr.getQueueStatus().lanes!
+      assert.deepEqual(both.map((l) => [l.projectId, l.status, l.currentTaskId]), [
+        [null, 'running', tE.id],
+        [pD.id, 'running', tD.id]
+      ], 'two runners working at once, in different repos')
+      lr.updateTask(tD.id, { status: 'review' })
+      let ld = await ql('done', String(tD.id), '--lane', 'Magus Ascendant')
+      assert.deepEqual([ld.taskStatus, ld.next, ld.lane], ['review', 'wait', pD.id])
+      assert.equal(lr.getQueueStatus().currentTaskId, tE.id, "the lane's done leaves the main lane alone")
+      lr.updateTask(tE.id, { status: 'review' })
+      ld = await ql('done', String(tE.id))
+      assert.equal(ld.taskStatus, 'review')
+
+      // Per-repo lock: a lane never gets a task in a repo another runner is working in. The lane
+      // stops, the main lane takes a Magus task (no lane owns it now), then the lane restarts: its
+      // next Magus task waits until the main lane is done in that repo.
+      await ql('stop', 'test', '--lane', 'Magus Ascendant')
+      const tD2 = ltodo(mD.id, 'magus two', 'high')
+      const tD3 = ltodo(mD.id, 'magus three', 'low')
+      lw = await ql('wait', '--max-seconds', '5')
+      assert.deepEqual([lw.event, lw.taskId], ['task', tD2.id], 'the main lane takes it while no lane owns the project')
+      assert.equal((await ql('start', '--hours', '1', '--lane', 'Magus Ascendant')).event, 'started')
+      lw = await ql('wait', '--max-seconds', '2', '--lane', 'Magus Ascendant')
+      assert.equal(lw.event, 'keep-waiting', 'the main lane is working in that repo')
+      assert.equal(lr.getTask(tD3.id)!.status, 'todo')
+      lr.updateTask(tD2.id, { status: 'review' })
+      await ql('done', String(tD2.id))
+      lw = await ql('wait', '--max-seconds', '5', '--lane', 'Magus Ascendant')
+      assert.deepEqual([lw.event, lw.taskId], ['task', tD3.id])
+      lr.updateTask(tD3.id, { status: 'review' })
+      await ql('done', String(tD3.id), '--lane', 'Magus Ascendant')
+
+      // Auto-merge one at a time per repo, different repos in parallel: a merge in Magus's repo holds
+      // only the Magus lane; the main lane still gets Forge Desk work; two repos' markers coexist.
+      const am = new AutoMergeStore(ldb, lr)
+      am.setRunning({ taskId: tD3.id, repoPath: repoD, pid: process.pid, startedAt: new Date().toISOString(), logPath: null })
+      am.setRunning({ taskId: tE.id, repoPath: join(session, 'other'), pid: process.ppid, startedAt: new Date().toISOString(), logPath: null })
+      assert.equal(am.runningAll().length, 2, 'markers for two repos')
+      assert.equal(am.runningIn(repoD)?.taskId, tD3.id)
+      const tD4 = ltodo(mD.id, 'magus during merge', 'urgent')
+      const tE2 = ltodo(mE.id, 'forge during merge', 'low')
+      lw = await ql('wait', '--max-seconds', '2', '--lane', 'Magus Ascendant')
+      assert.deepEqual([lw.event, lw.status], ['keep-waiting', `auto-merging #${tD3.id}`])
+      lw = await ql('wait', '--max-seconds', '5')
+      assert.deepEqual([lw.event, lw.taskId], ['task', tE2.id], 'another repo goes on during the merge')
+      lr.updateTask(tE2.id, { status: 'review' })
+      await ql('done', String(tE2.id))
+      am.clearRunning(process.pid)
+      assert.deepEqual(am.runningAll().map((r) => r.taskId), [tE.id], 'clearing one run keeps the other')
+      lw = await ql('wait', '--max-seconds', '5', '--lane', 'Magus Ascendant')
+      assert.deepEqual([lw.event, lw.taskId], ['task', tD4.id])
+      lr.updateTask(tD4.id, { status: 'review' })
+      await ql('done', String(tD4.id), '--lane', 'Magus Ascendant')
+      am.setRunning(null)
+      // An older build's single-object marker is still read.
+      ldb.prepare("INSERT INTO app_settings (key, value) VALUES ('autoMerge.running', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
+        .run(JSON.stringify({ taskId: 1, repoPath: repoD, pid: process.pid, startedAt: new Date().toISOString(), logPath: null }))
+      assert.equal(am.running()?.taskId, 1)
+      am.setRunning(null)
+
+      // Pause: one lane, or every lane (MCP set_queue_paused without a lane).
+      lr.setQueuePaused(true, new Date(), pD.id)
+      assert.deepEqual(lr.getQueueStatus().lanes!.map((l) => l.paused), [false, true])
+      lr.setQueuePaused(true, new Date(), 'all')
+      assert.deepEqual(lr.getQueueStatus().lanes!.map((l) => l.status), ['paused', 'paused'])
+      lr.setQueuePaused(false, new Date(), 'all')
+      assert.deepEqual(lr.getQueueStatus().lanes!.map((l) => l.status), ['idle', 'idle'])
+
+      // A lane's notices name it; stopping a lane leaves the others running.
+      const ls = await ql('stop', 'stopped by Matt', '--lane', 'Magus Ascendant')
+      assert.equal(ls.notified, 'Queue stopped (Magus Ascendant): stopped by Matt')
+      assert.deepEqual(lr.getQueueStatus().lanes!.map((l) => [l.projectId, l.status]), [[null, 'idle'], [pD.id, 'stopped']])
+
+      // Shutdown when done waits for every lane: a lane at its time limit with the switch on doesn't
+      // shut down while another lane is alive.
+      lr.queueStart(1, { lane: pE.id, shutdownWhenDone: true })
+      lr.queueStop('time limit reached', new Date(), pE.id)
+      assert.equal(lr.queueShutdownDue(pE.id), false, 'the main lane is still alive')
+      lr.queueStop('test', new Date(), null)
+      assert.equal(lr.queueShutdownDue(pE.id), true, 'nobody else running')
+
+      // Race: two runner processes claiming from the same queue at once never get the same task.
+      const mRace = lr.createTask({ parentId: pE.id, title: 'race' })
+      const raceIds = Array.from({ length: 12 }, (_, i) => ltodo(mRace.id, `race ${i}`).id)
+      const claimer = join(root, 'claimer.ts')
+      writeFileSync(
+        claimer,
+        `import { TaskRepository, openDatabase } from ${JSON.stringify(pathToFileURL(resolve(import.meta.dirname, '../src/shared/db/index.ts')).href)}
+const db = openDatabase(process.env.FORGE_DESK_DB)
+const repo = new TaskRepository(db)
+const got = []
+for (;;) { const p = repo.queueClaim(); if (!p) break; got.push(p.task.id) }
+db.close()
+console.log(JSON.stringify(got))
+`
+      )
+      const [a, b] = await Promise.all([1, 2].map(() => run(process.execPath, [claimer], { env: lenv })))
+      const ga: number[] = JSON.parse(a.stdout)
+      const gb: number[] = JSON.parse(b.stdout)
+      assert.deepEqual([...ga, ...gb].sort((x, y) => x - y), raceIds, 'every task claimed exactly once')
+      assert.equal(ga.filter((id) => gb.includes(id)).length, 0, 'no task claimed twice')
+      for (const id of raceIds) assert.equal(lr.getTask(id)!.status, 'in_progress')
+
+      // "Start all lanes" helper (dry run): one Windows Terminal tab per lane; an alive lane is skipped.
+      await ql('start', '--hours', '1', '--lane', 'epsilon')
+      const dry = JSON.parse(
+        (await run(process.execPath, [resolve(import.meta.dirname, 'start-lanes.ts'), 'Magus Ascendant', 'epsilon', '--hours', '8', '--dry-run'], { env: lenv })).stdout
+      )
+      assert.equal(dry.event, 'dry-run')
+      assert.deepEqual(dry.launches[0].command, [
+        'wt', '-w', '0', 'new-tab', '--title', 'Magus Ascendant lane', '-d', 'E:\\Coding',
+        'claude', '--remote-control', 'Magus Ascendant lane', '--permission-mode', 'acceptEdits', '/work-queue 8 Magus Ascendant'
+      ])
+      assert.match(dry.launches[1].skipped, /Forge Desk is already running/)
+      assert.match(
+        JSON.parse((await run(process.execPath, [resolve(import.meta.dirname, 'start-lanes.ts'), 'Nope', '--dry-run'], { env: lenv }).catch((e) => e)).stdout).error,
+        /No open project/
+      )
+
+      // The command docs: /work-queue takes a lane, and the subagent accepts the runner's claim.
+      const wq = readFileSync(resolve(import.meta.dirname, '../tools/claude-code/work-queue.md'), 'utf8')
+      assert.match(wq, /--lane "<lane>"/)
+      assert.match(wq, /treat\s+(>\s+)?`in_progress` as the expected status/)
+      assert.match(readFileSync(resolve(import.meta.dirname, '../tools/claude-code/next-task.md'), 'utf8'), /`in_progress` when the \/work-queue runner\s+handed it to you/)
+      void pE2
+    } finally {
+      ldb.close()
     }
   }
 

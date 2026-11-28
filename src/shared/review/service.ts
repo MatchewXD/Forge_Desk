@@ -51,15 +51,15 @@ export interface MergeOptions {
 }
 
 export interface ReviewServiceOptions {
-  /** The auto-merge pipeline running right now (another process), if any: merging in its repo waits. */
-  autoMergeRunning?: () => AutoMergeRunning | null
+  /** The auto-merge pipeline running right now in a repo (another process), if any: merging there waits. */
+  autoMergeRunning?: (repoPath: string) => AutoMergeRunning | null
   /** The auto-merge log, newest first (for "Waiting for Matt: <reason>" on the Review page) */
   autoMergeLog?: () => AutoMergeEntry[]
 }
 
 export class ReviewService {
   private readonly repo: TaskRepository
-  private readonly autoMergeRunning: () => AutoMergeRunning | null
+  private readonly autoMergeRunning: (repoPath: string) => AutoMergeRunning | null
   private readonly autoMergeLog: () => AutoMergeEntry[]
   /** Repos with a merge (or follow-up command) running right now */
   private readonly busy = new Set<string>()
@@ -97,15 +97,18 @@ export class ReviewService {
     }
   }
 
-  /** Why the work queue blocks merging in `repoPath` right now (it's working on a task there), or null. */
+  /** Why the work queue blocks merging in `repoPath` right now (a lane is working on a task there; Forge #310: any lane), or null. */
   queueBusy(repoPath: string): string | null {
-    const q = this.repo.getQueueStatus()
-    if (!q.alive || q.status !== 'running' || q.currentTaskId == null) return null
-    const current = this.repo.getTask(q.currentTaskId)
-    if (!current) return null
-    const project = current.level === 'project' ? current : this.repo.getAncestors(current.id).find((a) => a.level === 'project')
-    if (!project?.repoPath || normalizeRepoPath(project.repoPath) !== normalizeRepoPath(repoPath)) return null
-    return `the work queue is working on #${current.id} “${current.title}” in this repo; wait until it finishes`
+    const lanes = this.repo.getQueueStatus().lanes ?? []
+    for (const q of lanes) {
+      if (!q.alive || q.status !== 'running' || q.currentTaskId == null) continue
+      const current = this.repo.getTask(q.currentTaskId)
+      if (!current) continue
+      const project = current.level === 'project' ? current : this.repo.getAncestors(current.id).find((a) => a.level === 'project')
+      if (!project?.repoPath || normalizeRepoPath(project.repoPath) !== normalizeRepoPath(repoPath)) continue
+      return `the work queue is working on #${current.id} “${current.title}” in this repo; wait until it finishes`
+    }
+    return null
   }
 
   /** Verification commands from the repo's CLAUDE.md (empty if there is none or it names none). */
@@ -237,7 +240,7 @@ export class ReviewService {
       else if (s.ahead === 0) blockers.push(`${branch} has no commits that aren’t on ${base}.`)
       // The repo folder's own state (a task branch, uncommitted changes, the queue working there)
       // doesn't block anything: the merge runs in its own worktree (Forge #298).
-      const pipeline = opts.auto ? null : this.autoMergeRunning()
+      const pipeline = opts.auto ? null : this.autoMergeRunning(repoPath)
       if (pipeline && normalizeRepoPath(pipeline.repoPath) === normalizeRepoPath(repoPath)) {
         blockers.push(`Not now: auto-merge is working on #${pipeline.taskId} in this repo; wait until it finishes.`)
       }

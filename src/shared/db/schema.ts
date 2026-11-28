@@ -795,6 +795,32 @@ ${SYNC_UID_TABLES.map((t) => `  UPDATE ${t} SET uid = ${UUID_SQL} WHERE uid IS N
     sql: `
   ALTER TABLE sync_conflicts ADD COLUMN resolved_at TEXT;
   `
+  },
+  // 27: work-queue lanes (Forge #310): one row per project lane (a runner that only takes that
+  // project's tasks; the main lane stays the queue_state row), and a runner id on both. Carries a
+  // present() check because other review branches may be open.
+  {
+    present: (db) => hasTable(db, 'queue_lanes') && hasColumn(db, 'queue_state', 'runner_id'),
+    sql: `
+  CREATE TABLE queue_lanes (
+    project_id          INTEGER PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+    status              TEXT NOT NULL DEFAULT 'stopped'
+                        CHECK (status IN ('running','idle','paused','stopped')),
+    paused              INTEGER NOT NULL DEFAULT 0,
+    current_task_id     INTEGER REFERENCES tasks(id) ON DELETE SET NULL,
+    started_at          TEXT,
+    ends_at             TEXT,
+    heartbeat_at        TEXT,
+    stopped_reason      TEXT,
+    blocked_streak      INTEGER NOT NULL DEFAULT 0,
+    shutdown_when_done  INTEGER NOT NULL DEFAULT 0,
+    shutdown_at         TEXT,
+    last_task_id        INTEGER REFERENCES tasks(id) ON DELETE SET NULL,
+    runner_id           TEXT,
+    updated_at          TEXT
+  );
+  ALTER TABLE queue_state ADD COLUMN runner_id TEXT;
+  `
   }
 ]
 

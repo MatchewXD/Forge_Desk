@@ -1,6 +1,6 @@
 ---
 description: Work through Forge Desk items assigned to claude-code in every linked repo, one at a time, for up to N hours
-argument-hint: "[hours] [shutdown] (default 4, max 16; shutdown = turn the PC off when done)"
+argument-hint: "[hours] [shutdown] [project or repo] (default 4, max 16; shutdown = turn the PC off when done; a project = run a lane for just that project)"
 allowed-tools: Agent, mcp__forge-desk__get_queue_status, mcp__forge-desk__get_task, Bash(node {{FORGE_DESK}}/scripts/queue.ts:*)
 ---
 
@@ -21,7 +21,8 @@ the freshly merged main. You never merge anything yourself.
 You are a **dispatcher**: you never do task work yourself. Each task runs in a fresh subagent so this
 session's context stays small for hours. Keep your own messages to one short line per event.
 
-`Q` below means: `node {{FORGE_DESK}}/scripts/queue.ts`. Each call prints one line of JSON.
+`Q` below means: `node {{FORGE_DESK}}/scripts/queue.ts`, plus `--lane "<lane>"` at the end of every
+call when this session runs a lane (see **Lane** below). Each call prints one line of JSON.
 
 Arguments: `$ARGUMENTS`
 
@@ -33,9 +34,16 @@ Arguments: `$ARGUMENTS`
   otherwise say so and stop.
 - **Shut down when done:** on only if `$ARGUMENTS` contains the word `shutdown` (e.g. `/work-queue 8
   shutdown`); off otherwise. Then add `--shutdown` to the start command.
-- Run `Q start --hours <hours>` (plus `--shutdown` if on). If it prints `{"error": …}` (e.g. another queue is already running),
+- **Lane (Forge #310):** every other word in `$ARGUMENTS` (not the hours number, not `shutdown`)
+  together is the lane: a project title, repo folder or repo path, e.g. `/work-queue 8 Magus Ascendant`
+  or `/work-queue E:\Coding\Hex_Arc`. Then this session is a **lane** that only takes that project's
+  tasks, and every `Q` call below (start, wait, done, stop, status) gets `--lane "<lane>"` at the end,
+  exactly the same text each time. No lane words = the main lane: every project that no running lane
+  owns. Several sessions can run at once, one lane per project; `Q start` refuses a second runner for
+  the same project (one runner per repo). Each lane uses Matt's Claude usage at the same time.
+- Run `Q start --hours <hours>` (plus `--shutdown` if on, plus `--lane "<lane>"` for a lane). If it prints `{"error": …}` (e.g. another queue is already running),
   tell Matt the error and stop. Only use `--force` if Matt explicitly says the old session is gone.
-- Say, in one line: the queue is running until `<endsAt as local time>` from `<current folder>`, and
+- Say, in one line: the queue (or "the <laneProject> lane") is running until `<endsAt as local time>` from `<current folder>`, and
   Claude in chat can check it with `get_queue_status` or pause it with `set_queue_paused`. If
   `shutdownWhenDone` is true, add: the PC will shut down (5-minute warning, cancel with `shutdown /a`)
   when the time limit is reached; Claude in chat can turn that off with `set_queue_shutdown_when_done`.
@@ -65,6 +73,8 @@ think between waits. Read its JSON:
 > - Your shell's working directory is NOT the repo. Run every git command as `git -C "<repo>" …`, and every
 >   build/test/run command as `cd "<repo>" && <command>` in a single Bash call. Read and edit files by
 >   absolute path under `<repo>`.
+> - The runner has already claimed the task for you (it set it to `in_progress`), so treat
+>   `in_progress` as the expected status where the procedure expects `todo`.
 > - Nobody is watching: never ask questions or wait for answers. Wherever /next-task says to stop and
 >   report, do what it says on the task (note + status) and finish.
 > - Never push and never merge.

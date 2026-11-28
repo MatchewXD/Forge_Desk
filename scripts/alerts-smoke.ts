@@ -248,6 +248,22 @@ try {
   advance(25 * 60)
   assert.equal((await alerts.tick()).waiting, 'nothing')
   repo.queueStop('stopped by the session', now())
+  // A project lane (Forge #310) alerts on its own, named, once per session; the main lane's state is separate.
+  {
+    advance(120)
+    const lv = repo.createTask({ title: 'Lane vision' })
+    const lp = repo.createTask({ parentId: lv.id, title: 'Magus Ascendant', repoPath: 'E:\Coding\LaneRepo' })
+    repo.queueStart(4, { now: now(), lane: lp.id })
+    await alerts.tick()
+    advance(60)
+    repo.queueStop('time limit reached', now(), lp.id)
+    r = await alerts.tick()
+    assert.equal(r.sent, 'Work queue (Magus Ascendant) stopped: time limit reached')
+    take()
+    advance(120)
+    assert.equal((await alerts.tick()).waiting, 'nothing', 'one alert per lane stop')
+    repo.deleteTask(lv.id)
+  }
   await alerts.tick()
   take()
 

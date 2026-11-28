@@ -67,6 +67,9 @@ interface AlertState {
   /** queue_state.started_at of the session whose stop / death was already alerted */
   queueStoppedFor: string | null
   queueDeadFor: string | null
+  /** The same per project lane (Forge #310), keyed by project id */
+  laneStoppedFor?: Record<string, string | null>
+  laneDeadFor?: Record<string, string | null>
   summaryDay: string | null
   pending: AlertEvent[]
   lastSentAt: string | null
@@ -327,6 +330,10 @@ export class AlertService {
           lastAutoMergeEntryId: maxEntry,
           queueStoppedFor: q.status === 'stopped' ? q.startedAt : null,
           queueDeadFor: null,
+          laneStoppedFor: Object.fromEntries(
+            (q.lanes ?? []).filter((l) => l.projectId != null && l.status === 'stopped').map((l) => [String(l.projectId), l.startedAt])
+          ),
+          laneDeadFor: {},
           summaryDay: null
         })
         return { queued }
@@ -355,25 +362,38 @@ export class AlertService {
       }
       s.knownBlocked = blocked
 
-      // 3. The work queue stopped (time limit, blocked streak, Matt, …) or died.
-      if (q.status === 'stopped' && q.startedAt && s.queueStoppedFor !== q.startedAt) {
-        s.queueStoppedFor = q.startedAt
-        add('queue', `Work queue stopped: ${cut(scrubAlertText(q.stoppedReason ?? 'stopped'), 90)}`)
-      }
-      if (
-        q.status !== 'stopped' &&
-        q.startedAt &&
-        q.heartbeatAgeSeconds !== null &&
-        q.heartbeatAgeSeconds > QUEUE_DEAD_MINUTES * 60 &&
-        s.queueDeadFor !== q.startedAt
-      ) {
-        const waiting = this.todoQueueCount()
-        if (waiting > 0) {
-          s.queueDeadFor = q.startedAt
-          const mins = Math.round(q.heartbeatAgeSeconds / 60)
-          add('queue', `Work queue not responding (no heartbeat for ${mins} min), ${waiting} task${waiting === 1 ? '' : 's'} waiting: restart /work-queue`)
+      // 3. The work queue stopped (time limit, blocked streak, Matt, …) or died: every lane (Forge #310;
+      // the main lane keeps its old state fields, project lanes are keyed by project id).
+      const laneStopped = { ...(s.laneStoppedFor ?? {}) }
+      const laneDead = { ...(s.laneDeadFor ?? {}) }
+      for (const l of q.lanes ?? [q]) {
+        const key = l.projectId == null ? null : String(l.projectId)
+        const name = l.projectId == null ? 'Work queue' : `Work queue (${cut(scrubAlertText(l.projectTitle ?? `#${l.projectId}`), 40)})`
+        const stoppedFor = key == null ? s.queueStoppedFor : laneStopped[key] ?? null
+        const deadFor = key == null ? s.queueDeadFor : laneDead[key] ?? null
+        if (l.status === 'stopped' && l.startedAt && stoppedFor !== l.startedAt) {
+          if (key == null) s.queueStoppedFor = l.startedAt
+          else laneStopped[key] = l.startedAt
+          add('queue', `${name} stopped: ${cut(scrubAlertText(l.stoppedReason ?? 'stopped'), 90)}`)
+        }
+        if (
+          l.status !== 'stopped' &&
+          l.startedAt &&
+          l.heartbeatAgeSeconds !== null &&
+          l.heartbeatAgeSeconds > QUEUE_DEAD_MINUTES * 60 &&
+          deadFor !== l.startedAt
+        ) {
+          const waiting = this.todoQueueCount()
+          if (waiting > 0) {
+            if (key == null) s.queueDeadFor = l.startedAt
+            else laneDead[key] = l.startedAt
+            const mins = Math.round(l.heartbeatAgeSeconds / 60)
+            add('queue', `${name} not responding (no heartbeat for ${mins} min), ${waiting} task${waiting === 1 ? '' : 's'} waiting: restart /work-queue`)
+          }
         }
       }
+      s.laneStoppedFor = laneStopped
+      s.laneDeadFor = laneDead
 
       // 4. Evening summary (off by default), once a day after summaryTime.
       const day = dayInZone(now, settings.timeZone)

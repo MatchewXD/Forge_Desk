@@ -418,6 +418,18 @@ textarea {
   cursor: pointer;
 }
 .queue-shutdown input { margin: 0; }
+/* Work-queue lanes (Forge #310): one compact line per lane under the badge */
+.queue-lanes { list-style: none; margin: 4px 0 0; padding: 0; display: flex; flex-direction: column; gap: 2px; }
+.queue-lane { display: flex; align-items: center; gap: 6px; font-size: 11px; color: var(--muted); min-width: 0; }
+.queue-lane .queue-dot { flex: none; }
+.queue-lane-name { color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.queue-lane-state { flex: none; }
+.queue-lane-actions { margin-left: auto; display: flex; gap: 6px; flex: none; }
+.queue-lane-actions .link-btn { font-size: 11px; padding: 0; }
+.queue-lane.tone-ok .queue-dot { background: var(--success); }
+.queue-lane.tone-busy .queue-dot { background: var(--accent); }
+.queue-lane.tone-warn .queue-dot { background: var(--warning); }
+.queue-lane.tone-bad .queue-dot { background: var(--danger); }
 @keyframes queue-pulse {
   50% { opacity: 0.35; }
 }
