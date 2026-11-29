@@ -14,6 +14,18 @@
 //   node scripts/queue.ts brief                        print the /next-task procedure (for task subagents)
 //   node scripts/queue.ts automerge <taskId>           run the auto-merge pipeline on a task in Review
 //                                                      (normally started by `done` in the background)
+//   node scripts/queue.ts worktree add <branch> --repo <repo> [--base <branch>]
+//                                                      make a task worktree INSIDE the repo, at
+//                                                      <repo>/.worktrees/<branch slug> (Forge #350)
+//   node scripts/queue.ts worktree clean [--repo <repo>]
+//                                                      remove worktrees whose branch is merged and
+//                                                      that are clean, delete those branches
+//
+// Worktrees (Forge #350): a task worktree lives inside its own repo (`<repo>/.worktrees/…`, ignored
+// via .gitignore or .git/info/exclude), never next to it. When a session stops (`stop`, or `wait` /
+// `done` reaching the end), the worktrees of merged branches in the repos it works on are removed and
+// those branches deleted; one with uncommitted work is kept and noted on its task. The JSON gets
+// `worktrees` when something was removed or kept.
 //
 // Auto-merge (Forge #207): when `done` sees the task in Review and auto-merge is on, it starts
 // `automerge <id>` as a hidden background process (its output goes to auto-merge-logs/ next to the
@@ -67,7 +79,15 @@ import {
   defaultDbPath,
   type QueuePick
 } from '../src/shared/db/index.ts'
-import { AutoMergePipeline, AutoMergeStore, MergeQueue, ReviewService } from '../src/shared/review/index.ts'
+import {
+  AutoMergePipeline,
+  AutoMergeStore,
+  MergeQueue,
+  ReviewService,
+  addTaskWorktree,
+  cleanupMergedWorktrees,
+  describeCleanup
+} from '../src/shared/review/index.ts'
 import { WindowsCredentialStore } from '../src/shared/db/watch-keystore.ts'
 import { ALERTS_CREDENTIAL_TARGET, AlertService } from '../src/shared/alerts/index.ts'
 import { QUEUE_EMPTY_MESSAGE, notify, queueStoppedMessage } from './notify.ts'
@@ -238,6 +258,41 @@ function shutdownIfDue(forLane: number | null = lane): { shutdownAt?: string; sh
   return { shutdownAt: at.toISOString() }
 }
 
+/**
+ * A session stopped (Forge #350): in every repo this lane works on, remove the worktrees whose branch
+ * is merged and that are clean, and delete those branches. A merged worktree with uncommitted work is
+ * kept and noted on its task (branch `claude/task-<id>-…`). Never throws. Returns the fields to print.
+ */
+function cleanupWorktrees(): { worktrees?: { repo: string; removed: string[]; kept: string[]; branchesDeleted: string[] }[] } {
+  if (process.env.FORGE_DESK_WORKTREE_CLEANUP === 'off') return {}
+  const repos = laneProject
+    ? [laneProject.repoPath!]
+    : repo.listTasks({ level: 'project' }).map((p) => p.repoPath).filter((p): p is string => !!p)
+  const seen = new Set<string>()
+  const report: { repo: string; removed: string[]; kept: string[]; branchesDeleted: string[] }[] = []
+  for (const path of repos) {
+    const key = normalizeRepoPath(path)
+    if (seen.has(key) || !existsSync(path)) continue
+    seen.add(key)
+    try {
+      const c = cleanupMergedWorktrees(path)
+      for (const k of c.kept) {
+        const id = Number(/^claude\/task-(\d+)-/.exec(k.branch)?.[1])
+        const task = Number.isInteger(id) ? repo.getTask(id) : null
+        if (task) {
+          repo.addNote(id, `Work queue stopped: ${describeCleanup({ removed: [], kept: [k], branchesDeleted: [] })} Remove it by hand once that work is saved.`, 'claude-code')
+        }
+      }
+      if (c.removed.length || c.kept.length || c.branchesDeleted.length) {
+        report.push({ repo: path, removed: c.removed.map((w) => w.path), kept: c.kept.map((w) => w.path), branchesDeleted: c.branchesDeleted })
+      }
+    } catch {
+      // not a git repo any more, git missing, …: never worth failing the runner for
+    }
+  }
+  return report.length ? { worktrees: report } : {}
+}
+
 /** Show the "queue stopped" notice once per session. Returns the fields to add to the printed JSON. */
 function stoppedNotice(reason: string | null): { notified?: string } {
   if (!repo.queueNoticeDue('stopped', lane)) return {}
@@ -274,11 +329,11 @@ async function wait(): Promise<void> {
     await syncTick()
     const q = repo.queueHeartbeat(new Date(), lane)
     if (q.status === 'stopped') {
-      return print({ event: 'stopped', reason: q.stoppedReason, skipped, ...shutdownIfDue(), ...stoppedNotice(q.stoppedReason) })
+      return print({ event: 'stopped', reason: q.stoppedReason, skipped, ...cleanupWorktrees(), ...shutdownIfDue(), ...stoppedNotice(q.stoppedReason) })
     }
     if (q.endsAt && Date.now() >= Date.parse(q.endsAt)) {
       repo.queueStop(QUEUE_TIME_LIMIT_REASON, new Date(), lane)
-      return print({ event: 'stopped', reason: QUEUE_TIME_LIMIT_REASON, skipped, ...shutdownIfDue(), ...stoppedNotice(QUEUE_TIME_LIMIT_REASON) })
+      return print({ event: 'stopped', reason: QUEUE_TIME_LIMIT_REASON, skipped, ...cleanupWorktrees(), ...shutdownIfDue(), ...stoppedNotice(QUEUE_TIME_LIMIT_REASON) })
     }
     // One at a time per repo: while an auto-merge runs in a repo, its next task waits for the freshly
     // merged main (other repos go on). A lane only waits for a merge in its own repo.
@@ -296,7 +351,7 @@ async function wait(): Promise<void> {
           if (streak >= MAX_BLOCKED_IN_A_ROW) {
             const reason = `${MAX_BLOCKED_IN_A_ROW} tasks in a row ended blocked`
             repo.queueStop(reason, new Date(), lane)
-            return print({ event: 'stopped', reason, skipped, ...stoppedNotice(reason) })
+            return print({ event: 'stopped', reason, skipped, ...cleanupWorktrees(), ...stoppedNotice(reason) })
           }
           continue // look for the next task right away
         }
@@ -372,7 +427,9 @@ try {
       const shutdown = next === 'stop' && !am.background ? shutdownIfDue() : {}
       const finalStatus = repo.getTask(id)?.status ?? taskStatus
       const notice = next === 'stop' ? stoppedNotice(reason) : {}
-      print({ event: 'done', taskId: id, taskStatus: finalStatus, blockedStreak: queue.blockedStreak, next, reason, autoMerge: am.autoMerge, ...laneFields, ...shutdown, ...notice })
+      // A background auto-merge cleans up after its own merge; the rest is swept now.
+      const swept = next === 'stop' ? cleanupWorktrees() : {}
+      print({ event: 'done', taskId: id, taskStatus: finalStatus, blockedStreak: queue.blockedStreak, next, reason, autoMerge: am.autoMerge, ...laneFields, ...swept, ...shutdown, ...notice })
       break
     }
     case 'stop': {
@@ -380,7 +437,23 @@ try {
       const li = words.indexOf('--lane')
       if (li >= 0) words.splice(li, 2)
       const q = repo.queueStop(words.join(' ') || 'stopped by the session', new Date(), lane)
-      print({ event: 'stopped', reason: q.stoppedReason, ...laneFields, ...stoppedNotice(q.stoppedReason) })
+      print({ event: 'stopped', reason: q.stoppedReason, ...laneFields, ...cleanupWorktrees(), ...stoppedNotice(q.stoppedReason) })
+      break
+    }
+    case 'worktree': {
+      // Forge #350: task worktrees live inside their repo (<repo>/.worktrees/<branch slug>).
+      const sub = args[1]
+      const repoArg = flag('repo')
+      if (sub === 'add') {
+        const branch = args[2]
+        if (!branch || branch.startsWith('--') || !repoArg) throw new TaskError('usage: queue worktree add <branch> --repo <repo> [--base <branch>]')
+        print({ event: 'worktree', ...addTaskWorktree(repoArg, branch, flag('base')) })
+      } else if (sub === 'clean') {
+        if (repoArg) {
+          const c = cleanupMergedWorktrees(repoArg)
+          print({ event: 'worktree-clean', repo: repoArg, removed: c.removed, kept: c.kept, branchesDeleted: c.branchesDeleted })
+        } else print({ event: 'worktree-clean', ...cleanupWorktrees() })
+      } else throw new TaskError('usage: queue worktree add <branch> --repo <repo> [--base <branch>] | worktree clean [--repo <repo>]')
       break
     }
     case 'status':
@@ -423,10 +496,15 @@ try {
     case 'brief':
       // The /next-task procedure for task subagents, via the same pre-approved command as the rest
       // of the runner (so they needn't read ~/.claude, which is outside the session's folder).
-      process.stdout.write(readFileSync(resolve(import.meta.dirname, '../tools/claude-code/next-task.md'), 'utf8'))
+      process.stdout.write(
+        readFileSync(resolve(import.meta.dirname, '../tools/claude-code/next-task.md'), 'utf8').replaceAll(
+          '{{FORGE_DESK}}',
+          resolve(import.meta.dirname, '..').replace(/\\/g, '/')
+        )
+      )
       break
     default:
-      throw new TaskError('usage: queue start [--hours N] [--shutdown] [--force]|wait|done <id>|stop [reason]|status|brief|automerge <id>  (each with optional --lane <project or repo>)')
+      throw new TaskError('usage: queue start [--hours N] [--shutdown] [--force]|wait|done <id>|stop [reason]|status|brief|automerge <id>|worktree add <branch> --repo <repo>|worktree clean [--repo <repo>]  (each with optional --lane <project or repo>)')
   }
   if (cmd === 'wait' || cmd === 'done' || cmd === 'stop' || cmd === 'automerge') await alertTick()
 } catch (err) {

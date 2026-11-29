@@ -96,6 +96,13 @@ Arguments: `$ARGUMENTS`
   this project is still in Review unmerged and this one needs its work, still branch from the base
   branch, and say "Depends on #<id> (`<branch>`), not merged yet" in the start note and the report.
 - `add_note`: "Started by Claude Code on branch `<branch>` in `<repo root>`."
+- **Worktrees (Forge #350):** work in the repo folder itself. If you really need a second checkout
+  (e.g. another session is busy in the repo folder), it lives **inside the repo**, never next to it:
+  `node {{FORGE_DESK}}/scripts/queue.ts worktree add <branch> --repo "<repo root>"` makes
+  `<repo root>/.worktrees/<branch without claude/>` (and makes git ignore `.worktrees/`, through
+  `.git/info/exclude` in repos whose .gitignore doesn't list it). Never `git worktree add` into the
+  repo's parent folder (no `../<repo>_dev` copies). Don't remove it yourself: Forge Desk removes a
+  worktree and deletes its branch once the branch is merged (and leaves one with uncommitted work).
 
 ## 6. Implement
 

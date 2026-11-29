@@ -12,6 +12,18 @@ export {
   verificationCommands
 } from './report.ts'
 export { git, runCommand, baseBranch, unmergedDependencies } from './git.ts'
+export {
+  WORKTREES_DIR,
+  worktreeSlug,
+  taskWorktreePath,
+  isInRepoWorktrees,
+  ensureWorktreesIgnored,
+  addTaskWorktree,
+  cleanupMergedWorktrees,
+  deleteMergedBranch,
+  describeCleanup,
+  type WorktreeCleanup
+} from './worktrees.ts'
 export { type MergeOptions, type ReviewServiceOptions } from './service.ts'
 // Auto-merge mode (Forge #207). policy.ts is renderer-safe; automerge.ts is Node-only.
 export * from './policy.ts'

@@ -35,7 +35,7 @@
     "queue:wait": "node scripts/queue.ts wait",
     "install:commands": "node scripts/install-commands.ts",
     "test:queue": "node scripts/queue-smoke.ts && node scripts/sync-mcp-smoke.ts --queue",
-    "test:review": "node scripts/review-smoke.ts && node scripts/merge-queue-smoke.ts",
+    "test:review": "node scripts/review-smoke.ts && node scripts/merge-queue-smoke.ts && node scripts/worktrees-smoke.ts",
     "test:update": "node scripts/update-smoke.ts",
     "test:automerge": "node scripts/automerge-smoke.ts",
     "test:launch": "node scripts/launch-smoke.ts",

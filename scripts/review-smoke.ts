@@ -14,6 +14,7 @@ import { join, resolve } from 'node:path'
 import { TaskRepository, openDatabase, type Note } from '../src/shared/db/index.ts'
 import {
   ReviewService,
+  addTaskWorktree,
   extractCommands,
   latestReport,
   runCommand,
@@ -464,10 +465,18 @@ try {
     assert.equal((await review.merge(tA.id, hA)).outcome, 'merged')
     assert.deepEqual(review.status(tB.id).dependsOn, [])
     assert.equal(review.planMerge(tB.id).warnings.some((w) => w.includes('claude/task-a')), false)
+    // Forge #350: B is checked out in a task worktree inside the repo; merging removes it + the branch
+    const wtB = addTaskWorktree(work, 'claude/task-b').path
+    assert.equal(wtB, join(work, '.worktrees', 'task-b'))
+    assert.equal(g(work, 'status', '--porcelain'), '', '.worktrees/ is ignored (info/exclude)')
     assert.equal((await review.merge(tB.id, hB)).outcome, 'merged')
+    assert.ok(!existsSync(wtB), 'the merged branch’s worktree is removed')
+    assert.match(repo.listNotes(tB.id).at(-1)!.text, /^After the merge: Removed worktree .*task-b.*Deleted merged branch `claude\/task-b`/)
     assert.deepEqual(versions(), ['0.6.0', '0.6.0', '0.6.0'], 'one minor bump per merge')
+    // Forge #350: a merged branch is deleted after its merge, so it can't be merged twice
+    assert.equal(g(work, 'branch', '--list', 'claude/task-a', 'claude/task-b'), '')
     const again = review.planMerge(tA.id)
-    assert.match(again.blockers.join(' '), /already merged/)
+    assert.match(again.blockers.join(' '), /doesn’t exist/)
   })
 
   await test('send back and mark done', () => {
