@@ -1,8 +1,8 @@
 // Git and shell helpers for the Review & Merge page. Node-only (node:child_process).
 // Every git call is `git -C <repo> …` with an argument list (no shell). Nothing here pushes.
 import { spawn, spawnSync } from 'node:child_process'
-import { existsSync, symlinkSync } from 'node:fs'
-import { isAbsolute, join, resolve } from 'node:path'
+import { appendFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmdirSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import type { ChangedFile, CommandRun } from './model.ts'
 
 export interface GitResult {
@@ -172,12 +172,15 @@ export function runCommand(command: string, cwd: string, timeoutMs = 20 * 60_000
   })
 }
 
-// ---------- the merge worktree (Forge #298) ----------
+// ---------- the merge worktree (Forge #298, moved by #353) ----------
 //
 // Merges (the Review page's button and auto-merge) never check out the base branch in the repo
 // folder, where the work queue may be busy on a task branch with uncommitted changes. They happen
-// in a separate, detached worktree inside the repo's git folder (`.git/forge-merge`), so they work
-// while the queue runs, and the base branch is only moved once the merge and every check passed.
+// in a separate, detached worktree, so they work while the queue runs, and the base branch is only
+// moved once the merge and every check passed. It lives at `<repo>/.worktrees/forge-merge` (the
+// Forge #350 folder, ignored by git). It used to be `.git/forge-merge`, but Vite refuses to serve
+// files under `.git/` (`server.fs.deny`), so a vitest suite with `environment: 'jsdom'` couldn't
+// load its setupFiles there (Forge #353); an old one is moved on first use.
 
 /** The repo's shared git folder (absolute). */
 export function gitCommonDir(repo: string): string {
@@ -185,9 +188,118 @@ export function gitCommonDir(repo: string): string {
   return isAbsolute(dir) ? dir : resolve(repo, dir)
 }
 
-/** Where the merge worktree of `repo` lives: `<git common dir>/forge-merge`. */
+/** The folder inside each repo that holds its worktrees (task worktrees and the merge worktree). */
+export const WORKTREES_DIR = '.worktrees'
+/** The merge worktree's folder name inside `.worktrees/` (never used for a task worktree). */
+export const MERGE_WORKTREE_NAME = 'forge-merge'
+
+/** The repo's main folder (where `.git` is), also when `repo` is one of its worktrees. */
+export function mainRepoRoot(repo: string): string {
+  const common = gitCommonDir(repo)
+  if (basename(common) === '.git') return dirname(common)
+  // A `.git` file pointing elsewhere (e.g. a submodule): the repo's own top level.
+  return gitOut(repo, ['rev-parse', '--show-toplevel'])
+}
+
+/** Where the merge worktree of `repo` lives: `<repo>/.worktrees/forge-merge` (never under `.git/`). */
 export function mergeWorktreePath(repo: string): string {
-  return join(gitCommonDir(repo), 'forge-merge')
+  return join(mainRepoRoot(repo), WORKTREES_DIR, MERGE_WORKTREE_NAME)
+}
+
+/** Where it lived before Forge #353: `<git common dir>/forge-merge`. */
+export function legacyMergeWorktreePath(repo: string): string {
+  return join(gitCommonDir(repo), MERGE_WORKTREE_NAME)
+}
+
+/** Is `path` the merge worktree of `repo` (the current place or the pre-#353 one)? */
+export function isMergeWorktree(repo: string, path: string): boolean {
+  return samePathText(path, mergeWorktreePath(repo)) || samePathText(path, legacyMergeWorktreePath(repo))
+}
+
+/**
+ * Make sure git ignores `.worktrees/` in `repo`. Already ignored (e.g. Forge Desk's .gitignore) →
+ * nothing changes; otherwise the line goes into `<git common dir>/info/exclude` (never a tracked file).
+ */
+export function ensureWorktreesIgnored(repo: string): { where: 'already' | 'exclude' } {
+  if (git(repo, ['check-ignore', '-q', `${WORKTREES_DIR}/x`]).ok) return { where: 'already' }
+  const info = join(gitCommonDir(repo), 'info')
+  mkdirSync(info, { recursive: true })
+  const exclude = join(info, 'exclude')
+  const text = existsSync(exclude) ? readFileSync(exclude, 'utf8') : ''
+  if (!text.split(/\r?\n/).some((l) => l.trim() === `${WORKTREES_DIR}/` || l.trim() === `/${WORKTREES_DIR}/`)) {
+    appendFileSync(exclude, `${text && !text.endsWith('\n') ? '\n' : ''}# task worktrees (Forge Desk)\n${WORKTREES_DIR}/\n`)
+  }
+  return { where: 'exclude' }
+}
+
+const TOOL_CONFIGS: { files: string[]; tool: string; fix: string }[] = [
+  {
+    files: ['vitest.config.js', 'vitest.config.mjs', 'vitest.config.ts', 'vitest.config.mts', 'vite.config.js', 'vite.config.mjs', 'vite.config.ts', 'vite.config.mts'],
+    tool: 'Vite / vitest',
+    fix: "add '**/.worktrees/**' to test.exclude (keeping configDefaults.exclude) and to server.watch.ignored"
+  },
+  { files: ['jest.config.js', 'jest.config.mjs', 'jest.config.ts', 'jest.config.cjs'], tool: 'Jest', fix: "add '/.worktrees/' to testPathIgnorePatterns and modulePathIgnorePatterns" },
+  { files: ['.oxlintrc.json'], tool: 'oxlint', fix: 'add ".worktrees/**" to ignorePatterns' },
+  { files: ['eslint.config.js', 'eslint.config.mjs', 'eslint.config.ts', 'eslint.config.cjs'], tool: 'ESLint', fix: "add '.worktrees/**' to the ignores" }
+]
+
+/**
+ * Keep `<repo>/.worktrees/` out of the repo's own tools, which would otherwise see every worktree
+ * a second time from the repo folder (Forge #353): git ignores it (`ensureWorktreesIgnored`), and a
+ * Godot project (project.godot) gets `.worktrees/.gdignore` so the editor, export and tests never
+ * import the worktrees' scenes and scripts. Tool configs that can't safely be edited from here
+ * (Vite / vitest, Jest, oxlint, ESLint) and don't mention `.worktrees` yet come back as warnings.
+ */
+export function prepareWorktreesFolder(repo: string): { dir: string; gdignore: boolean; warnings: string[] } {
+  const root = mainRepoRoot(repo)
+  const dir = join(root, WORKTREES_DIR)
+  ensureWorktreesIgnored(root)
+  mkdirSync(dir, { recursive: true })
+  let gdignore = false
+  if (existsSync(join(root, 'project.godot'))) {
+    const file = join(dir, '.gdignore')
+    if (!existsSync(file)) writeFileSync(file, '')
+    gdignore = true
+  }
+  const warnings: string[] = []
+  for (const c of TOOL_CONFIGS) {
+    for (const f of c.files) {
+      let text: string
+      try {
+        text = readFileSync(join(root, f), 'utf8')
+      } catch {
+        continue
+      }
+      if (!text.includes(WORKTREES_DIR)) warnings.push(`${f}: ${c.tool} would also scan ${WORKTREES_DIR}/ from the repo folder; ${c.fix}`)
+    }
+  }
+  return { dir, gdignore, warnings }
+}
+
+/**
+ * Unlink symlinks / junctions at the top of a worktree (e.g. a node_modules junction to the repo's
+ * own node_modules) so removing the worktree can never delete what they point at.
+ */
+export function unlinkTopLevelLinks(path: string): void {
+  let names: string[] = []
+  try {
+    names = readdirSync(path)
+  } catch {
+    return
+  }
+  for (const name of names) {
+    const p = join(path, name)
+    try {
+      if (!lstatSync(p).isSymbolicLink()) continue
+    } catch {
+      continue
+    }
+    try {
+      unlinkSync(p)
+    } catch {
+      rmdirSync(p) // a directory symlink / junction on Windows
+    }
+  }
 }
 
 const normPath = (p: string): string => resolve(p).replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
@@ -216,8 +328,30 @@ export function listWorktrees(repo: string): WorktreeInfo[] {
 
 /** The folder where `branch` is checked out (not the merge worktree), or null. */
 export function checkoutOf(repo: string, branch: string): string | null {
-  const merge = mergeWorktreePath(repo)
-  return listWorktrees(repo).find((w) => w.branch === branch && !samePathText(w.path, merge))?.path ?? null
+  return listWorktrees(repo).find((w) => w.branch === branch && !isMergeWorktree(repo, w.path))?.path ?? null
+}
+
+/**
+ * Move a pre-#353 merge worktree out of `.git/` (Forge #353): a clean one is removed (its top-level
+ * junctions unlinked first, so the repo's node_modules is never followed) and pruned; the caller
+ * then makes the new one in `.worktrees/`. One with uncommitted work, or that git won't remove, is
+ * left where it is (and never used again). Returns what happened, '' when there was none.
+ */
+export function migrateLegacyMergeWorktree(repo: string): string {
+  const legacy = legacyMergeWorktreePath(repo)
+  if (!listWorktrees(repo).some((w) => samePathText(w.path, legacy))) return ''
+  if (!existsSync(legacy)) {
+    git(repo, ['worktree', 'prune'])
+    return `pruned the missing old merge worktree ${legacy}`
+  }
+  if (mergeInProgress(legacy)) git(legacy, ['merge', '--abort'])
+  const status = git(legacy, ['status', '--porcelain', '--untracked-files=all'])
+  if (!status.ok || status.stdout.trim()) return `kept the old merge worktree ${legacy}: it has uncommitted changes`
+  unlinkTopLevelLinks(legacy)
+  const r = git(repo, ['worktree', 'remove', legacy])
+  if (!r.ok) return `kept the old merge worktree ${legacy}: ${(r.stderr || r.stdout).trim().split(/\r?\n/)[0]}`
+  git(repo, ['worktree', 'prune'])
+  return `removed the old merge worktree ${legacy}`
 }
 
 /**
@@ -228,6 +362,8 @@ export function checkoutOf(repo: string, branch: string): string | null {
  */
 export function prepareMergeWorktree(repo: string, base: string): string {
   const path = mergeWorktreePath(repo)
+  migrateLegacyMergeWorktree(repo)
+  prepareWorktreesFolder(repo)
   const registered = listWorktrees(repo).some((w) => samePathText(w.path, path))
   if (!registered) {
     git(repo, ['worktree', 'prune'])

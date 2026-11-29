@@ -11,7 +11,17 @@ export {
   extractCommands,
   verificationCommands
 } from './report.ts'
-export { git, runCommand, baseBranch, unmergedDependencies } from './git.ts'
+export {
+  git,
+  runCommand,
+  baseBranch,
+  unmergedDependencies,
+  MERGE_WORKTREE_NAME,
+  mergeWorktreePath,
+  legacyMergeWorktreePath,
+  migrateLegacyMergeWorktree,
+  prepareMergeWorktree
+} from './git.ts'
 export {
   WORKTREES_DIR,
   worktreeSlug,

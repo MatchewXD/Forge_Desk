@@ -8,7 +8,7 @@
 // nothing is ever pushed.
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { TaskRepository, openDatabase, type Note } from '../src/shared/db/index.ts'
@@ -302,7 +302,7 @@ try {
     const p = review.planMerge(tB.id)
     assert.deepEqual(p.blockers, [])
     assert.equal(p.tip, hB)
-    assert.equal(p.worktree, join(work, '.git', 'forge-merge'))
+    assert.equal(p.worktree, join(work, '.worktrees', 'forge-merge'))
     assert.equal(p.steps.length, 7, 'worktree + merge + version bump (3 lines) + one check + move main')
     assert.match(p.steps[0], /merge worktree .*forge-merge, detached at main; the repo folder isn’t touched/)
     assert.match(p.steps[1], /^git -C .*forge-merge.* merge --no-ff --no-edit -m "Merge claude\/task-b \(Forge #\d+: Task B\)" claude\/task-b$/)
@@ -492,6 +492,80 @@ try {
 
   await test('no package.json version: no bump planned', () => {
     assert.equal(review.versionBump(work, 'no-such-branch'), null)
+  })
+
+  await test('Forge #353: a Vite/vitest project with setupFiles passes its checks in the merge worktree (not under .git/)', async () => {
+    // Vite refuses files under `.git/` (server.fs.deny), and vitest's jsdom tests load their
+    // setupFiles through Vite's client environment, so TFWebsite_2's merges in `.git/forge-merge`
+    // failed with "Cannot find module '/src/setupTests.js'". The check below does exactly that load.
+    const app = join(root, 'Coding', 'viteapp')
+    mkdirSync(join(app, 'src'), { recursive: true })
+    g(app, 'init', '-q', '-b', 'main')
+    g(app, 'config', 'core.autocrlf', 'false')
+    write(app, '.gitignore', 'node_modules/\n')
+    write(app, 'CLAUDE.md', '# Vite app\n\n**Verification commands:** `node vite-check.mjs`\n')
+    write(app, 'vite.config.mjs', "export default { test: { environment: 'jsdom', setupFiles: ['./src/setupTests.js'] } }\n")
+    write(join(app, 'src'), 'setupTests.js', 'globalThis.setupRan = true\n')
+    write(
+      app,
+      'vite-check.mjs',
+      [
+        "import { createServer } from 'vite'",
+        "import config from './vite.config.mjs'",
+        "const server = await createServer({ root: process.cwd(), configFile: false, logLevel: 'silent', server: { middlewareMode: true, hmr: false, ws: false } })",
+        'try {',
+        "  for (const f of config.test.setupFiles) await server.environments.client.fetchModule('/' + f.replace(/^\\.\\//, ''))",
+        "  console.log('setupFiles loaded')",
+        '} catch (e) {',
+        '  console.error(e.message)',
+        '  process.exitCode = 1',
+        '} finally {',
+        '  await server.close()',
+        '}',
+        ''
+      ].join('\n')
+    )
+    commitAll(app, 'init')
+    // The repo's node_modules = Forge Desk's (it has vite); the merge worktree links it in.
+    symlinkSync(resolve(import.meta.dirname, '..', 'node_modules'), join(app, 'node_modules'), 'junction')
+    // A merge worktree left at the old place (.git/forge-merge) by an older Forge Desk.
+    const legacy = join(app, '.git', 'forge-merge')
+    g(app, 'worktree', 'add', '--detach', '-q', legacy, 'main')
+    symlinkSync(join(app, 'node_modules'), join(legacy, 'node_modules'), 'junction')
+    const there = await runCommand('node vite-check.mjs', legacy)
+    assert.equal(there.ok, false, 'under .git/ Vite refuses the setup file (the bug this guards against)')
+    assert.match(there.output, /setupTests\.js/)
+
+    g(app, 'switch', '-q', '-c', 'claude/task-v')
+    write(join(app, 'src'), 'app.js', 'export const x = 1\n')
+    commitAll(app, 'work on claude/task-v')
+    const hV = g(app, 'rev-parse', '--short', 'HEAD')
+    g(app, 'switch', '-q', 'main')
+    const vp = repo.createTask({ parentId: vision.id, title: 'Vite app', repoPath: app })
+    const vms = repo.createTask({ parentId: vp.id, title: 'M' })
+    const t = repo.createTask({ parentId: vms.id, title: 'Task V', assignee: 'claude-code' })
+    repo.addNote(t.id, `Started by Claude Code on branch \`claude/task-v\` in \`${app}\`.`, 'claude-code')
+    repo.addNote(t.id, report('Task V', 'claude/task-v', hV), 'claude-code')
+    repo.updateTask(t.id, { status: 'review' })
+
+    const plan = review.planMerge(t.id)
+    assert.equal(plan.worktree, join(app, '.worktrees', 'forge-merge'))
+    assert.ok(!/[\\/]\.git[\\/]/.test(plan.worktree), 'the merge worktree is not under .git/')
+    const r = await review.merge(t.id, plan.tip)
+    assert.equal(r.outcome, 'merged', `${r.message}\n${r.runs.map((x) => `${x.command}\n${x.output}`).join('\n')}`)
+    const check = r.runs.find((x) => x.command === 'node vite-check.mjs')!
+    assert.ok(check.ok)
+    assert.match(check.output, /setupFiles loaded/)
+    assert.equal(g(app, 'show', 'main:src/app.js'), 'export const x = 1')
+    // The old worktree was clean, so it was removed (its junction unlinked first) and the new one is used.
+    const wts = g(app, 'worktree', 'list', '--porcelain').replace(/\\/g, '/').toLowerCase()
+    assert.ok(!wts.includes('.git/forge-merge'), 'the old merge worktree is gone')
+    assert.ok(wts.includes('.worktrees/forge-merge'))
+    assert.ok(!existsSync(legacy))
+    assert.ok(existsSync(join(app, 'node_modules', 'vite', 'package.json')), 'the junction’s target survives')
+    assert.equal(g(app, 'status', '--porcelain'), '', '.worktrees/ is ignored in the repo folder')
+    // Unlink the junctions before the temp folder is deleted.
+    for (const p of [join(plan.worktree, 'node_modules'), join(app, 'node_modules')]) if (existsSync(p)) rmdirSync(p)
   })
 
   await test('nothing was pushed', () => {

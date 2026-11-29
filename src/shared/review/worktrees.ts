@@ -9,13 +9,26 @@
 // uncommitted or untracked work; a dirty one is kept and reported) and the merged branch is deleted
 // (`git branch -d`; never forced). ReviewService.merge runs it after every merge (Review page and
 // auto-merge), and `queue.ts stop` / a runner reaching its end runs it for the repos it works on.
-// The merge worktree (`.git/forge-merge`) and the repo folder itself are never touched.
-import { appendFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmdirSync, unlinkSync } from 'node:fs'
+// The merge worktree (`.worktrees/forge-merge`, before Forge #353 `.git/forge-merge`) and the repo
+// folder itself are never touched. Creating `.worktrees/` also keeps it out of the repo's own tools
+// (`prepareWorktreesFolder`: `.gdignore` in Godot projects, warnings for Vite / Jest / lint configs).
+import { existsSync } from 'node:fs'
 import { join, resolve } from 'node:path'
-import { baseBranch, branchExists, git, gitCommonDir, gitOut, isAncestor, listWorktrees, mergeWorktreePath } from './git.ts'
+import {
+  MERGE_WORKTREE_NAME,
+  WORKTREES_DIR,
+  baseBranch,
+  branchExists,
+  git,
+  gitOut,
+  isAncestor,
+  isMergeWorktree,
+  listWorktrees,
+  prepareWorktreesFolder,
+  unlinkTopLevelLinks
+} from './git.ts'
 
-/** The folder inside each repo that holds its task worktrees. */
-export const WORKTREES_DIR = '.worktrees'
+export { WORKTREES_DIR, ensureWorktreesIgnored, prepareWorktreesFolder } from './git.ts'
 
 const normPath = (p: string): string => resolve(p).replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
 
@@ -49,39 +62,29 @@ export function isInRepoWorktrees(repo: string, path: string): boolean {
 }
 
 /**
- * Make sure git ignores `.worktrees/` in `repo`. Already ignored (e.g. Forge Desk's .gitignore) →
- * nothing changes; otherwise the line goes into `<git common dir>/info/exclude` (never a tracked file).
- */
-export function ensureWorktreesIgnored(repo: string): { where: 'already' | 'exclude' } {
-  if (git(repo, ['check-ignore', '-q', `${WORKTREES_DIR}/x`]).ok) return { where: 'already' }
-  const info = join(gitCommonDir(repo), 'info')
-  mkdirSync(info, { recursive: true })
-  const exclude = join(info, 'exclude')
-  const text = existsSync(exclude) ? readFileSync(exclude, 'utf8') : ''
-  if (!text.split(/\r?\n/).some((l) => l.trim() === `${WORKTREES_DIR}/` || l.trim() === `/${WORKTREES_DIR}/`)) {
-    appendFileSync(exclude, `${text && !text.endsWith('\n') ? '\n' : ''}# task worktrees (Forge Desk)\n${WORKTREES_DIR}/\n`)
-  }
-  return { where: 'exclude' }
-}
-
-/**
  * Create the worktree for `branch` at `<repo>/.worktrees/<slug>`: an existing branch is checked out
  * there, a new one is made from `base` (default the repo's base branch). Refuses when the folder
- * already exists.
+ * already exists or the name is the merge worktree's. `warnings` = the repo's tool configs that would
+ * also scan `.worktrees/` (see `prepareWorktreesFolder`).
  */
-export function addTaskWorktree(repo: string, branch: string, base?: string): { path: string; branch: string; createdBranch: boolean } {
+export function addTaskWorktree(
+  repo: string,
+  branch: string,
+  base?: string
+): { path: string; branch: string; createdBranch: boolean; warnings: string[] } {
   const root = gitOut(repo, ['rev-parse', '--show-toplevel'])
+  if (worktreeSlug(branch) === MERGE_WORKTREE_NAME) throw new Error(`“${branch}” is reserved for the merge worktree`)
   const path = taskWorktreePath(root, branch)
   if (existsSync(path)) throw new Error(`${path} already exists`)
-  ensureWorktreesIgnored(root)
+  const { warnings } = prepareWorktreesFolder(root)
   if (branchExists(root, branch)) {
     gitOut(root, ['worktree', 'add', '-q', path, branch])
-    return { path, branch, createdBranch: false }
+    return { path, branch, createdBranch: false, warnings }
   }
   const from = base ?? baseBranch(root)
   if (!from) throw new Error(`${root} has no base branch (origin/HEAD, main or master)`)
   gitOut(root, ['worktree', 'add', '-q', '-b', branch, path, from])
-  return { path, branch, createdBranch: true }
+  return { path, branch, createdBranch: true, warnings }
 }
 
 export interface WorktreeCleanup {
@@ -130,32 +133,6 @@ export function deleteMergedBranch(repo: string, base: string, branch: string): 
 }
 
 /**
- * Unlink symlinks / junctions at the top of a worktree (e.g. a node_modules junction to the repo's
- * own node_modules) so removing the worktree can never delete what they point at.
- */
-function unlinkTopLevelLinks(path: string): void {
-  let names: string[] = []
-  try {
-    names = readdirSync(path)
-  } catch {
-    return
-  }
-  for (const name of names) {
-    const p = join(path, name)
-    try {
-      if (!lstatSync(p).isSymbolicLink()) continue
-    } catch {
-      continue
-    }
-    try {
-      unlinkSync(p)
-    } catch {
-      rmdirSync(p) // a directory symlink / junction on Windows
-    }
-  }
-}
-
-/**
  * Remove the worktrees of `repo` whose branch is merged into `base` (default the repo's base branch)
  * and have no uncommitted or untracked work, then delete those merged branches and `git worktree
  * prune`. `branches` limits it to those branches (after a merge: the merged one); then a merged
@@ -168,11 +145,11 @@ export function cleanupMergedWorktrees(repo: string, opts: { base?: string; bran
   if (!base) return out
   git(repo, ['worktree', 'prune'])
   const only = opts.branches ? new Set(opts.branches) : null
-  const merge = normPath(mergeWorktreePath(repo))
   const [main, ...linked] = listWorktrees(repo)
   const toDelete = new Set<string>()
   for (const w of linked) {
-    if (!w.branch || normPath(w.path) === merge || (main && normPath(w.path) === normPath(main.path))) continue
+    // The merge worktree (`.worktrees/forge-merge`, or a pre-#353 `.git/forge-merge`) is never touched.
+    if (!w.branch || isMergeWorktree(repo, w.path) || (main && normPath(w.path) === normPath(main.path))) continue
     if (only && !only.has(w.branch)) continue
     if (w.branch === base || !isMergedBranch(repo, base, w.branch)) continue
     if (existsSync(w.path)) {
