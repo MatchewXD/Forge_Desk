@@ -5,7 +5,7 @@
 // removed, listing, restoring a daily snapshot at start, and `npm run backup:server` with a stub CLI.
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -77,25 +77,43 @@ try {
     assert.throws(() => requestRestore(dbPath, join(root, 'elsewhere', 'forge-desk-2026-12-01.db')), /backups folder/)
   })
 
-  test('npm run backup:server: supabase db dump --linked --data-only into the backups folder (stub CLI)', () => {
+  test('npm run backup:server: refused unless linked to Forge Desk; supabase db dump --linked --data-only into the backups folder (stub CLI)', () => {
     const stub = join(root, 'supabase-stub.mjs')
     writeFileSync(
       stub,
       "import { writeFileSync } from 'node:fs'\nconst a = process.argv.slice(2)\nwriteFileSync(a[a.indexOf('-f') + 1], '-- dump ' + a.join(' '))\n"
     )
-    const out = execFileSync(process.execPath, [resolve(import.meta.dirname, 'server-backup.ts')], {
-      encoding: 'utf8',
-      env: { ...process.env, FORGE_DESK_DB: dbPath, FORGE_DESK_SUPABASE_CMD: JSON.stringify([process.execPath, stub]) }
-    })
+    // Forge #351: only against a repo linked to Forge Desk's own project.
+    const sbRepo = join(root, 'sb-repo')
+    mkdirSync(join(sbRepo, 'supabase', '.temp'), { recursive: true })
+    writeFileSync(join(sbRepo, 'Mobile_Supabase_Keys.txt'), 'Project URL: https://forgedeskforgedesk01.supabase.co\n')
+    const sbEnv = {
+      ...process.env,
+      FORGE_DESK_DB: dbPath,
+      FORGE_DESK_SUPABASE_REPO: sbRepo,
+      FORGE_DESK_WEBSITE_CONFIG: join(root, 'no-website-config.json'),
+      FORGE_DESK_SUPABASE_CMD: JSON.stringify([process.execPath, stub])
+    }
+    assert.throws(
+      () => execFileSync(process.execPath, [resolve(import.meta.dirname, 'server-backup.ts')], { stdio: 'pipe', env: sbEnv }),
+      /Not linked yet/
+    )
+    writeFileSync(join(sbRepo, 'supabase', '.temp', 'project-ref'), 'togetherforgeprod0001')
+    assert.throws(
+      () => execFileSync(process.execPath, [resolve(import.meta.dirname, 'server-backup.ts')], { stdio: 'pipe', env: sbEnv }),
+      /linked to project togetherforgeprod0001/
+    )
+    writeFileSync(join(sbRepo, 'supabase', '.temp', 'project-ref'), 'forgedeskforgedesk01')
+    const out = execFileSync(process.execPath, [resolve(import.meta.dirname, 'server-backup.ts')], { encoding: 'utf8', env: sbEnv })
     const file = join(backupsDir(dbPath), `forge-desk-server-${toLocalDateString()}.sql`)
-    assert.match(out, /Server copy saved/)
+    assert.match(out, /Server copy of forgedeskforgedesk01 saved/)
     assert.ok(existsSync(file))
     const failing = join(root, 'fail.mjs')
     writeFileSync(failing, 'process.exit(3)\n')
     assert.throws(() =>
       execFileSync(process.execPath, [resolve(import.meta.dirname, 'server-backup.ts')], {
         stdio: 'pipe',
-        env: { ...process.env, FORGE_DESK_DB: dbPath, FORGE_DESK_SUPABASE_CMD: JSON.stringify([process.execPath, failing]) }
+        env: { ...sbEnv, FORGE_DESK_SUPABASE_CMD: JSON.stringify([process.execPath, failing]) }
       })
     )
   })

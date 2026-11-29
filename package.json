@@ -41,9 +41,15 @@
     "test:launch": "node scripts/launch-smoke.ts",
     "install:shortcuts": "powershell -NoProfile -ExecutionPolicy Bypass -File tools/shortcuts/install-shortcuts.ps1",
     "test:sync": "node scripts/sync-smoke.ts && node scripts/sync-engine-smoke.ts && node scripts/sync-settings-smoke.ts",
-    "test:supabase": "node scripts/supabase-smoke.ts",
+    "test:supabase": "node scripts/supabase-smoke.ts && node scripts/supabase-guard-smoke.ts",
     "backup:server": "node scripts/server-backup.ts",
-    "test:mobile": "node scripts/mobile-smoke.ts"
+    "test:mobile": "node scripts/mobile-smoke.ts",
+    "supabase:status": "node scripts/supabase-cli.ts status",
+    "supabase:login": "node scripts/supabase-cli.ts login",
+    "supabase:password": "node scripts/supabase-cli.ts password",
+    "supabase:link": "node scripts/supabase-cli.ts link",
+    "supabase:push": "node scripts/supabase-cli.ts push",
+    "supabase:check": "node scripts/supabase-cli.ts check"
   },
   "devDependencies": {
     "@electric-sql/pglite": "0.5.16",
@@ -54,6 +60,7 @@
     "electron": "^45.4.1",
     "electron-builder": "^26.18.0",
     "electron-vite": "^6.0.0",
+    "supabase": "2.109.1",
     "typescript": "^7.0.2",
     "vite": "^8.3.8"
   },

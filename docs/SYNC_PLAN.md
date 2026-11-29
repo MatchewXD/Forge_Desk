@@ -270,7 +270,7 @@ screen will say so).
 - **SQLite (both devices):** `src/shared/db/schema.ts` as today; the phone runs the same file, so the
   PC and the phone always have the same local schema for the same app version.
 - **Postgres:** `supabase/migrations/*.sql` in this repo (Supabase CLI format), its own numbering.
-  Applied by Matt with `supabase db push` (section 14). Postgres changes are **additive only** (new
+  Applied by Claude Code with the guarded `npm run supabase:push` (Forge #351; section 14). Postgres changes are **additive only** (new
   nullable/defaulted columns, new tables), so an older client keeps syncing.
 - **`SYNC_SCHEMA_VERSION`** constant in `src/shared/sync/tables.ts`, and a `sync_meta` row on the
   server with the version it is at. Each sync compares them:
@@ -442,9 +442,10 @@ Up Next queue badge to the phone; **L3** remote MCP over Supabase so chat works 
       Turn on TOTP MFA after task 4 works.
 - [ ] **Copy two values** from Project Settings › API: the Project URL and the **publishable** key.
       Do not copy the secret/service-role key anywhere.
-- [ ] **Supabase CLI** (after task 2 is merged): install it, `supabase login`, `supabase link
-      --project-ref <ref>`, then `supabase db push` from the repo. Repeat `db push` whenever a merge
-      adds a `supabase/migrations` file (the app tells you).
+- [x] **Supabase CLI** (Forge #351): Claude Code does it with the guarded scripts (pinned devDependency,
+      `npm run supabase:link` / `supabase:push`, Forge Desk's project only; CLAUDE.md › Supabase CLI).
+      Matt's part: the one-time `supabase login` (click Allow). Whenever a merge adds a
+      `supabase/migrations` file, the work queue runs `npm run supabase:push`.
 - [ ] **Approve new dependencies** when their tasks come up: `@supabase/supabase-js`,
       `@sqlite.org/sqlite-wasm`, `@electric-sql/pglite` (tests only), possibly `vite-plugin-pwa`.
 - [ ] **Forge Desk on the PC** (after task 4): Settings › Sync › paste URL + key, sign in, review the
