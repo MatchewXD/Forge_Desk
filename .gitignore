@@ -13,3 +13,5 @@ gmail-credentials.dpapi
 gmail-credentials.dpapi.tmp
 watch-secrets.json
 watch-secrets.json.tmp
+supabase/.temp/
+.env.local

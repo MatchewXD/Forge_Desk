@@ -105,7 +105,7 @@ If adding to YouTube fails (offline, quota, signed out), the video is still save
 
 ## Phone app: one-time Supabase + Vercel setup
 
-The phone app (`src/mobile`) is a website you install on your phone. It keeps its own copy of the board and syncs it with the PC through a Supabase project of your own. Vercel hosts the website for free. Nothing here is automatic: every step needs you, because it's your accounts. About 30 minutes. Do it in this order.
+The phone app (`src/mobile`) is a website you install on your phone. It keeps its own copy of the board and syncs it with the PC through a Supabase project of your own. Vercel hosts the website for free. Most steps need you, because they are your accounts; Claude Code does the Supabase tables (step 4). About 30 minutes. Do it in this order.
 
 ### 1. Supabase: create the project
 
@@ -124,13 +124,15 @@ The phone app (`src/mobile`) is a website you install on your phone. It keeps it
 2. **Project Settings › API Keys**: copy the **Publishable key** (starts with `sb_publishable_`). If you only see the older keys, use the one labelled **anon public**.
 3. **Never copy the secret key** (`sb_secret_…`) or the **service_role** key anywhere. Forge Desk refuses them, but don't paste them into Vercel, chat or a file.
 
-### 4. Supabase: create the tables (Supabase CLI)
+### 4. Supabase: create the tables (Claude Code does this)
 
-1. Install the Supabase CLI: in a terminal, `npm install -g supabase` (or `scoop install supabase`). Check with `supabase --version`.
-2. `supabase login` (a browser window opens; allow it).
-3. In the repo folder (`E:\Coding\Forge_Desk`): `supabase link --project-ref <ref>`. The ref is the `abcdefghijkl` part of the Project URL. It asks for the database password from step 1.
-4. `supabase db push`. It lists the files in `supabase/migrations` and asks to apply them: answer yes.
-5. Later: whenever Forge Desk says the server needs updating ("run supabase db push"), run step 4 again in the repo folder.
+Claude Code applies the tables itself with the repo's guarded scripts (`npm run supabase:*`, see CLAUDE.md › Supabase CLI). They only ever touch the project whose Project URL is `VITE_SUPABASE_URL` in `.env.local` (git-ignored) and refuse the togetherforge.net projects. Your part:
+
+1. Put the two values from step 3 in `E:\Coding\Forge_Desk\.env.local` (git-ignored, never committed) as two lines: `VITE_SUPABASE_URL=<Project URL>` and `VITE_SUPABASE_PUBLISHABLE_KEY=<publishable key>`.
+2. Once only, if the Supabase CLI on this PC isn't logged in yet: when Claude Code runs `npm run supabase:login`, a browser tab asks to allow the Supabase CLI. Click **Allow**.
+3. Only if Claude Code asks: run `npm run supabase:password` in the repo folder and paste the database password from step 1 (it goes into Windows Credential Manager, never a file).
+
+Claude Code then runs `npm run supabase:link` and `npm run supabase:push` (which shows the migrations, applies them and checks the tables, row level security and functions exist). Later, whenever Forge Desk says the server needs updating ("run supabase db push"), the work queue runs `npm run supabase:push`; you don't.
 
 ### 5. Forge Desk on the PC
 
