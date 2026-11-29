@@ -4,7 +4,7 @@
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { TaskError, normalizeRepoPath, type TaskRepository } from '../db/repository.ts'
-import type { Task } from '../db/model.ts'
+import type { Assignee, Task } from '../db/model.ts'
 import {
   REVIEW_DIFF_MAX_CHARS,
   type CommandRun,
@@ -16,6 +16,7 @@ import {
   type ReviewItem
 } from './model.ts'
 import { latestReport, startedBranch, verificationCommands } from './report.ts'
+import { cleanupMergedWorktrees, describeCleanup } from './worktrees.ts'
 import { bumpRepoVersion, planVersionBump } from '../update/package-version.ts'
 import type { VersionBump } from '../update/model.ts'
 import { AUTO_FIX_TITLE_PREFIX, autoFixOrigin, type AutoMergeEntry, type AutoMergeRunning } from './policy.ts'
@@ -422,6 +423,7 @@ export class ReviewService {
         author
       )
       for (const command of flaky) this.reportFlaky(item.task, command, mergeCommit)
+      this.cleanupAfterMerge(taskId, repoPath, base, plan.branch, author)
       if (!opts.auto) this.repo.completeTask(taskId)
       return result({
         outcome: 'merged',
@@ -436,6 +438,23 @@ export class ReviewService {
       })
     } finally {
       this.busy.delete(key)
+    }
+  }
+
+  /**
+   * After a merge (Forge #350): remove the merged branch's worktree (only when it has no uncommitted
+   * or untracked work) and delete the merged branch. Never fails the merge; a kept worktree or a
+   * cleanup error is noted on the item.
+   */
+  private cleanupAfterMerge(taskId: number, repoPath: string, base: string, branch: string, author: Assignee): void {
+    try {
+      const c = cleanupMergedWorktrees(repoPath, { base, branches: [branch] })
+      const text = describeCleanup(c)
+      if (c.kept.length) this.repo.addNote(taskId, `After the merge: ${text} Remove it by hand once that work is saved.`, author)
+      // A branch with no worktree is just deleted, without a note (the merge note says enough).
+      else if (c.removed.length) this.repo.addNote(taskId, `After the merge: ${text}`, author)
+    } catch (err) {
+      this.repo.addNote(taskId, `Merged, but cleaning up the branch's worktree failed: ${(err as Error).message}`, author)
     }
   }
 

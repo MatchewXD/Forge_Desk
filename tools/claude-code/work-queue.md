@@ -85,6 +85,10 @@ think between waits. Read its JSON:
 >   (the brief's step 8b). Always branch from the base branch, never from another task's unmerged
 >   branch; an auto-fix task ("Fix and re-hand-back #N: …") works on the existing branch it names.
 >
+> - Work in `<repo>` itself. If you ever need a second checkout, make it only with
+>   `node {{FORGE_DESK}}/scripts/queue.ts worktree add <branch> --repo "<repo>"` (it goes inside the
+>   repo, in `.worktrees/`), never as a folder next to the repo.
+>
 > - If a tool or command you need is denied, don't work around it: note it on the task (if you can) and
 >   say exactly which tool/command was denied in your final paragraph.
 >
@@ -112,6 +116,10 @@ Rules for the whole loop:
 - One task at a time. Never start a second subagent before `Q done` for the first.
 - Don't run git, build or test commands in the repos yourself, and don't edit files. That is the
   subagent's job.
+- Worktrees (Forge #350) live only inside their repo (`<repo>/.worktrees/<branch>`, made with
+  `Q worktree add`), never in the repo's parent folder. `Q stop` (and `Q wait` / `Q done` when the
+  session ends) removes the worktrees of merged branches and deletes those branches; one with
+  uncommitted work is kept and noted on its task. Merges clean up their own branch the same way.
 - Never push anything, and never merge yourself. Merging happens only through the auto-merge pipeline
   that `Q done` starts, only in repos whose merge policy is `auto`; TFWebsite_2 is never merged by
   Claude Code. `[setup]` tasks still follow their own rules.
