@@ -20,7 +20,7 @@ import {
   taskWorktreePath,
   worktreeSlug
 } from '../src/shared/review/index.ts'
-import { prepareMergeWorktree } from '../src/shared/review/git.ts'
+import { legacyMergeWorktreePath, mergeWorktreePath, migrateLegacyMergeWorktree, prepareMergeWorktree, prepareWorktreesFolder } from '../src/shared/review/git.ts'
 
 Object.assign(process.env, {
   GIT_AUTHOR_NAME: 't',
@@ -102,7 +102,8 @@ try {
   await test('addTaskWorktree: new branch from main inside the repo; an existing branch; refuses an existing folder', () => {
     const repo = makeRepo('adder')
     const a = addTaskWorktree(repo, 'claude/task-1-first')
-    assert.deepEqual(a, { path: join(g(repo, 'rev-parse', '--show-toplevel'), '.worktrees', 'task-1-first'), branch: 'claude/task-1-first', createdBranch: true })
+    assert.deepEqual(a, { path: join(g(repo, 'rev-parse', '--show-toplevel'), '.worktrees', 'task-1-first'), branch: 'claude/task-1-first', createdBranch: true, warnings: [] })
+    assert.throws(() => addTaskWorktree(repo, 'forge-merge'), /reserved for the merge worktree/)
     assert.ok(existsSync(join(a.path, 'a.txt')))
     assert.equal(g(a.path, 'rev-parse', '--abbrev-ref', 'HEAD'), 'claude/task-1-first')
     assert.equal(g(repo, 'status', '--porcelain'), '', 'the repo folder stays clean (.worktrees ignored)')
@@ -111,6 +112,57 @@ try {
     assert.equal(b.createdBranch, false)
     assert.throws(() => addTaskWorktree(repo, 'claude/task-1-first'), /already exists/)
     assert.ok(!existsSync(join(root, 'Coding', 'adder_dev')), 'nothing next to the repo')
+  })
+
+  await test('Forge #353: .worktrees/ kept out of the repo’s tools (.gdignore for Godot, warnings for Vite / oxlint)', () => {
+    const godot = makeRepo('godot')
+    write(godot, 'project.godot', '[application]\n')
+    commitAll(godot, 'godot project')
+    const t = addTaskWorktree(godot, 'claude/task-1-g')
+    assert.ok(existsSync(join(godot, '.worktrees', '.gdignore')), 'Godot never imports the worktrees')
+    assert.deepEqual(t.warnings, [])
+    assert.ok(existsSync(join(prepareMergeWorktree(godot, 'main'), 'project.godot')))
+    assert.equal(g(godot, 'status', '--porcelain'), '')
+
+    const web = makeRepo('web')
+    write(web, 'vite.config.js', "export default { test: { setupFiles: ['./src/setupTests.js'] } }\n")
+    write(web, '.oxlintrc.json', '{ "ignorePatterns": [".worktrees/**"] }\n')
+    commitAll(web, 'configs')
+    const w = prepareWorktreesFolder(web)
+    assert.equal(w.gdignore, false)
+    assert.ok(!existsSync(join(web, '.worktrees', '.gdignore')))
+    assert.equal(w.warnings.length, 1, 'oxlint already ignores it')
+    assert.match(w.warnings[0], /^vite\.config\.js: Vite \/ vitest would also scan \.worktrees\/.*test\.exclude/)
+    write(web, 'vite.config.js', "export default { test: { exclude: ['**/node_modules/**', '**/.worktrees/**'] } }\n")
+    assert.deepEqual(prepareWorktreesFolder(web).warnings, [])
+    assert.equal(g(web, 'status', '--porcelain'), 'M vite.config.js', 'only the test’s own edit; nothing else touched')
+  })
+
+  await test('Forge #353: the merge worktree moves out of .git/ (clean → removed; dirty → kept, never used)', () => {
+    const repo = makeRepo('mover', 'node_modules/\n')
+    mkdirSync(join(repo, 'node_modules', 'pkg'), { recursive: true })
+    write(join(repo, 'node_modules', 'pkg'), 'index.js', 'keep me\n')
+    const legacy = legacyMergeWorktreePath(repo)
+    assert.equal(legacy, join(g(repo, 'rev-parse', '--absolute-git-dir'), 'forge-merge'))
+    assert.equal(mergeWorktreePath(repo), join(repo, '.worktrees', 'forge-merge'))
+    g(repo, 'worktree', 'add', '--detach', '-q', legacy, 'main')
+    symlinkSync(join(repo, 'node_modules'), join(legacy, 'node_modules'), 'junction')
+    const wt = prepareMergeWorktree(repo, 'main')
+    assert.equal(wt, join(repo, '.worktrees', 'forge-merge'))
+    assert.ok(!existsSync(legacy), 'the clean old one is removed')
+    assert.equal(readFileSync(join(repo, 'node_modules', 'pkg', 'index.js'), 'utf8'), 'keep me\n', 'its junction was never followed')
+    assert.ok(existsSync(join(wt, 'node_modules', 'pkg', 'index.js')), 'node_modules linked into the new one')
+    assert.equal(migrateLegacyMergeWorktree(repo), '', 'nothing left to move')
+    assert.equal(g(repo, 'status', '--porcelain'), '')
+
+    const dirty = makeRepo('mover2')
+    const old2 = legacyMergeWorktreePath(dirty)
+    g(dirty, 'worktree', 'add', '--detach', '-q', old2, 'main')
+    write(old2, 'stray.txt', 'x\n')
+    const wt2 = prepareMergeWorktree(dirty, 'main')
+    assert.equal(wt2, join(dirty, '.worktrees', 'forge-merge'))
+    assert.ok(existsSync(join(old2, 'stray.txt')), 'an old one with changes is left alone')
+    assert.match(migrateLegacyMergeWorktree(dirty), /kept the old merge worktree .*uncommitted changes/)
   })
 
   await test('queue.ts worktree add makes it inside the repo and prints it', () => {
