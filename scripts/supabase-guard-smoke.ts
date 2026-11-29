@@ -1,8 +1,8 @@
 // Test of the guarded Supabase CLI scripts (Forge #351, scripts/supabase-guard.ts + supabase-cli.ts),
 // part of `npm run test:supabase`. A stub CLI (FORGE_DESK_SUPABASE_CMD) records every call; a temp
-// "repo" holds the keys file, supabase/migrations and supabase/.temp/project-ref. Never runs the real
-// CLI and never contacts Supabase. Covers: the Forge Desk ref from Mobile_Supabase_Keys.txt / .env.local
-// (empty file, two different URLs), the togetherforge.net website's ref and FORGE_DESK_SUPABASE_FORBIDDEN_REFS
+// "repo" holds .env.local, supabase/migrations and supabase/.temp/project-ref. Never runs the real
+// CLI and never contacts Supabase. Covers: the Forge Desk ref from VITE_SUPABASE_URL in .env.local
+// (missing file / line, bad URL, two lines), the togetherforge.net website's ref and FORGE_DESK_SUPABASE_FORBIDDEN_REFS
 // refused, linking refused while linked elsewhere, the link verified afterwards, push refused unless linked
 // to Forge Desk, push showing the migrations + a dry run before applying, --dry-run applying nothing,
 // SUPABASE_* variables (project id, db url) stripped, the DB password from Credential Manager reaching
@@ -24,7 +24,6 @@ import {
   evaluateCheck,
   expectedObjects,
   expectedProjectRef,
-  findProjectRef,
   parseQueryRows,
   refFromUrl
 } from './supabase-guard.ts'
@@ -43,7 +42,7 @@ const test = async (name: string, fn: () => void | Promise<void>): Promise<void>
 const repo = join(root, 'repo')
 mkdirSync(join(repo, 'supabase', 'migrations'), { recursive: true })
 for (const f of readdirSync(join(REPO, 'supabase', 'migrations'))) copyFileSync(join(REPO, 'supabase', 'migrations', f), join(repo, 'supabase', 'migrations', f))
-const keys = join(repo, 'Mobile_Supabase_Keys.txt')
+const envLocal = join(repo, '.env.local')
 const website = join(root, 'website-config.json')
 const tempDir = join(repo, 'supabase', '.temp')
 const setLinked = (ref: string | null): void => {
@@ -100,26 +99,23 @@ const resetCalls = (): void => rmSync(log, { force: true })
 try {
   const paths = defaultGuardPaths(repo, { FORGE_DESK_WEBSITE_CONFIG: website })
 
-  await test('project ref from a Project URL / a keys file; two different URLs refused', () => {
+  await test('project ref from a Project URL', () => {
     assert.equal(refFromUrl(`https://${FD}.supabase.co`), FD)
     assert.equal(refFromUrl(`https://${FD}.supabase.co/`), FD)
     assert.equal(refFromUrl('https://short.supabase.co'), null)
     assert.equal(refFromUrl(`http://${FD}.supabase.co`), null)
-    assert.equal(findProjectRef(`URL: https://${FD}.supabase.co\nkey: sb_publishable_x\nagain https://${FD}.supabase.co/rest/v1`), FD)
-    assert.equal(findProjectRef('nothing here'), null)
-    assert.throws(() => findProjectRef(`https://${FD}.supabase.co https://${TF}.supabase.co`), /More than one/)
   })
 
-  await test('expected ref: keys file, else .env.local VITE_SUPABASE_URL, else a clear error (empty file named)', () => {
-    writeFileSync(keys, '')
-    assert.throws(() => expectedProjectRef(paths), /is empty/)
-    rmSync(keys)
-    assert.throws(() => expectedProjectRef(paths), /is missing/)
-    writeFileSync(join(repo, '.env.local'), `VITE_SUPABASE_URL=https://${FD}.supabase.co\nVITE_SUPABASE_PUBLISHABLE_KEY=sb_publishable_x\n`)
-    assert.deepEqual(expectedProjectRef(paths), { ref: FD, source: join(repo, '.env.local') })
-    rmSync(join(repo, '.env.local'))
-    writeFileSync(keys, `Project URL\nhttps://${FD}.supabase.co\nPublishable key\nsb_publishable_secretish\n`)
-    assert.deepEqual(expectedProjectRef(paths), { ref: FD, source: keys })
+  await test('expected ref: VITE_SUPABASE_URL in .env.local, else a clear error (missing file / line, bad URL, two lines)', () => {
+    assert.throws(() => expectedProjectRef(paths), /\.env\.local is missing/)
+    writeFileSync(envLocal, 'VITE_SUPABASE_PUBLISHABLE_KEY=sb_publishable_secretish\n')
+    assert.throws(() => expectedProjectRef(paths), /has no VITE_SUPABASE_URL/)
+    writeFileSync(envLocal, 'VITE_SUPABASE_URL=https://example.com\n')
+    assert.throws(() => expectedProjectRef(paths), /is not https:/)
+    writeFileSync(envLocal, `VITE_SUPABASE_URL=https://${FD}.supabase.co\n# VITE_SUPABASE_URL is commented here\nVITE_SUPABASE_URL=https://${TF}.supabase.co\n`)
+    assert.throws(() => expectedProjectRef(paths), /more than once/)
+    writeFileSync(envLocal, `# Forge Desk\nVITE_SUPABASE_URL="https://${FD}.supabase.co"\nVITE_SUPABASE_PUBLISHABLE_KEY=sb_publishable_secretish\n`)
+    assert.deepEqual(expectedProjectRef(paths), { ref: FD, source: envLocal })
   })
 
   await test('the togetherforge.net website project and FORGE_DESK_SUPABASE_FORBIDDEN_REFS are refused', () => {

@@ -86,7 +86,7 @@ try {
     // Forge #351: only against a repo linked to Forge Desk's own project.
     const sbRepo = join(root, 'sb-repo')
     mkdirSync(join(sbRepo, 'supabase', '.temp'), { recursive: true })
-    writeFileSync(join(sbRepo, 'Mobile_Supabase_Keys.txt'), 'Project URL: https://forgedeskforgedesk01.supabase.co\n')
+    writeFileSync(join(sbRepo, '.env.local'), 'VITE_SUPABASE_URL=https://forgedeskforgedesk01.supabase.co\n')
     const sbEnv = {
       ...process.env,
       FORGE_DESK_DB: dbPath,

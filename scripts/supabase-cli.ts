@@ -13,7 +13,7 @@
 // The CLI is the pinned `supabase` devDependency (node_modules/supabase). The DB password, when stored,
 // reaches the CLI only as SUPABASE_DB_PASSWORD in its environment; it and the access token are never
 // printed. Test hooks: FORGE_DESK_SUPABASE_CMD (a JSON array replacing the CLI), FORGE_DESK_SUPABASE_REPO
-// (the workdir), FORGE_DESK_SUPABASE_KEYS, FORGE_DESK_WEBSITE_CONFIG, FORGE_DESK_SUPABASE_CRED_TARGET.
+// (the workdir, whose .env.local names the project), FORGE_DESK_WEBSITE_CONFIG, FORGE_DESK_SUPABASE_CRED_TARGET.
 import { spawn, spawnSync, type SpawnSyncOptions } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { join, resolve } from 'node:path'

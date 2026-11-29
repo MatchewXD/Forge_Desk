@@ -126,10 +126,10 @@ The phone app (`src/mobile`) is a website you install on your phone. It keeps it
 
 ### 4. Supabase: create the tables (Claude Code does this)
 
-Claude Code applies the tables itself with the repo's guarded scripts (`npm run supabase:*`, see CLAUDE.md › Supabase CLI). They only ever touch the project whose Project URL is in `Mobile_Supabase_Keys.txt` (git-ignored) and refuse the togetherforge.net projects. Your part:
+Claude Code applies the tables itself with the repo's guarded scripts (`npm run supabase:*`, see CLAUDE.md › Supabase CLI). They only ever touch the project whose Project URL is `VITE_SUPABASE_URL` in `.env.local` (git-ignored) and refuse the togetherforge.net projects. Your part:
 
-1. Put the **Project URL** from step 3 in `E:\Coding\Forge_Desk\Mobile_Supabase_Keys.txt` and save it (that file never goes into git).
-2. Once only: when Claude Code runs `npm run supabase:login`, a browser tab asks to allow the Supabase CLI. Click **Allow**.
+1. Put the two values from step 3 in `E:\Coding\Forge_Desk\.env.local` (git-ignored, never committed) as two lines: `VITE_SUPABASE_URL=<Project URL>` and `VITE_SUPABASE_PUBLISHABLE_KEY=<publishable key>`.
+2. Once only, if the Supabase CLI on this PC isn't logged in yet: when Claude Code runs `npm run supabase:login`, a browser tab asks to allow the Supabase CLI. Click **Allow**.
 3. Only if Claude Code asks: run `npm run supabase:password` in the repo folder and paste the database password from step 1 (it goes into Windows Credential Manager, never a file).
 
 Claude Code then runs `npm run supabase:link` and `npm run supabase:push` (which shows the migrations, applies them and checks the tables, row level security and functions exist). Later, whenever Forge Desk says the server needs updating ("run supabase db push"), the work queue runs `npm run supabase:push`; you don't.

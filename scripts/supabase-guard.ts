@@ -2,14 +2,14 @@
 // Matt's Supabase account also holds the togetherforge.net staging and production projects, and a CLI
 // login can reach them. Everything here exists so `npm run supabase:*` can only ever touch the
 // Forge Desk project (Forge_Desk_Mobile_App):
-//   - the expected project ref comes from the Project URL in the git-ignored Mobile_Supabase_Keys.txt
-//     (or VITE_SUPABASE_URL in the git-ignored .env.local), never from an argument;
+//   - the expected project ref comes from VITE_SUPABASE_URL in the git-ignored .env.local (the same file
+//     `npm run dev:mobile` / `build:mobile` read), never from an argument;
 //   - a ref that is the togetherforge.net website's project (%APPDATA%\ForgeDesk\website-config.json)
 //     or in FORGE_DESK_SUPABASE_FORBIDDEN_REFS is refused;
 //   - `supabase/.temp/project-ref` (what `supabase link` wrote) must be absent or that same ref;
 //   - the CLI runs with every SUPABASE_* variable removed except the access token (so no
 //     SUPABASE_PROJECT_ID / SUPABASE_DB_URL can redirect it), with an explicit --workdir.
-// Only the project ref is ever printed: never the keys file's other contents, the password or a token.
+// Only the project ref is ever printed: never the publishable key, the password or a token.
 // Pure helpers + small fs readers; the runner is scripts/supabase-cli.ts, the test
 // scripts/supabase-guard-smoke.ts (part of `npm run test:supabase`).
 import { existsSync, readFileSync, readdirSync } from 'node:fs'
@@ -19,7 +19,6 @@ import { defaultDbPath } from '../src/shared/db/connection.ts'
 
 /** A Supabase project ref: 20 lowercase letters / digits (the `abcd…` in https://abcd….supabase.co). */
 export const PROJECT_REF_RE = /^[a-z0-9]{20}$/
-const URL_RE = /https:\/\/([a-z0-9]{20})\.supabase\.co\b/gi
 
 export class SupabaseGuardError extends Error {}
 
@@ -29,19 +28,10 @@ export function refFromUrl(url: string): string | null {
   return m ? m[1].toLowerCase() : null
 }
 
-/** The one project ref named by the Project URL(s) in a text; null if none; an error if two differ. */
-export function findProjectRef(text: string): string | null {
-  const refs = new Set([...text.matchAll(URL_RE)].map((m) => m[1].toLowerCase()))
-  if (refs.size > 1) throw new SupabaseGuardError(`More than one Supabase Project URL found (${[...refs].join(', ')}); keep only Forge Desk's.`)
-  return refs.size ? [...refs][0] : null
-}
-
 export interface GuardPaths {
   /** The Forge Desk repo (the Supabase CLI workdir: supabase/config.toml, supabase/migrations). */
   repo: string
-  /** Git-ignored file with the Forge Desk Project URL (Mobile_Supabase_Keys.txt). */
-  keysFile: string
-  /** Git-ignored Vite env file (VITE_SUPABASE_URL), the fallback. */
+  /** Git-ignored Vite env file whose VITE_SUPABASE_URL is the Forge Desk Project URL. */
   envLocal: string
   /** The togetherforge.net website's config file(s); their project is always refused. */
   websiteConfigs: string[]
@@ -50,7 +40,6 @@ export interface GuardPaths {
 export function defaultGuardPaths(repo: string, env: NodeJS.ProcessEnv = process.env): GuardPaths {
   return {
     repo,
-    keysFile: env.FORGE_DESK_SUPABASE_KEYS || join(repo, 'Mobile_Supabase_Keys.txt'),
     envLocal: join(repo, '.env.local'),
     // Next to the DB (FORGE_DESK_DB moves it), and the default %APPDATA%\ForgeDesk one as well.
     websiteConfigs: env.FORGE_DESK_WEBSITE_CONFIG
@@ -68,15 +57,18 @@ const readText = (file: string): string => (existsSync(file) ? readFileSync(file
 
 /** The Forge Desk project ref and where it came from. Throws if it can't be found. */
 export function expectedProjectRef(paths: GuardPaths): { ref: string; source: string } {
-  const fromKeys = findProjectRef(readText(paths.keysFile))
-  if (fromKeys) return { ref: fromKeys, source: paths.keysFile }
-  const envLine = /^\s*VITE_SUPABASE_URL\s*=\s*["']?([^"'\s]+)/m.exec(readText(paths.envLocal))
-  const fromEnv = envLine ? refFromUrl(envLine[1]) : null
-  if (fromEnv) return { ref: fromEnv, source: paths.envLocal }
-  const why = !existsSync(paths.keysFile) ? 'is missing' : readText(paths.keysFile).trim() === '' ? 'is empty (not saved?)' : 'has no https://<ref>.supabase.co Project URL'
+  const urls = [...readText(paths.envLocal).matchAll(/^\s*VITE_SUPABASE_URL\s*=\s*["']?([^"'\s]*)/gm)].map((m) => m[1])
+  if (urls.length > 1) throw new SupabaseGuardError(`${paths.envLocal} sets VITE_SUPABASE_URL more than once; keep only Forge Desk's.`)
+  const ref = urls.length ? refFromUrl(urls[0]) : null
+  if (ref) return { ref, source: paths.envLocal }
+  const why = !existsSync(paths.envLocal)
+    ? 'is missing'
+    : urls.length
+      ? 'has a VITE_SUPABASE_URL that is not https://<ref>.supabase.co'
+      : 'has no VITE_SUPABASE_URL'
   throw new SupabaseGuardError(
-    `Can't tell which Supabase project is Forge Desk's: ${paths.keysFile} ${why}, and .env.local has no VITE_SUPABASE_URL. ` +
-      'Put the Forge_Desk_Mobile_App Project URL (Project Settings › Data API) in that file.'
+    `Can't tell which Supabase project is Forge Desk's: ${paths.envLocal} ${why}. ` +
+      'Set VITE_SUPABASE_URL there to the Forge_Desk_Mobile_App Project URL (Project Settings › Data API).'
   )
 }
 
