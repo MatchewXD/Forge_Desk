@@ -24,6 +24,8 @@ import { commandView, diffLines, latestReviewerVerdict, newCommandId, phoneDiffs
 import type { Note, RunningTimer, Task, TaskNode, TimeEntryWithPath, TodayView } from '../src/shared/db/model.ts'
 import { TimeRepository } from '../src/shared/db/time.ts'
 import { DAY_JOB_SETTINGS_KEY } from '../src/shared/db/day-job.ts'
+import { entriesByDay, entryForm, entrySpan, entryTimes, fromLocalInput, recentItems, searchItems, sinceSeconds, timerItems, toLocalInput } from '../src/mobile/app/time.ts'
+import type { PhoneTimeView } from '../src/mobile/db/host.ts'
 import { clock, detailForm, detailPatch, elapsedSeconds, isDayJobRefusal, isEmptyPatch, noteAuthor, tracked } from '../src/mobile/app/detail.ts'
 import { addDays, toLocalDateString } from '../src/shared/db/dates.ts'
 import {
@@ -293,7 +295,7 @@ try {
   await test('board: Today, the tree and quick add through the worker bridge (the shared rules, offline)', async () => {
     assert.deepEqual(
       [...HOST_METHODS].sort(),
-      ['addNote', 'complete', 'detail', 'open', 'quickAdd', 'reopen', 'reviewTask', 'signedIn', 'startTimer', 'status', 'stopTimer', 'sync', 'timer', 'today', 'tree', 'update', 'wipe']
+      ['addNote', 'complete', 'detail', 'editEntry', 'open', 'quickAdd', 'reopen', 'reviewTask', 'signedIn', 'startTimer', 'status', 'stopTimer', 'sync', 'timeView', 'timer', 'today', 'tree', 'update', 'wipe']
     )
     clients.get(MATT)!.offline = true
     const before = (await page.call<PhoneStatus>('status')).pending
@@ -536,6 +538,108 @@ try {
     d = await page.call<ItemDetail>('detail', item.id)
     assert.deepEqual(d.notes.map((x) => noteAuthor(x)), ['You', 'You', 'Claude Code'])
     assert.ok(d.task.trackedSeconds >= 0)
+  })
+
+  // ----- the Time tab (Forge #360) -----
+  await test('time tab: totals, this week’s entries, editing start / end through the worker bridge, offline, then reaching the PC', async () => {
+    clients.get(MATT)!.offline = true
+    const tree = await page.call<TaskNode[]>('tree', 'all')
+    const item = findIn(tree, 'Was due yesterday')!
+    const time = new TimeRepository(host.database)
+    const before = await page.call<PhoneTimeView>('timeView', today)
+    assert.equal(before.today, today)
+    assert.ok(before.weekStart <= today)
+    assert.equal(before.running, null)
+    // A finished hour today (added like the PC's manual entry), then a running timer.
+    const end = new Date(Date.now() - 60 * 60_000)
+    const start = new Date(end.getTime() - 60 * 60_000)
+    const manual = time.addEntry({ taskId: item.id, startedAt: start.toISOString(), endedAt: end.toISOString() })
+    await page.call<RunningTimer>('startTimer', item.id)
+    const v = await page.call<PhoneTimeView>('timeView', today)
+    const sameDay = toLocalDateString(start) === today
+    if (sameDay) assert.ok(v.todaySeconds >= before.todaySeconds + 3600, 'today counts the new hour')
+    assert.ok(v.weekSeconds >= v.todaySeconds)
+    assert.equal(v.running?.entry.taskId, item.id)
+    assert.equal(v.entries[0].endedAt, null, 'newest first: the running timer')
+    if (start.toISOString() >= new Date(v.weekStart + 'T00:00').toISOString()) assert.ok(v.entries.some((e) => e.id === manual.id))
+    assert.equal(typeof v.at, 'string')
+    // Editing: start and end only; the shared rules refuse the rest.
+    const newStart = new Date(start.getTime() - 15 * 60_000).toISOString()
+    const edited = await page.call<TimeEntryWithPath>('editEntry', manual.id, { startedAt: newStart })
+    assert.deepEqual([edited.startedAt, edited.endedAt, edited.seconds], [newStart, manual.endedAt, 75 * 60])
+    const newEnd = new Date(end.getTime() + 5 * 60_000).toISOString()
+    assert.equal((await page.call<TimeEntryWithPath>('editEntry', manual.id, { endedAt: newEnd })).seconds, 80 * 60)
+    await assert.rejects(page.call('editEntry', manual.id, { taskId: 1 }), /can't change taskId/)
+    await assert.rejects(page.call('editEntry', manual.id, { note: 'x' }), /can't change note/)
+    await assert.rejects(page.call('editEntry', manual.id, {}), /Nothing to change/)
+    await assert.rejects(page.call('editEntry', manual.id, { endedAt: new Date(start.getTime() - 60 * 60_000).toISOString() }), /before|after|end/i)
+    await assert.rejects(page.call('editEntry', v.running!.entry.id, { endedAt: newEnd }), /Stop the running timer/)
+    const runStart = new Date(Date.now() - 10 * 60_000).toISOString()
+    assert.equal((await page.call<TimeEntryWithPath>('editEntry', v.running!.entry.id, { startedAt: runStart })).startedAt, runStart, 'the running timer’s start can be backdated')
+    await assert.rejects(page.call('editEntry', v.running!.entry.id, { startedAt: new Date(Date.now() + 3_600_000).toISOString() }), /future/)
+    await assert.rejects(page.call('editEntry', 987654321, { startedAt: newStart }), /not found/)
+    await page.call('stopTimer')
+    // Back online: the PC has the edited times.
+    clients.get(MATT)!.offline = false
+    await phoneSync()
+    await pcSync()
+    const pcEntries = new TimeRepository(pcDb).listEntries({ taskId: item.id })
+    assert.ok(pcEntries.some((e) => e.startedAt === newStart && e.endedAt === newEnd), 'the edited entry reached the PC')
+    assert.ok(pcEntries.some((e) => e.startedAt === runStart && e.endedAt !== null), 'the backdated, stopped timer reached the PC')
+    assert.equal(new TimeRepository(pcDb).getRunning(), null)
+  })
+
+  await test('time helpers: the item picker, entries by day, the start / end form', () => {
+    const node = (id: number, level: TaskNode['level'], title: string, children: TaskNode[] = [], status: TaskNode['status'] = 'todo'): TaskNode =>
+      ({ id, level, title, status, children }) as unknown as TaskNode
+    const forest = [node(1, 'vision', 'V', [node(2, 'project', 'Forge Desk', [node(3, 'milestone', 'Phone app', [node(4, 'task', 'Time tab'), node(5, 'task', 'Old', [], 'done')])])])]
+    const items = timerItems(forest)
+    assert.deepEqual(
+      items,
+      [
+        { id: 2, title: 'Forge Desk', path: '' },
+        { id: 3, title: 'Phone app', path: 'Forge Desk' },
+        { id: 4, title: 'Time tab', path: 'Forge Desk › Phone app' }
+      ],
+      'no visions, no done items'
+    )
+    assert.deepEqual(searchItems(items, 'phone TIME').map((i) => i.id), [4], 'every word, title or path, any case')
+    assert.deepEqual(searchItems(items, '').map((i) => i.id), [2, 3, 4])
+    assert.equal(searchItems(items, '', 2).length, 2)
+    const entry = (id: number, taskId: number | null, startedAt: string, endedAt: string | null, seconds: number) =>
+      ({ id, taskId, startedAt, endedAt, seconds }) as unknown as TimeEntryWithPath
+    const d1 = new Date(2026, 10, 30, 9, 5).toISOString()
+    const d1b = new Date(2026, 10, 30, 13, 0).toISOString()
+    const d0 = new Date(2026, 10, 29, 22, 0).toISOString()
+    const es = [entry(3, 4, d1b, null, 60), entry(2, 99, d1, new Date(2026, 10, 30, 10, 30).toISOString(), 5100), entry(1, 4, d0, new Date(2026, 10, 29, 23, 0).toISOString(), 3600)]
+    assert.deepEqual(recentItems(es, items).map((i) => i.id), [4], 'each once, only open items')
+    assert.deepEqual(
+      entriesByDay(es).map((d) => [d.date, d.seconds, d.entries.map((e) => e.id)]),
+      [
+        ['2026-11-30', 5160, [3, 2]],
+        ['2026-11-29', 3600, [1]]
+      ]
+    )
+    assert.equal(entrySpan(es[1]), '9:05 – 10:30')
+    assert.equal(entrySpan(es[0]), '13:00 – now')
+    assert.equal(sinceSeconds('2026-11-30T10:00:00.000Z', Date.parse('2026-11-30T10:00:42.900Z')), 42)
+    assert.equal(sinceSeconds('2026-11-30T10:00:00.000Z', Date.parse('2026-11-30T09:00:00.000Z')), 0)
+    assert.equal(toLocalInput(d1), '2026-11-30T09:05')
+    assert.equal(fromLocalInput('2026-11-30T09:05'), d1)
+    assert.deepEqual([fromLocalInput(''), fromLocalInput('2026-02-30T09:00'), fromLocalInput('nope')], [null, null, null])
+    // The form: only what changed (an untouched field keeps its seconds), end after start.
+    const withSecs = entry(9, 4, new Date(2026, 10, 30, 9, 5, 37).toISOString(), new Date(2026, 10, 30, 10, 0, 12).toISOString(), 0)
+    const f = entryForm(withSecs)
+    assert.deepEqual(f, { start: '2026-11-30T09:05', end: '2026-11-30T10:00' })
+    assert.deepEqual(entryTimes(withSecs, f), { ok: true, times: {} })
+    assert.deepEqual(entryTimes(withSecs, { ...f, start: '2026-11-30T08:45' }), { ok: true, times: { startedAt: new Date(2026, 10, 30, 8, 45).toISOString() } })
+    assert.deepEqual(entryTimes(withSecs, { ...f, end: '2026-11-30T11:00' }), { ok: true, times: { endedAt: new Date(2026, 10, 30, 11, 0).toISOString() } })
+    assert.deepEqual(entryTimes(withSecs, { ...f, end: '2026-11-30T09:00' }), { ok: false, error: 'The end is before the start.' })
+    assert.deepEqual(entryTimes(withSecs, { ...f, start: '' }), { ok: false, error: 'Pick a start time.' })
+    assert.deepEqual(entryTimes(withSecs, { ...f, end: '' }), { ok: false, error: 'Pick an end time.' })
+    const runningEntry = entry(10, 4, new Date(2026, 10, 30, 9, 0).toISOString(), null, 0)
+    assert.equal(entryForm(runningEntry).end, '')
+    assert.deepEqual(entryTimes(runningEntry, { start: '2026-11-30T08:30', end: 'ignored' }), { ok: true, times: { startedAt: new Date(2026, 10, 30, 8, 30).toISOString() } })
   })
 
   await test('detail helpers: the patch of what changed, clocks, note authors', () => {
