@@ -895,3 +895,64 @@ section h3.today {
   border-radius: var(--radius);
   padding: 10px 12px;
 }
+
+/* Watch later tab (Forge #361) */
+.wl-item {
+  padding: 8px;
+  align-items: center;
+}
+.wl-body {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+  text-decoration: none;
+}
+.wl-thumb {
+  position: relative;
+  flex: 0 0 112px;
+  width: 112px;
+  aspect-ratio: 16 / 9;
+  border-radius: 6px;
+  overflow: hidden;
+  background: var(--border);
+}
+.wl-thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+.wl-thumb-none {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 100%;
+  font-size: 12px;
+  color: var(--muted);
+}
+.wl-length {
+  position: absolute;
+  right: 4px;
+  bottom: 4px;
+  padding: 0 4px;
+  border-radius: 3px;
+  font-size: 11px;
+  background: rgba(0, 0, 0, 0.8);
+  color: #fff;
+}
+.wl-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.wl-text .item-title {
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.tabs button {
+  padding-left: 2px;
+  padding-right: 2px;
+}

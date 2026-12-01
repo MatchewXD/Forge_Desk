@@ -15,7 +15,7 @@
     "typecheck": "tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.web.json && tsc --noEmit -p tsconfig.mobile.json",
     "test:db": "node scripts/db-smoke.ts && node scripts/backup-smoke.ts",
     "test:assets": "node scripts/assets-smoke.ts",
-    "test:watch": "node scripts/watch-smoke.ts && node scripts/watch-summary-smoke.ts && node scripts/watch-transcript-smoke.ts && node scripts/watch-topics-smoke.ts && node scripts/ai-news-smoke.ts && node scripts/watch-later-smoke.ts",
+    "test:watch": "node scripts/watch-smoke.ts && node scripts/watch-summary-smoke.ts && node scripts/watch-transcript-smoke.ts && node scripts/watch-topics-smoke.ts && node scripts/ai-news-smoke.ts && node scripts/watch-later-smoke.ts && node scripts/watch-later-remote-smoke.ts",
     "test:countdown": "node scripts/countdown-smoke.ts",
     "test:ideas": "node scripts/ideas-smoke.ts",
     "test:time": "node scripts/time-smoke.ts && node scripts/day-job-smoke.ts",

@@ -181,6 +181,13 @@ The phone app opens on **Review**: everything Claude Code handed back, the same 
 
 The **Time** tab shows today's and this week's tracked time (Monday to today, ticking while a timer runs), the running timer with **Stop**, **Start timer on…** (search any open item) plus one-tap restarts of the items you timed last, and this week's entries by day. Tap an entry to fix its **start** and **end** (a running timer only has a start, e.g. to backdate it). It all works offline and syncs with the PC like the rest of the board; nothing new is needed on Supabase.
 
+### Watch later on the phone (Forge #361)
+
+The **Later** tab shows the PC's **Watch later** list in your order: thumbnail, length (when known), title and channel. Tap a video to open it (in the Android app a YouTube link opens the YouTube app; a Patreon episode opens its post). **Watched** marks it watched: like Review, the phone only sends the request and **Forge Desk on the PC** marks it watched (the same as its own Mark watched), so it disappears from the list on both. If the PC is off the request waits (up to 7 days) and the tab says so.
+
+- Only what the list needs goes to Supabase (title, channel, length, thumbnail and link of each saved video, published by the PC whenever the list changes); descriptions, summaries, the rest of the Watch List and the Patreon RSS link stay on the PC. Save videos for later on the PC's Watch List as before.
+- **Server update (once):** the tab needs the `20261202000001_watch_later_remote.sql` migration on Supabase; Claude Code applies it with `npm run supabase:push`.
+
 ### Android app (Forge #359)
 
 The same phone app, wrapped as a real Android app with [Capacitor](https://capacitorjs.com): full screen with no Chrome bar, its own icon, native notifications, installed from an APK file (no Play Store). It is the same code as the Vercel web app (`src/mobile`); the web app keeps working.

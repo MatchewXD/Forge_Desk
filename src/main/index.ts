@@ -74,6 +74,7 @@ import {
   YOUTUBE_OAUTH_CREDENTIAL_TARGET,
   saveForLaterAndSync,
   syncWatchLater,
+  WatchLaterRemote,
   AiNewsRepository,
   AiNewsRunner,
   WindowsCredentialStore,
@@ -202,6 +203,7 @@ let mergeQueue: MergeQueue
 let reviewActions: ReviewActions
 /** The phone's Review tab (Forge #358): publishes Review items, runs the phone's Merge / Send back. */
 let reviewRemote: ReviewRemote
+let watchLaterRemote: WatchLaterRemote
 /** Settings › Sync (Forge #303): the phone-sync connection; refresh token in Credential Manager only. */
 let sync: SyncService
 let updates: UpdateService
@@ -540,12 +542,14 @@ function scheduleSync(): void {
   setInterval(() => void tick(), 5_000)
 }
 
-// ---- The phone's Review tab (Forge #358): every 10 s take the phone's commands, report merges, publish ----
+// ---- The phone's Review tab (Forge #358) + Watch later tab (Forge #361): every 10 s take the phone's commands, report, publish ----
 function scheduleReviewRemote(): void {
   const tick = async (): Promise<void> => {
     const r = await reviewRemote.tick()
+    // Forge #361: the phone's Watch later tab (its list + "Mark watched") on the same 10 s beat.
+    const w = await watchLaterRemote.tick()
     // A phone command wrote to the board from this connection (no data_version bump): refresh the window.
-    if (r.claimed > 0) mainWindow?.webContents.send(CHANNELS.dbChanged)
+    if (r.claimed > 0 || w.changed > 0) mainWindow?.webContents.send(CHANNELS.dbChanged)
   }
   setTimeout(() => void tick().catch(() => undefined), 15_000)
   setInterval(() => void tick().catch(() => undefined), 10_000)
@@ -1564,6 +1568,7 @@ app.whenReady().then(() => {
   })
   reviewActions = new ReviewActions({ review, queue: mergeQueue, pump: pumpMergeQueue })
   reviewRemote = new ReviewRemote({ db, tasks: repo, review, queue: mergeQueue, actions: reviewActions, connect: () => sync.remote() })
+  watchLaterRemote = new WatchLaterRemote({ db, watch, connect: () => sync.remote() })
   // Only the installed app offers a rebuild; a dev run is the checkout itself.
   updates = new UpdateService({
     installedVersion: app.getVersion(),
