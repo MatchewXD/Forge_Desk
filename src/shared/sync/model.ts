@@ -19,7 +19,8 @@ export const SYNC_RETRY_MS = 5 * 60_000
 /** The first-upload screen's warning (plan section 4, "One thing to be aware of"). */
 export const FIRST_UPLOAD_WARNING =
   'Task titles, descriptions, notes, time-entry notes and idea text are uploaded to your Supabase project as they are. ' +
-  'Money, email, the Watch List, the AI asset library, repo paths, settings and every secret stay on this PC. ' +
+  'While sync is on, the Watch later list (title, channel, length, thumbnail and link of each saved video) goes up too, for the phone. ' +
+  'Money, email, the rest of the Watch List, the AI asset library, repo paths, settings and every secret stay on this PC. ' +
   'If a description or note holds a password or key, remove it before uploading.'
 
 function decodeJwtPayload(token: string): Record<string, unknown> | null {

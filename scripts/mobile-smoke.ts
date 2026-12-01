@@ -52,6 +52,9 @@ import { ICONS, THEME, precacheList, serviceWorkerSource, webManifest } from '..
 import { IMMUTABLE, NO_CACHE, SPA_REWRITE, SUPABASE_ANY, contentSecurityPolicy, metaContentSecurityPolicy, supabaseOrigin, vercelConfig } from '../src/mobile/deploy.ts'
 import { SYNC_DEBOUNCE_MS, SYNC_INTERVAL_MS, SYNC_RETRY_MS } from '../src/shared/sync/model.ts'
 import { createFakeSupabase } from './supabase-pglite.ts'
+import { loadWatchLater, openUrl, savedLabel, sendWatched } from '../src/mobile/app/watch-later.ts'
+import { durationLabel, failedWatchLater, pendingWatchLater, remoteWatchLaterItem, visibleWatchLater, type RemoteWatchLaterItem } from '../src/shared/db/watch-later-remote-model.ts'
+import type { WatchLaterItem } from '../src/shared/db/model.ts'
 import { APK_TAG_PREFIX, deepLinkHash, latestApk, notificationId, reviewAlerts, versionCode, type GithubRelease } from '../src/mobile/app/native.ts'
 import { apkFileName, findJdk, findSdk, installSteps, keystorePath, keytoolArgs, localProperties, releaseTag } from './android-build.ts'
 import type { RemoteReviewItem } from '../src/shared/review/remote-model.ts'
@@ -730,6 +733,58 @@ try {
     assert.equal(await page.call('reviewTask', '00000000-0000-4000-8000-00000000dead'), null)
   })
 
+  await test('watch later tab (Forge #361): the PC’s list read, Mark watched sent once per tap and off the list at once, a failure brings it back', async () => {
+    const phoneServer = clients.get(MATT)! as ReviewServer
+    const pcClient = server.client(MATT)
+    const ws = await workspaceId(phoneServer)
+    // Before the PC ever published.
+    const empty = await loadWatchLater(phoneServer)
+    assert.deepEqual([empty.items, empty.pcSeenAt], [[], null])
+    const items: RemoteWatchLaterItem[] = [
+      { videoId: 'aaaaaaaaaa1', source: 'youtube', title: 'Episode one', channel: 'Based Camp', durationSeconds: 3725, thumbnailUrl: 'https://i.ytimg.com/vi/aaaaaaaaaa1/mqdefault.jpg', url: 'https://www.youtube.com/watch?v=aaaaaaaaaa1', savedAt: '2026-11-28T10:00:00.000Z' },
+      { videoId: 'patreon:ep9', source: 'patreon', title: 'Weekend show', channel: 'Based Camp', durationSeconds: null, thumbnailUrl: null, url: 'https://www.patreon.com/posts/9', savedAt: '2026-11-29T10:00:00.000Z' }
+    ]
+    assert.equal((await pcClient.rpc('watch_later_publish', { ws, items })).error, null)
+    let st = await loadWatchLater(phoneServer)
+    assert.deepEqual(st.items.map((i) => i.title), ['Episode one', 'Weekend show'], 'Matt’s order kept')
+    assert.equal(pcStatus(st.pcSeenAt, Date.now()).online, true)
+    // Mark watched: one id per tap; the same tap sent again, or a second tap, is the same command.
+    const id = newCommandId()
+    const c1 = await sendWatched(phoneServer, ws, 'aaaaaaaaaa1', id)
+    const c2 = await sendWatched(phoneServer, ws, 'aaaaaaaaaa1', id)
+    const c3 = await sendWatched(phoneServer, ws, 'aaaaaaaaaa1')
+    assert.deepEqual([c1.id, c2.id, c3.id, c1.status], [id, id, id, 'queued'])
+    st = await loadWatchLater(phoneServer)
+    assert.deepEqual(visibleWatchLater(st.items, st.commands).map((i) => i.videoId), ['patreon:ep9'], 'off the list at once, before the PC republishes')
+    assert.equal(pendingWatchLater(st.commands).length, 1)
+    // The PC takes it and reports back.
+    assert.equal(((await pcClient.rpc('watch_later_poll', { ws })).data as unknown[]).length, 1)
+    await pcClient.rpc('watch_later_command_update', { ws, cmd_id: id, cmd_status: 'done', cmd_result: 'Marked watched on the PC.' })
+    // A failed one (gone from the PC's list) shows why and the video comes back.
+    const bad = await sendWatched(phoneServer, ws, 'patreon:ep9')
+    await pcClient.rpc('watch_later_poll', { ws })
+    await pcClient.rpc('watch_later_command_update', { ws, cmd_id: bad.id, cmd_status: 'failed', cmd_result: 'That video isn’t on Watch later on the PC any more.' })
+    st = await loadWatchLater(phoneServer)
+    assert.deepEqual(visibleWatchLater(st.items, st.commands).map((i) => i.videoId), ['patreon:ep9'])
+    assert.deepEqual(failedWatchLater(st.commands, Date.now()).map((c) => c.result), ['That video isn’t on Watch later on the PC any more.'])
+    assert.equal(pendingWatchLater(st.commands).length, 0)
+    await assert.rejects(sendWatched(phoneServer, ws, '  '), /which video/)
+    // Helpers: the link a tap opens, length and saved labels.
+    assert.deepEqual([openUrl(items[0]), openUrl(items[1]), openUrl({ url: 'javascript:alert(1)' }), openUrl({ url: '' })], ['https://www.youtube.com/watch?v=aaaaaaaaaa1', 'https://www.patreon.com/posts/9', null, null])
+    assert.deepEqual([durationLabel(3725), durationLabel(65), durationLabel(null), durationLabel(0)], ['1:02:05', '1:05', '', ''])
+    assert.match(savedLabel('2026-11-28T20:00:00.000Z'), /^Saved Nov 28$/)
+    // Only the list's fields leave the PC: no description, summary, Patreon feed link or other thumbnail hosts.
+    const video = {
+      videoId: 'bbbbbbbbbb2', source: 'youtube', media: null, twin: null, channelId: 'UCx', channelTitle: 'Chan', title: 'T', description: 'secret-ish description',
+      url: 'https://www.youtube.com/watch?v=bbbbbbbbbb2', thumbnailUrl: 'https://evil.example/t.jpg', publishedAt: '', isShort: false, status: 'unwatched', firstSeenAt: '', watchedAt: null,
+      summary: { durationSeconds: 600, tldr: 'tl;dr text' }
+    } as unknown as WatchLaterItem['video']
+    const r = remoteWatchLaterItem({ video, savedAt: 'S', youtube: 'none', youtubeError: null })
+    assert.deepEqual(r, { videoId: 'bbbbbbbbbb2', source: 'youtube', title: 'T', channel: 'Chan', durationSeconds: 600, thumbnailUrl: 'https://i.ytimg.com/vi/bbbbbbbbbb2/mqdefault.jpg', url: 'https://www.youtube.com/watch?v=bbbbbbbbbb2', savedAt: 'S' })
+    const pat = remoteWatchLaterItem({ video: { ...video, videoId: 'patreon:x', source: 'patreon', url: 'https://www.patreon.com/posts/1', thumbnailUrl: 'https://c10.patreonusercontent.com/x.jpg', summary: null }, savedAt: 'S', youtube: 'none', youtubeError: null })
+    assert.deepEqual([pat.source, pat.thumbnailUrl, pat.url, pat.durationSeconds], ['patreon', null, 'https://www.patreon.com/posts/1', null])
+  })
+
   await test('review helpers: diff splitting, +/- counts, trimming, diff lines, labels, links', () => {
     const diff = [
       'diff --git a/src/a.ts b/src/a.ts', 'index 1..2 100644', '--- a/src/a.ts', '+++ b/src/a.ts', '@@ -1,2 +1,2 @@', ' keep', '-old', '+new',
@@ -937,7 +992,8 @@ try {
     assert.deepEqual(h['connect-src'], ["'self'", 'https://*.supabase.co'])
     assert.deepEqual(h['frame-ancestors'], ["'none'"])
     assert.doesNotMatch(header, /unsafe-inline|'unsafe-eval'|\bhttp:|\*\s|\* ;/)
-    for (const [k, v] of Object.entries(h)) assert.ok(k === 'connect-src' || v.every((x) => x.startsWith("'") || x === 'data:' || x === 'blob:'), `${k} allows only the app`)
+    for (const [k, v] of Object.entries(h)) assert.ok(k === 'connect-src' || v.every((x) => x.startsWith("'") || x === 'data:' || x === 'blob:' || (k === 'img-src' && x === 'https://i.ytimg.com')), `${k} allows only the app`)
+    assert.deepEqual(h['img-src'], ["'self'", 'data:', 'blob:', 'https://i.ytimg.com'], 'Watch later thumbnails (Forge #361): YouTube’s image host only')
 
     // The build's <meta> CSP: exactly the project in VITE_SUPABASE_URL.
     const meta = metaContentSecurityPolicy('https://abcdefgh.supabase.co/')!

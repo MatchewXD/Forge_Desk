@@ -339,6 +339,73 @@ try {
     await assert.rejects(rpc(A, 'review_publish', { ws: wsA, items: { not: 'an array' } }), /must be an array/)
   })
 
+  // ---------- the phone's Watch later tab (Forge #361) ----------
+  type WCmd = { id: string; status: string; kind: string; video_id: string; result: string | null }
+  const wcmd = (user: string, ws: string, id: string, video = 'aaaaaaaaaa1', kind = 'watched') =>
+    rpc<WCmd>(user, 'watch_later_command', { ws, cmd_id: id, cmd_video: video, cmd_kind: kind })
+
+  await test('watch later tables: RLS on, members read only, anon nothing, no direct writes', async () => {
+    for (const t of ['watch_later_snapshots', 'watch_later_commands']) {
+      assert.equal((await one<{ rls: boolean }>("select relrowsecurity as rls from pg_class where relname = $1 and relnamespace = 'public'::regnamespace", [t])).rls, true, t)
+      await assert.rejects(as(null, () => q(`select * from public.${t}`)), /permission denied/)
+    }
+    await assert.rejects(as(A, () => q(`insert into public.watch_later_commands (id, workspace_id, video_id, kind) values ('${uid()}', '${wsA}', 'x', 'watched')`)), /permission denied/)
+    await assert.rejects(as(A, () => q("update public.watch_later_snapshots set items = '[]'")), /permission denied/)
+    await assert.rejects(as(null, () => q(`select public.watch_later_poll('${wsA}')`)), /permission denied/)
+    await assert.rejects(as(A, () => q(`select public.watch_later_expire('${wsA}')`)), /permission denied/)
+  })
+
+  await test('watch_later_command: a repeated id is one command; a second tap returns the open one; bad input refused', async () => {
+    const id1 = uid()
+    const c1 = await wcmd(A, wsA, id1)
+    assert.deepEqual([c1.id, c1.status, c1.kind, c1.video_id], [id1, 'queued', 'watched', 'aaaaaaaaaa1'])
+    assert.equal((await wcmd(A, wsA, id1)).id, id1, 'same tap sent again')
+    assert.equal((await wcmd(A, wsA, uid())).id, id1, 'a second tap while one is open = the open one')
+    assert.equal((await q("select 1 from public.watch_later_commands where video_id = 'aaaaaaaaaa1'")).length, 1)
+    await assert.rejects(wcmd(A, wsA, uid(), 'aaaaaaaaaa1', 'remove'), /unknown command/)
+    await assert.rejects(wcmd(A, wsA, uid(), '  '), /which video/)
+    await assert.rejects(wcmd(A, wsA, uid(), 'x'.repeat(301)), /which video/)
+    await assert.rejects(wcmd(B, wsA, uid()), /not a member/)
+    assert.equal((await as(B, () => q('select * from public.watch_later_commands'))).length, 0)
+    await assert.rejects(wcmd(B, wsB, id1), /another workspace/)
+  })
+
+  await test('watch_later_poll: heartbeat; each queued command handed out once; update only while accepted', async () => {
+    await wcmd(A, wsA, uid(), 'patreon:ep9')
+    const first = await rpc<WCmd[]>(A, 'watch_later_poll', { ws: wsA, lim: 10 })
+    assert.deepEqual(first.map((c) => c.video_id).sort(), ['aaaaaaaaaa1', 'patreon:ep9'])
+    assert.ok(first.every((c) => c.status === 'accepted'))
+    assert.equal((await rpc<WCmd[]>(A, 'watch_later_poll', { ws: wsA })).length, 0, 'never handed out twice')
+    assert.ok((await as(A, () => one<{ pc_seen_at: string | null }>('select pc_seen_at from public.watch_later_snapshots'))).pc_seen_at, 'heartbeat')
+    const c = first[0]
+    assert.equal((await rpc<WCmd>(A, 'watch_later_command_update', { ws: wsA, cmd_id: c.id, cmd_status: 'done', cmd_result: 'Marked watched on the PC.' })).status, 'done')
+    const after = await rpc<WCmd>(A, 'watch_later_command_update', { ws: wsA, cmd_id: c.id, cmd_status: 'failed', cmd_result: 'late' })
+    assert.deepEqual([after.status, after.result], ['done', 'Marked watched on the PC.'], 'a finished command never changes')
+    await assert.rejects(rpc(A, 'watch_later_command_update', { ws: wsA, cmd_id: c.id, cmd_status: 'queued' }), /unknown status/)
+    await assert.rejects(rpc(B, 'watch_later_poll', { ws: wsA }), /not a member/)
+    const again = await wcmd(A, wsA, uid(), c.video_id)
+    assert.notEqual(again.id, c.id, 'finished: a new tap is a new command')
+  })
+
+  await test('watch later commands older than 7 days expire and are never handed out', async () => {
+    await pg.exec("update public.watch_later_commands set created_at = now() - interval '8 days' where status in ('queued', 'accepted')")
+    assert.equal((await rpc<WCmd[]>(A, 'watch_later_poll', { ws: wsA })).length, 0)
+    const rows = await q<{ status: string; result: string }>("select status, result from public.watch_later_commands where created_at < now() - interval '7 days'")
+    assert.ok(rows.length >= 1)
+    assert.ok(rows.every((r) => r.status === 'expired' && /7 days/.test(r.result)))
+  })
+
+  await test('watch_later_publish: one snapshot per workspace, replaced each time; members read it, others not', async () => {
+    assert.equal(await rpc<number>(A, 'watch_later_publish', { ws: wsA, items: [{ videoId: 'a', title: 'One' }, { videoId: 'b', title: 'Two' }] }), 2)
+    assert.equal(await rpc<number>(A, 'watch_later_publish', { ws: wsA, items: [{ videoId: 'b', title: 'Two' }] }), 1)
+    const rows = await as(A, () => q<{ items: { title: string }[] }>('select items from public.watch_later_snapshots'))
+    assert.equal(rows.length, 1)
+    assert.deepEqual(rows[0].items.map((i) => i.title), ['Two'])
+    assert.equal((await as(B, () => q('select * from public.watch_later_snapshots'))).length, 0)
+    await assert.rejects(rpc(B, 'watch_later_publish', { ws: wsA, items: [] }), /not a member/)
+    await assert.rejects(rpc(A, 'watch_later_publish', { ws: wsA, items: { not: 'an array' } }), /must be an array/)
+  })
+
   console.log(`supabase-smoke: ${passed} passed`)
 } finally {
   await pg.close()

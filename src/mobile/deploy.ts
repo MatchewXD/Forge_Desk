@@ -34,7 +34,8 @@ export function contentSecurityPolicy(supabase: string, opts: { meta?: boolean; 
     ['default-src', "'self'"],
     ['script-src', "'self' 'wasm-unsafe-eval'"],
     ['style-src', "'self'"],
-    ['img-src', "'self' data: blob:"],
+    // Forge #361: Watch later thumbnails (YouTube's image host only; nothing else outside the app).
+    ['img-src', "'self' data: blob: https://i.ytimg.com"],
     ['font-src', "'self'"],
     ['connect-src', ["'self'", supabase, ...(opts.connect ?? [])].join(' ')],
     ['worker-src', "'self'"],

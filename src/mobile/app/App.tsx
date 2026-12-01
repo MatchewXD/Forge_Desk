@@ -1,7 +1,8 @@
 // The phone app's shell (Forge #305): connection + sign-in, then the board (Forge #306: Today, the
 // task tree, quick add, complete / reopen; Board.tsx) with the sync status chip in the header and a
 // Phone tab (sync facts, sign out), and (Forge #307) the item detail screen (fields, notes, timer) and
-// the running-timer bar above the tabs (Detail.tsx), and (Forge #360) the Time tab (Time.tsx).
+// the running-timer bar above the tabs (Detail.tsx), and (Forge #360) the Time tab (Time.tsx), and
+// (Forge #361) the Watch later tab (WatchLater.tsx).
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react'
 import { connectHost, type HostClient } from '../db/protocol.ts'
 import type { PhoneStatus, PhoneSyncResult } from '../db/host.ts'
@@ -13,15 +14,16 @@ import { QuickAdd, TodayScreen, TreeScreen, type BoardActions } from './Board.ts
 import { ItemDetailScreen, TimerBar } from './Detail.tsx'
 import { ReviewScreen } from './Review.tsx'
 import { TimeScreen } from './Time.tsx'
+import { WatchLaterScreen } from './WatchLater.tsx'
 import { reviewLink, type ReviewServer } from './review.ts'
 import { NativeLayer } from './Native.tsx'
 import { isNative, minimizeApp } from './native-bridge.ts'
 
 // Forge #358: Review comes first (the must-have on the phone) and is where a new install opens.
-// Forge #360: Time sits after Tasks.
-type Tab = 'review' | 'today' | 'tasks' | 'time' | 'phone'
-const TABS: readonly Tab[] = ['review', 'today', 'tasks', 'time', 'phone']
-const TAB_LABEL: Record<Tab, string> = { review: 'Review', today: 'Today', tasks: 'Tasks', time: 'Time', phone: 'Phone' }
+// Forge #360: Time sits after Tasks. Forge #361: Watch later ("Later") after Time.
+type Tab = 'review' | 'today' | 'tasks' | 'time' | 'later' | 'phone'
+const TABS: readonly Tab[] = ['review', 'today', 'tasks', 'time', 'later', 'phone']
+const TAB_LABEL: Record<Tab, string> = { review: 'Review', today: 'Today', tasks: 'Tasks', time: 'Time', later: 'Later', phone: 'Phone' }
 const TAB_KEY = 'forge:mobile:tab'
 
 type Phase =
@@ -236,6 +238,9 @@ export function App({ worker, onUpdateReady }: { worker: Worker; onUpdateReady: 
         {phase.kind === 'home' && status && tab === 'today' && <TodayScreen {...board} />}
         {phase.kind === 'home' && status && tab === 'tasks' && <TreeScreen {...board} onAddUnder={(parentId) => setAdding({ parentId })} />}
         {phase.kind === 'home' && status && tab === 'time' && <TimeScreen {...board} />}
+        {phase.kind === 'home' && status && tab === 'later' && session && (
+          <WatchLaterScreen server={session.client as unknown as ReviewServer} toast={(t) => showToast(t)} />
+        )}
         {phase.kind === 'home' && status && tab === 'phone' && <Home email={phase.email} status={status} onSignOut={signOut} />}
       </main>
       {phase.kind === 'home' && (
@@ -260,7 +265,7 @@ export function App({ worker, onUpdateReady }: { worker: Worker; onUpdateReady: 
               )}
             </div>
           )}
-          {!adding && openId === null && tab !== 'review' && tab !== 'time' && (
+          {!adding && openId === null && tab !== 'review' && tab !== 'time' && tab !== 'later' && (
             <button className="fab" onClick={() => setAdding({ parentId: null })} aria-label="Quick add">
               +
             </button>
