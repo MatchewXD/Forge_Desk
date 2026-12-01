@@ -1,6 +1,6 @@
 {
   "name": "forge-desk",
-  "version": "0.39.0",
+  "version": "0.40.0",
   "description": "Forge Desk — a personal desktop app for managing projects and tasks.",
   "private": true,
   "main": "./out/main/index.js",
@@ -35,7 +35,7 @@
     "queue:wait": "node scripts/queue.ts wait",
     "install:commands": "node scripts/install-commands.ts",
     "test:queue": "node scripts/queue-smoke.ts && node scripts/sync-mcp-smoke.ts --queue",
-    "test:review": "node scripts/review-smoke.ts && node scripts/merge-queue-smoke.ts && node scripts/worktrees-smoke.ts",
+    "test:review": "node scripts/review-smoke.ts && node scripts/merge-queue-smoke.ts && node scripts/review-remote-smoke.ts && node scripts/worktrees-smoke.ts",
     "test:update": "node scripts/update-smoke.ts",
     "test:automerge": "node scripts/automerge-smoke.ts",
     "test:launch": "node scripts/launch-smoke.ts",

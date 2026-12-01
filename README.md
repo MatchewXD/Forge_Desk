@@ -77,7 +77,7 @@ One big project can keep the single runner busy for hours while everything else 
 
 ### Phone alerts when work gets stuck (ntfy)
 
-Forge Desk can push a short alert to your Android phone when an auto-merge stops and waits for you, a task is set to blocked, or the work queue stops, dies or hits its blocked streak (optional: an evening summary). Setup, once:
+Forge Desk can push a short alert to your Android phone when an auto-merge (or a merge from the Review page or the phone) stops and waits for you, a task is set to blocked, or the work queue stops, dies or hits its blocked streak (optional: an evening summary, and "a task arrives in Review"). With the phone app's address filled in, tapping an alert about a task opens it on the phone's Review tab (see "Review and merge from the phone" below). Setup, once:
 
 1. Install **ntfy** from Google Play (free, no account).
 2. In Forge Desk open **Settings › Notifications** and press **Suggest a topic** (a long random name: anyone who knows it can read your alerts). In ntfy tap **+** and subscribe to exactly that topic on ntfy.sh.
@@ -163,6 +163,18 @@ Claude Code then runs `npm run supabase:link` and `npm run supabase:push` (which
 1. On your Android phone open the Vercel address in **Chrome**.
 2. Sign in with the email and password from step 2.
 3. Chrome menu (⋮) › **Add to Home screen › Install** (or **Install app**). Open Forge Desk from the home screen from now on. It works offline and syncs when it's open and online.
+
+### Review and merge from the phone (Forge #358)
+
+The phone app opens on **Review**: everything Claude Code handed back, the same list as the PC's Review page.
+
+- Each card shows the item (`#number`, title, project), the reviewer's verdict (**PASS** / **CONCERN**), the files changed (+/- lines) and where the merge stands (Ready to merge, Conflicts in …, Stopped: …).
+- Tap a card for the details: the reviewer's text, "Needs your attention", branch and commits, every changed file (tap one for its diff; big diffs are trimmed, the PC has the rest), the task's description and Claude Code's notes (latest first).
+- **Merge** / **Retry merge** (after a stopped merge) / **Send back** (type what needs changing; it becomes a note and the task goes back to the queue). The phone only sends the request: **Forge Desk on the PC does the merge**, through the very same merge queue and checks as the PC's Merge button, and reports back. The screen shows it live: *Queued → Merging on PC → Merged* (or *Failed: <reason>*). If the PC hasn't picked it up within a minute it says **"PC offline? Forge Desk must be running"**; the request waits up to 24 hours, then expires.
+- A double tap never merges twice: the server keeps one open merge per item, and the PC runs each request once.
+- Needs: sync set up (steps 1-5 above, signed in and first upload done) and Forge Desk running on the PC. The PC checks for new requests every 10 seconds and publishes the Review list whenever it changes. Repo paths never leave the PC (the phone sees the project's name).
+- **Server update (once):** the Review tab needs the `20261201000001_review_remote.sql` migration on Supabase; Claude Code applies it with `npm run supabase:push`.
+- **Alerts that open the item:** in Forge Desk **Settings › Notifications**, fill in **Phone app address** (your Vercel address, e.g. `https://forge-desk.vercel.app`). Tapping a phone alert about a task (a stopped merge, a blocked task, and, if you switch it on, "a task arrives in Review") then opens it on the phone's Review tab.
 
 ### What the hosting config does (`vercel.json`)
 

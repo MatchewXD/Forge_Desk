@@ -260,6 +260,85 @@ try {
     for (const t of ['work_types', 'ideas', 'idea_tags', 'up_next', 'countdowns', 'tasks', 'task_notes', 'task_completions', 'time_entries']) assert.ok(tables.has(t), t)
   })
 
+  // ---------- the phone's Review tab (Forge #358) ----------
+  const rpc = <T = Row>(user: string | null, fn: string, args: Record<string, unknown>): Promise<T> =>
+    as(user, async () => {
+      const names = Object.keys(args)
+      const params = names.map((n) => (typeof args[n] === 'object' && args[n] !== null ? JSON.stringify(args[n]) : args[n]))
+      return (await one<{ r: T }>(`select public.${fn}(${names.map((n, i) => `${n} => $${i + 1}`).join(', ')}) as r`, params)).r
+    })
+  type Cmd = { id: string; status: string; kind: string; task_uid: string; result: string | null; note: string | null }
+  const cmd = (user: string, ws: string, id: string, kind: string, note: string | null = null, task_ = task) =>
+    rpc<Cmd>(user, 'review_command', { ws, cmd_id: id, cmd_task: task_, cmd_kind: kind, cmd_note: note })
+
+  await test('review tables: RLS on, members read only, anon nothing, no direct writes', async () => {
+    for (const t of ['review_snapshots', 'review_commands']) {
+      assert.equal((await one<{ rls: boolean }>("select relrowsecurity as rls from pg_class where relname = $1 and relnamespace = 'public'::regnamespace", [t])).rls, true, t)
+      await assert.rejects(as(null, () => q(`select * from public.${t}`)), /permission denied/)
+    }
+    await assert.rejects(as(A, () => q(`insert into public.review_commands (id, workspace_id, task_uid, kind) values ('${uid()}', '${wsA}', '${task}', 'merge')`)), /permission denied/)
+    await assert.rejects(as(A, () => q("update public.review_snapshots set items = '[]'")), /permission denied/)
+    await assert.rejects(as(null, () => q(`select public.review_poll('${wsA}')`)), /permission denied/)
+    await assert.rejects(as(A, () => q(`select public.review_expire('${wsA}')`)), /permission denied/)
+  })
+
+  await test('review_command: a repeated id is one command; a second Merge tap returns the open merge; send back needs a note', async () => {
+    const id1 = uid()
+    const c1 = await cmd(A, wsA, id1, 'merge')
+    assert.deepEqual([c1.id, c1.status, c1.kind], [id1, 'queued', 'merge'])
+    assert.equal((await cmd(A, wsA, id1, 'merge')).id, id1, 'same tap sent again')
+    const c2 = await cmd(A, wsA, uid(), 'retry')
+    assert.equal(c2.id, id1, 'a second merge tap while one is open = the open one')
+    assert.equal((await q("select 1 from public.review_commands where kind in ('merge','retry')")).length, 1)
+    await assert.rejects(cmd(A, wsA, uid(), 'send_back', '   '), /say what needs changing/)
+    await assert.rejects(cmd(A, wsA, uid(), 'deploy'), /unknown command/)
+    await assert.rejects(cmd(B, wsA, uid(), 'merge'), /not a member/)
+    // B can't read A's command, nor reuse its id from B's workspace.
+    assert.equal((await as(B, () => q('select * from public.review_commands'))).length, 0)
+    await assert.rejects(cmd(B, wsB, id1, 'merge'), /another workspace/)
+  })
+
+  await test('review_poll: heartbeat; each queued command handed out once (queued -> accepted); update only while open', async () => {
+    const sb = uid()
+    await cmd(A, wsA, sb, 'send_back', 'Please rename the button')
+    const first = await rpc<Cmd[]>(A, 'review_poll', { ws: wsA, lim: 10 })
+    assert.deepEqual(first.map((c) => c.kind).sort(), ['merge', 'send_back'])
+    assert.ok(first.every((c) => c.status === 'accepted'))
+    assert.equal((await rpc<Cmd[]>(A, 'review_poll', { ws: wsA, lim: 10 })).length, 0, 'never handed out twice')
+    const snap = await as(A, () => one<{ pc_seen_at: string | null }>('select pc_seen_at from public.review_snapshots'))
+    assert.ok(snap.pc_seen_at, 'heartbeat recorded')
+    const merge = first.find((c) => c.kind === 'merge')!
+    assert.equal((await rpc<Cmd>(A, 'review_command_update', { ws: wsA, cmd_id: merge.id, cmd_status: 'running', cmd_result: 'Merging… (running npm test)' })).status, 'running')
+    assert.equal((await rpc<Cmd>(A, 'review_command_update', { ws: wsA, cmd_id: merge.id, cmd_status: 'done', cmd_result: 'Merged as abc1234' })).status, 'done')
+    const after = await rpc<Cmd>(A, 'review_command_update', { ws: wsA, cmd_id: merge.id, cmd_status: 'failed', cmd_result: 'late' })
+    assert.deepEqual([after.status, after.result], ['done', 'Merged as abc1234'], 'a finished command never changes')
+    await assert.rejects(rpc(A, 'review_command_update', { ws: wsA, cmd_id: merge.id, cmd_status: 'queued' }), /unknown status/)
+    await assert.rejects(rpc(B, 'review_poll', { ws: wsA }), /not a member/)
+    // Merge finished: a new Merge tap is a new command.
+    const again = await cmd(A, wsA, uid(), 'merge')
+    assert.notEqual(again.id, merge.id)
+    assert.equal(again.status, 'queued')
+  })
+
+  await test('commands older than 24 h expire (queued or taken) and are never handed out', async () => {
+    await pg.exec("update public.review_commands set created_at = now() - interval '25 hours' where status in ('queued', 'accepted', 'running')")
+    assert.equal((await rpc<Cmd[]>(A, 'review_poll', { ws: wsA })).length, 0)
+    const rows = await q<{ status: string; result: string }>("select status, result from public.review_commands where created_at < now() - interval '24 hours'")
+    assert.ok(rows.length >= 1)
+    assert.ok(rows.every((r) => r.status === 'expired' && /24 hours/.test(r.result)))
+  })
+
+  await test('review_publish: one snapshot per workspace, replaced each time; members read it, others not', async () => {
+    assert.equal(await rpc<number>(A, 'review_publish', { ws: wsA, items: [{ taskUid: task, title: 'T' }, { taskUid: uid(), title: 'U' }] }), 2)
+    assert.equal(await rpc<number>(A, 'review_publish', { ws: wsA, items: [{ taskUid: task, title: 'T2' }] }), 1)
+    const rows = await as(A, () => q<{ items: { title: string }[]; published_at: string }>('select items, published_at from public.review_snapshots'))
+    assert.equal(rows.length, 1)
+    assert.deepEqual(rows[0].items.map((i) => i.title), ['T2'])
+    assert.equal((await as(B, () => q('select * from public.review_snapshots'))).length, 0)
+    await assert.rejects(rpc(B, 'review_publish', { ws: wsA, items: [] }), /not a member/)
+    await assert.rejects(rpc(A, 'review_publish', { ws: wsA, items: { not: 'an array' } }), /must be an array/)
+  })
+
   console.log(`supabase-smoke: ${passed} passed`)
 } finally {
   await pg.close()

@@ -8,7 +8,7 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import type { DbLike } from '../db/db-like.ts'
-import { RpcSyncTransport, SyncEngine, type SyncTransport } from './engine.ts'
+import { RpcSyncTransport, SyncEngine, type RpcClient, type SyncTransport } from './engine.ts'
 import { getSyncState, listConflicts, outboxCount, setSyncEnabled } from './state.ts'
 import { SYNCED_TABLES } from './tables.ts'
 import { SupabaseError, SupabaseRest, type AuthSession } from './supabase-rest.ts'
@@ -39,6 +39,8 @@ export interface SyncBackend {
   restore(refreshToken: string): Promise<AuthSession>
   signOut(): Promise<void>
   transport(): SyncTransport
+  /** The signed-in RPC client itself (the phone's Review tab, Forge #358); missing on test fakes */
+  client?(): RpcClient
 }
 
 export type SyncBackendFactory = (config: SyncConfig, onSession: (s: AuthSession | null) => void) => SyncBackend
@@ -51,7 +53,8 @@ export function supabaseBackend(fetchFn?: ConstructorParameters<typeof SupabaseR
       signIn: (email, password) => client.signInWithPassword(email, password),
       restore: (token) => client.refresh(token),
       signOut: () => client.signOut(),
-      transport: () => new RpcSyncTransport(client)
+      transport: () => new RpcSyncTransport(client),
+      client: () => client
     }
   }
 }
@@ -97,6 +100,8 @@ export class SyncService {
   private lastRun: SyncRunSummary | null = null
   private lastAttemptAt: number | null = null
   private tokenWrite: Promise<void> = Promise.resolve()
+  /** The workspace id for the Review tab's RPCs (Forge #358), per connection */
+  private workspace: { for: string; id: string } | null = null
 
   constructor(opts: SyncServiceOptions) {
     this.o = { backend: supabaseBackend(), now: () => new Date(), holder: `app:${process.pid}`, ...opts }
@@ -344,6 +349,27 @@ export class SyncService {
     if (this.lastRun && (this.lastRun.status === 'error' || this.lastRun.status === 'blocked')) return since >= SYNC_RETRY_MS
     if (since >= SYNC_INTERVAL_MS) return true
     return outboxCount(this.o.db) > 0 && since >= SYNC_DEBOUNCE_MS
+  }
+
+  /**
+   * The signed-in RPC client + workspace for the phone's Review tab (Forge #358), or null when sync
+   * isn't set up, signed in and switched on. Throws when the server can't be reached.
+   */
+  async remote(): Promise<{ client: RpcClient; workspace: string } | null> {
+    if (!existsSync(this.configPath)) return null
+    const c = this.readConfig()
+    if (!c || !c.email || !c.firstUploadAt || !getSyncState(this.o.db).enabled) return null
+    if (!(await this.ensureSession(c))) return null
+    const b = this.backendOf(c)
+    if (!b.client) return null
+    const client = b.client()
+    const key = `${c.url}|${c.userId ?? c.email}`
+    if (this.workspace?.for !== key) {
+      const { data, error } = await client.rpc('ensure_workspace', {})
+      if (error || typeof data !== 'string') throw new Error(`ensure_workspace: ${error?.message ?? 'no workspace'}`)
+      this.workspace = { for: key, id: data }
+    }
+    return { client, workspace: this.workspace.id }
   }
 
   /**

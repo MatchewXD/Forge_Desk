@@ -35,6 +35,10 @@ export {
   type WorktreeCleanup
 } from './worktrees.ts'
 export { type MergeOptions, type ReviewServiceOptions } from './service.ts'
+// The phone's Review tab (Forge #358): one code path for the buttons, and the Supabase side on the PC.
+export { ReviewActions, type ReviewActionsOptions } from './actions.ts'
+export { ReviewRemote, REVIEW_REMOTE_STATE_KEY, REVIEW_REMOTE_REFRESH_MS, scrubPaths, type RemoteConnect, type ReviewRemoteOptions, type ReviewRemoteTick } from './remote.ts'
+export * from './remote-model.ts'
 // Auto-merge mode (Forge #207). policy.ts is renderer-safe; automerge.ts is Node-only.
 export * from './policy.ts'
 export {

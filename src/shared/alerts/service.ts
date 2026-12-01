@@ -33,6 +33,8 @@ import {
   plainStopReason,
   scrubAlertText,
   taskLabel,
+  alertClickUrl,
+  validatePhoneAppUrl,
   validateServer,
   validateTopic,
   type AlertConfig,
@@ -48,13 +50,13 @@ export const ALERTS_STATE_KEY = 'alerts.state'
 export const ALERTS_CREDENTIAL_TARGET = 'ForgeDesk/NtfyAlerts'
 
 /** Posts one message. Returns the HTTP status (0 = couldn't connect). Replaced by a fake in tests. */
-export type AlertSender = (req: { url: string; body: string; title: string; tags: string }) => Promise<{ status: number }>
+export type AlertSender = (req: { url: string; body: string; title: string; tags: string; click?: string }) => Promise<{ status: number }>
 
 /** The real sender: POST <server>/<topic> with a plain-text body (ntfy's publish API). */
 export const ntfySender: AlertSender = async (req) => {
   const res = await fetch(req.url, {
     method: 'POST',
-    headers: { 'Content-Type': 'text/plain; charset=utf-8', Title: req.title, Tags: req.tags },
+    headers: { 'Content-Type': 'text/plain; charset=utf-8', Title: req.title, Tags: req.tags, ...(req.click ? { Click: req.click } : {}) },
     body: req.body,
     signal: AbortSignal.timeout(15_000)
   })
@@ -64,6 +66,8 @@ export const ntfySender: AlertSender = async (req) => {
 interface AlertState {
   initialized: boolean
   knownBlocked: number[]
+  /** Items in Review at the last scan (Forge #358); missing = not tracked yet (the next scan just records) */
+  knownReview?: number[]
   lastAutoMergeEntryId: number
   /** Merge-queue entries already looked at once finished (Forge #325): the floor id + later ones */
   lastMergeQueueId?: number
@@ -167,6 +171,9 @@ export class AlertService {
     ] as const) {
       if (parseClock(v) === null) throw new Error(`The ${k} must be a time like 23:00`)
     }
+    next.phoneAppUrl = (next.phoneAppUrl ?? '').trim().replace(/\/+$/, '')
+    const bad = validatePhoneAppUrl(next.phoneAppUrl)
+    if (bad) throw new Error(bad)
     try {
       new Intl.DateTimeFormat('en-US', { timeZone: next.timeZone })
     } catch {
@@ -265,13 +272,14 @@ export class AlertService {
 
   // ---------- sending ----------
 
-  private async post(config: AlertConfig, body: string): Promise<AlertSendResult> {
+  private async post(config: AlertConfig, body: string, click: string | null = null): Promise<AlertSendResult> {
     try {
       const { status } = await this.o.sender({
         url: `${config.server.replace(/\/+$/, '')}/${encodeURIComponent(config.topic)}`,
         body,
         title: 'Forge Desk',
-        tags: 'warning'
+        tags: 'warning',
+        ...(click ? { click } : {})
       })
       if (status >= 200 && status < 300) return { ok: true }
       if (status === 429) return { ok: false, error: 'the ntfy server says too many messages; try again later' }
@@ -313,14 +321,17 @@ export class AlertService {
       const tasks = this.o.tasks
       const queued: AlertEvent[] = []
       const on = (kind: AlertKind): boolean => settings.enabled && settings.configured && settings.kinds[kind]
-      const add = (kind: AlertKind, text: string): void => {
+      const uidOf = (id: number): string | null =>
+        (this.o.db.prepare('SELECT uid FROM tasks WHERE id = ?').get(id) as { uid: string | null } | undefined)?.uid ?? null
+      const add = (kind: AlertKind, text: string, taskId?: number): void => {
         if (!on(kind)) return
-        const e: AlertEvent = { kind, text: cut(text, 160), at: now.toISOString() }
+        const e: AlertEvent = { kind, text: cut(text, 160), at: now.toISOString(), taskUid: taskId == null ? null : uidOf(taskId) }
         queued.push(e)
         s.pending.push(e)
       }
 
       const blocked = (this.o.db.prepare("SELECT id FROM tasks WHERE status = 'blocked' ORDER BY id").all() as { id: number }[]).map((r) => r.id)
+      const inReview = (this.o.db.prepare("SELECT id FROM tasks WHERE status = 'review' ORDER BY id").all() as { id: number }[]).map((r) => r.id)
       const log = this.o.autoMergeLog()
       const maxEntry = log.reduce((m, e) => Math.max(m, e.id), 0)
       const q = tasks.getQueueStatus(now)
@@ -333,6 +344,7 @@ export class AlertService {
           ...s,
           initialized: true,
           knownBlocked: blocked,
+          knownReview: inReview,
           lastAutoMergeEntryId: maxEntry,
           lastMergeQueueId: maxQueued,
           queueStoppedFor: q.status === 'stopped' ? q.startedAt : null,
@@ -354,7 +366,7 @@ export class AlertService {
         if (t && t.status !== 'review') continue // already dealt with
         const reasons = e.shortReasons?.length ? e.shortReasons.map(plainStopReason) : e.reasons.slice(0, 1).map((r) => cut(scrubAlertText(r), 60))
         const plain = [...new Set(reasons)].join(', ') || 'see the task'
-        add('waiting', `${taskLabel(e.taskId, t?.title ?? e.taskTitle)} waiting: ${plain}`)
+        add('waiting', `${taskLabel(e.taskId, t?.title ?? e.taskTitle)} waiting: ${plain}`, e.taskId)
       }
       s.lastAutoMergeEntryId = Math.max(s.lastAutoMergeEntryId, maxEntry)
 
@@ -367,7 +379,7 @@ export class AlertService {
         seen.add(e.id)
         if (e.source !== 'manual' || e.status !== 'stopped') continue
         const t = tasks.getTask(e.taskId)
-        add('waiting', `${taskLabel(e.taskId, t?.title ?? e.taskTitle)} merge stopped: ${cut(scrubAlertText(e.message ?? 'see the Review page'), 90)}`)
+        add('waiting', `${taskLabel(e.taskId, t?.title ?? e.taskTitle)} merge stopped: ${cut(scrubAlertText(e.message ?? 'see the Review page'), 90)}`, e.taskId)
       }
       s.seenMergeQueue = [...seen].sort((a, b) => a - b).slice(-100)
 
@@ -378,9 +390,20 @@ export class AlertService {
         const t = tasks.getTask(id)
         if (!t) continue
         const notes = tasks.listNotes(id)
-        add('blocked', `${taskLabel(id, t.title)} blocked: ${blockedReason(notes.at(-1)?.text)}`)
+        add('blocked', `${taskLabel(id, t.title)} blocked: ${blockedReason(notes.at(-1)?.text)}`, id)
       }
       s.knownBlocked = blocked
+
+      // 2b. Items that arrived in Review since the last scan (Forge #358; off by default).
+      if (s.knownReview) {
+        const knownR = new Set(s.knownReview)
+        for (const id of inReview) {
+          if (knownR.has(id)) continue
+          const t = tasks.getTask(id)
+          if (t) add('review', `${taskLabel(id, t.title)} is ready for review`, id)
+        }
+      }
+      s.knownReview = inReview
 
       // 3. The work queue stopped (time limit, blocked streak, Matt, …) or died: every lane (Forge #310;
       // the main lane keeps its old state fields, project lanes are keyed by project id).
@@ -481,7 +504,8 @@ export class AlertService {
       const events = claim.events
       const body = buildAlertMessage(events)
       const config = await this.loadConfig().catch(() => null)
-      const result: AlertSendResult = config ? await this.post(config, body) : { ok: false, error: 'No ntfy topic saved' }
+      const click = alertClickUrl(settings.phoneAppUrl ?? '', events)
+      const result: AlertSendResult = config ? await this.post(config, body, click) : { ok: false, error: 'No ntfy topic saved' }
       this.locked(() => {
         const s = this.state()
         if (result.ok) {

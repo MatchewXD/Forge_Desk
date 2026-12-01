@@ -60,6 +60,9 @@ export function PhoneAlertSettings(): React.JSX.Element {
     }, 'Test sent. It should show on your phone within a few seconds.')
 
   const s = data?.settings
+  // Forge #358: the phone app's address, so tapping an alert opens the task on the phone's Review tab.
+  const [appUrl, setAppUrl] = useState<string | null>(null)
+  const appUrlValue = appUrl ?? s?.phoneAppUrl ?? ''
   return (
     <section className="today-section settings-section">
       <h2 className="section-title">Notifications</h2>
@@ -177,6 +180,21 @@ export function PhoneAlertSettings(): React.JSX.Element {
             <input type="time" value={s.quietStart} disabled={!s.quietHours} onChange={(e) => e.target.value && change({ quietStart: e.target.value })} />{' '}
             to <input type="time" value={s.quietEnd} disabled={!s.quietHours} onChange={(e) => e.target.value && change({ quietEnd: e.target.value })} />{' '}
             <span className="muted small">({s.timeZone.replace('America/Los_Angeles', 'Pacific')}; alerts wait until it ends)</span>
+          </label>
+          <label className="settings-check">
+            Phone app address{' '}
+            <input
+              type="url"
+              placeholder="https://forge-desk.vercel.app"
+              value={appUrlValue}
+              disabled={!s.enabled}
+              onChange={(e) => setAppUrl(e.target.value)}
+              onBlur={() => {
+                if (appUrl !== null && appUrl.trim() !== s.phoneAppUrl) change({ phoneAppUrl: appUrl })
+                setAppUrl(null)
+              }}
+            />{' '}
+            <span className="muted small">(optional: tapping an alert about a task opens it on the phone’s Review tab)</span>
           </label>
           <p className="muted small">
             One alert per event; several within a minute arrive as one message.
