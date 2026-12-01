@@ -16,3 +16,8 @@ watch-secrets.json.tmp
 supabase/.temp/
 .env.local
 .worktrees/
+# Android release signing key (Forge #359): never in git (kept in %APPDATA%\ForgeDesk\android-signing)
+*.jks
+*.keystore
+*.p12
+android-signing/

@@ -13,6 +13,8 @@ import { QuickAdd, TodayScreen, TreeScreen, type BoardActions } from './Board.ts
 import { ItemDetailScreen, TimerBar } from './Detail.tsx'
 import { ReviewScreen } from './Review.tsx'
 import { reviewLink, type ReviewServer } from './review.ts'
+import { NativeLayer } from './Native.tsx'
+import { isNative, minimizeApp } from './native-bridge.ts'
 
 // Forge #358: Review comes first (the must-have on the phone) and is where a new install opens.
 type Tab = 'review' | 'today' | 'tasks' | 'phone'
@@ -78,6 +80,14 @@ export function App({ worker, onUpdateReady }: { worker: Worker; onUpdateReady: 
     } catch {
       /* ignore */
     }
+  }
+  // Forge #359: Android's back button closes what's open, then goes to Review, then leaves the app.
+  const goBack = () => {
+    if (openId !== null) setOpenId(null)
+    else if (adding) setAdding(null)
+    else if (tab === 'review' && reviewUid) openReview(null)
+    else if (tab !== 'review') chooseTab('review')
+    else minimizeApp()
   }
   const chooseTab = (t: Tab) => {
     setTab(t)
@@ -160,6 +170,18 @@ export function App({ worker, onUpdateReady }: { worker: Worker; onUpdateReady: 
         <div className="banner">
           A new version is ready. <button onClick={() => location.reload()}>Reload</button>
         </div>
+      )}
+      {phase.kind === 'home' && session && isNative() && (
+        <NativeLayer
+          server={session.client as unknown as ReviewServer}
+          onOpenReview={(uid) => {
+            setOpenId(null)
+            setAdding(null)
+            setTab('review')
+            openReview(uid || null)
+          }}
+          onBack={goBack}
+        />
       )}
       <main>
         {phase.kind === 'loading' && <p className="muted">Opening…</p>}

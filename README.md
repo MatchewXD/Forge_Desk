@@ -157,6 +157,7 @@ Claude Code then runs `npm run supabase:link` and `npm run supabase:push` (which
 ### 7. Supabase: tell it the app's address
 
 1. Back in Supabase: **Authentication › URL Configuration**. Set **Site URL** to the Vercel address from step 6 (e.g. `https://forge-desk.vercel.app`) and press **Save**.
+2. For the Android app (see "Android app" below): on the same page under **Redirect URLs** press **Add URL**, enter `forgedesk://app` and press **Save**. Sign-in in the app is email + password (+ your 2FA code) on the app's own screen, so it never leaves the app; this entry is only there so any Supabase email link (e.g. a password reset) may come back to the app instead of a website.
 
 ### 8. Phone
 
@@ -175,6 +176,51 @@ The phone app opens on **Review**: everything Claude Code handed back, the same 
 - Needs: sync set up (steps 1-5 above, signed in and first upload done) and Forge Desk running on the PC. The PC checks for new requests every 10 seconds and publishes the Review list whenever it changes. Repo paths never leave the PC (the phone sees the project's name).
 - **Server update (once):** the Review tab needs the `20261201000001_review_remote.sql` migration on Supabase; Claude Code applies it with `npm run supabase:push`.
 - **Alerts that open the item:** in Forge Desk **Settings › Notifications**, fill in **Phone app address** (your Vercel address, e.g. `https://forge-desk.vercel.app`). Tapping a phone alert about a task (a stopped merge, a blocked task, and, if you switch it on, "a task arrives in Review") then opens it on the phone's Review tab.
+
+### Android app (Forge #359)
+
+The same phone app, wrapped as a real Android app with [Capacitor](https://capacitorjs.com): full screen with no Chrome bar, its own icon, native notifications, installed from an APK file (no Play Store). It is the same code as the Vercel web app (`src/mobile`); the web app keeps working.
+
+#### Install on the phone (each new phone, once)
+
+1. On the phone open https://github.com/MatchewXD/Forge_Desk/releases and tap the newest **Forge Desk … (Android)** release, then the `Forge-Desk-<version>.apk` file. Chrome downloads it (if it warns "This type of file can harm your device", tap **Download anyway**).
+2. Tap the download (or open **Files › Downloads** and tap the .apk). The first time, Android says installing unknown apps isn't allowed: tap **Settings**, switch on **Allow from this source** for Chrome (or Files, whichever opened it), and go back.
+3. Tap **Install**. If Play Protect asks, tap **More details › Install anyway** (it doesn't know apps that aren't from the Play Store).
+4. Open **Forge Desk** from the home screen. Sign in with the email and password from step 2 of the setup above (and the 2FA code if you have one). The board downloads and the app opens on Review.
+5. When it asks to send notifications, tap **Allow**.
+6. If you used the Chrome install before: remove that one (long-press its icon › **Uninstall** / **Remove**) so you don't have two.
+7. Optional, so tapping an ntfy alert opens the app: in Forge Desk on the PC, **Settings › Notifications › Phone app address** = `forgedesk://app`.
+
+#### Updates
+
+When a newer APK is published, the app shows **"Forge Desk <version> is available · Download"** (it checks at start and every few hours). Tap **Download**, then open the file: Android installs it over the old one and keeps your sign-in and board. (This only works with APKs signed with the same key; see "The signing key" below.)
+
+#### Notifications: what works and the limits
+
+- **In the app:** while the app is open or was recently in the background, it looks at the PC's Review list every minute and shows a native notification for **"Ready for review: #N title"** and **"Merge stopped: #N title: reason"**, once each. Tapping one opens the item.
+- **While the app is closed:** Android stops apps in the background, so the app itself can't check. For alerts at any time, keep using **ntfy** (README › "Phone alerts when work gets stuck"): it is a real push that arrives within seconds even when Forge Desk is closed. Switch on "a task arrives in Review" there if you want that one too, and set **Phone app address** to `forgedesk://app` so tapping the alert opens the item in the app. (Real push straight into the app would need a Firebase project and server keys on the PC; ntfy gives the same result without them.)
+- Notifications are plain text (number, title, reason); no code or secrets.
+
+#### Building the APK (on this PC)
+
+Chosen: **build on this PC** rather than GitHub Actions, because the signing key and its password can then stay on the PC (a file outside the repo + Windows Credential Manager, like the Supabase password) and never go into GitHub secrets; and a build doesn't depend on pushing.
+
+One-time setup (about 15 minutes, ~5 GB):
+
+1. Install **Android Studio** from https://developer.android.com/studio (default options). Start it once and finish the **Setup Wizard** (Standard): it downloads the Android SDK into `%LOCALAPPDATA%\Android\Sdk`. Close it. (It brings its own Java; nothing else to install. `npm run android:apk -- status` shows what it found.)
+2. In `E:\Coding\Forge_Desk`: `npm run android:apk -- keystore`. This makes the release signing key once (see below).
+3. Back it up right away: `npm run android:apk -- backup <folder>` (a USB stick or a cloud-drive folder). It copies the key file there and prints its password once: save the password in your password manager as "Forge Desk Android keystore".
+
+Each release:
+
+1. `npm run android:apk` builds `dist\android\Forge-Desk-<version>.apk` (signed; the version is package.json's, the same as the PC app's). It uses `.env.local`'s Supabase URL + publishable key, so the app needs no setup on the phone.
+2. Publish it: GitHub › Forge_Desk › **Releases › Draft a new release**, tag `android-v<version>` (e.g. `android-v0.41.0`, "create new tag on publish"), title `Forge Desk <version> (Android)`, drag the .apk into the files, **Publish release**. Installed apps then offer the update. (The tag must start with `android-v` and the release must have the .apk attached; drafts and pre-releases are ignored.)
+
+#### The signing key (keep it safe)
+
+- **Where:** the key file is `%APPDATA%\ForgeDesk\android-signing\forge-desk-release.p12` (next to the Forge Desk database, outside the repo; `*.p12` / `*.jks` / `android-signing/` are git-ignored as well). Its password is only in **Windows Credential Manager** as `ForgeDesk/AndroidKeystorePassword`. Neither is ever in git, a log or a command line.
+- **Why it matters:** Android installs an update only if it is signed with the same key. **If the key or its password is lost, the next APK can't update the installed app**: you'd have to uninstall it (the board downloads again from the server; nothing synced is lost) and install the new one, and make a new key.
+- **Back up** both with `npm run android:apk -- backup <folder>` (key file + password for your password manager). **Restore** on a new PC: put the file back at the path above (or set `FORGE_ANDROID_KEYSTORE` to it) and run `npm run android:apk -- password`, then paste the password and press Enter (it goes into Credential Manager). `npm run android:apk -- keystore` never replaces an existing key.
 
 ### What the hosting config does (`vercel.json`)
 

@@ -194,7 +194,7 @@ export function PhoneAlertSettings(): React.JSX.Element {
                 setAppUrl(null)
               }}
             />{' '}
-            <span className="muted small">(optional: tapping an alert about a task opens it on the phone’s Review tab)</span>
+            <span className="muted small">(optional: tapping an alert about a task opens it on the phone’s Review tab; forgedesk://app opens the Android app)</span>
           </label>
           <p className="muted small">
             One alert per event; several within a minute arrive as one message.

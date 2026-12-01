@@ -51,12 +51,12 @@ function pwa(): Plugin {
  * Forge #308: a production build with VITE_SUPABASE_URL set (the Vercel build) gets a CSP <meta> tag
  * allowing only that Supabase project, on top of vercel.json's header (src/mobile/deploy.ts).
  */
-function csp(supabaseUrl: string | undefined): Plugin {
+function csp(supabaseUrl: string | undefined, android: boolean): Plugin {
   return {
     name: 'forge-desk-csp',
     apply: 'build',
     transformIndexHtml() {
-      const content = metaContentSecurityPolicy(supabaseUrl)
+      const content = metaContentSecurityPolicy(supabaseUrl, { android })
       if (!content) return []
       return [{ tag: 'meta', attrs: { 'http-equiv': 'Content-Security-Policy', content }, injectTo: 'head-prepend' }]
     }
@@ -78,7 +78,8 @@ export default defineConfig(({ mode }) => {
     publicDir: resolve('src/mobile/public'),
     envDir: resolve('.'),
     define: { __APP_VERSION__: JSON.stringify(pkg.version) },
-    plugins: [react(), pwa(), csp(env.VITE_SUPABASE_URL)],
+    // `--mode android` = the build inside the APK (Forge #359, scripts/android-apk.ts); same code.
+    plugins: [react(), pwa(), csp(env.VITE_SUPABASE_URL, mode === 'android')],
     // sqlite-wasm finds its .wasm file next to its module; pre-bundling would move it.
     optimizeDeps: { exclude: ['@sqlite.org/sqlite-wasm'] },
     worker: { format: 'es' },

@@ -1,11 +1,13 @@
 // Phone app entry (Forge #305): the database worker, the service worker (production builds only) and
-// the React shell.
+// the React shell. In the Android app (Forge #359) there is no service worker.
 import { createRoot } from 'react-dom/client'
 import { App } from './App.tsx'
+import { isNative } from './native-bridge.ts'
 import './styles.css'
 
 function registerServiceWorker(onUpdate: () => void): void {
-  if (!import.meta.env.PROD || !('serviceWorker' in navigator)) return
+  // The Android app (Forge #359) has its files inside the APK and updates by installing a new one.
+  if (!import.meta.env.PROD || isNative() || !('serviceWorker' in navigator)) return
   const hadController = !!navigator.serviceWorker.controller
   navigator.serviceWorker.addEventListener('controllerchange', () => {
     // The first install takes control silently; a later one is a new version.

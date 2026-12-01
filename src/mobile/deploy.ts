@@ -29,14 +29,14 @@ export function supabaseOrigin(url: string | undefined | null): string | null {
  * The phone app's CSP. `supabase` = the one server it may talk to (an origin, or SUPABASE_ANY).
  * `meta: true` leaves out what a <meta> CSP can't carry (frame-ancestors).
  */
-export function contentSecurityPolicy(supabase: string, opts: { meta?: boolean } = {}): string {
+export function contentSecurityPolicy(supabase: string, opts: { meta?: boolean; connect?: readonly string[] } = {}): string {
   const directives: [string, string][] = [
     ['default-src', "'self'"],
     ['script-src', "'self' 'wasm-unsafe-eval'"],
     ['style-src', "'self'"],
     ['img-src', "'self' data: blob:"],
     ['font-src', "'self'"],
-    ['connect-src', `'self' ${supabase}`],
+    ['connect-src', ["'self'", supabase, ...(opts.connect ?? [])].join(' ')],
     ['worker-src', "'self'"],
     ['manifest-src', "'self'"],
     ['object-src', "'none'"],
@@ -47,10 +47,16 @@ export function contentSecurityPolicy(supabase: string, opts: { meta?: boolean }
   return directives.map(([k, v]) => `${k} ${v}`).join('; ')
 }
 
+/**
+ * The Android app (Forge #359, `--mode android`) also asks GitHub's API for a newer APK
+ * (src/mobile/app/native.ts); the web app never does, so only that build allows it.
+ */
+export const ANDROID_EXTRA_CONNECT: readonly string[] = ['https://api.github.com']
+
 /** The <meta> CSP the build puts first in <head> (exactly one Supabase project), or null without a URL. */
-export function metaContentSecurityPolicy(supabaseUrl: string | undefined | null): string | null {
+export function metaContentSecurityPolicy(supabaseUrl: string | undefined | null, opts: { android?: boolean } = {}): string | null {
   const origin = supabaseOrigin(supabaseUrl)
-  return origin ? contentSecurityPolicy(origin, { meta: true }) : null
+  return origin ? contentSecurityPolicy(origin, { meta: true, connect: opts.android ? ANDROID_EXTRA_CONNECT : [] }) : null
 }
 
 export interface VercelHeader {
