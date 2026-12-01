@@ -217,7 +217,10 @@ export function blockedReason(note: string | null | undefined): string {
 
 const KIND_ORDER: Record<AlertKind, number> = { waiting: 0, review: 1, blocked: 2, queue: 3, summary: 4 }
 
-/** The phone app's address: '' (none) or an https URL without query / hash (http only for localhost). */
+/**
+ * The phone app's address: '' (none), an https URL without query / hash (http only for localhost), or
+ * (Forge #359) the Android app's own scheme, `forgedesk://app`, so tapping an alert opens the app.
+ */
 export function validatePhoneAppUrl(url: string): string | null {
   const t = url.trim()
   if (!t) return null
@@ -228,7 +231,8 @@ export function validatePhoneAppUrl(url: string): string | null {
     return 'The phone app address must be a URL like https://forge-desk.vercel.app'
   }
   const local = u.hostname === 'localhost' || u.hostname === '127.0.0.1'
-  if (u.protocol !== 'https:' && !(u.protocol === 'http:' && local)) return 'The phone app address must start with https://'
+  if (u.protocol === 'forgedesk:') return u.search || u.hash || u.username || u.password || !u.host ? 'Use exactly forgedesk://app for the Android app' : null
+  if (u.protocol !== 'https:' && !(u.protocol === 'http:' && local)) return 'The phone app address must start with https:// (or be forgedesk://app)'
   if (u.search || u.hash || u.username || u.password) return 'The phone app address must be a plain address like https://forge-desk.vercel.app'
   return null
 }

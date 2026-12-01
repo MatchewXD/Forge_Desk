@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">Forge Desk</string>
+    <string name="title_activity_main">Forge Desk</string>
+    <string name="package_name">net.togetherforge.forgedesk</string>
+    <string name="custom_url_scheme">net.togetherforge.forgedesk</string>
+</resources>

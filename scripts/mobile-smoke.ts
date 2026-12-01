@@ -50,6 +50,9 @@ import { ICONS, THEME, precacheList, serviceWorkerSource, webManifest } from '..
 import { IMMUTABLE, NO_CACHE, SPA_REWRITE, SUPABASE_ANY, contentSecurityPolicy, metaContentSecurityPolicy, supabaseOrigin, vercelConfig } from '../src/mobile/deploy.ts'
 import { SYNC_DEBOUNCE_MS, SYNC_INTERVAL_MS, SYNC_RETRY_MS } from '../src/shared/sync/model.ts'
 import { createFakeSupabase } from './supabase-pglite.ts'
+import { APK_TAG_PREFIX, deepLinkHash, latestApk, notificationId, reviewAlerts, versionCode, type GithubRelease } from '../src/mobile/app/native.ts'
+import { apkFileName, findJdk, findSdk, installSteps, keystorePath, keytoolArgs, localProperties, releaseTag } from './android-build.ts'
+import type { RemoteReviewItem } from '../src/shared/review/remote-model.ts'
 
 const MATT = '33333333-3333-4333-8333-333333333333'
 const OTHER = '44444444-4444-4444-8444-444444444444'
@@ -845,6 +848,75 @@ try {
     // index.html has no inline script or style the CSP would block.
     const html = readFileSync(resolve(import.meta.dirname, '../src/mobile/index.html'), 'utf8')
     assert.doesNotMatch(html, /<script(?![^>]*\bsrc=)[^>]*>|<style|\sstyle="|\son[a-z]+="/i)
+  })
+
+  await test('android app (Forge #359): deep links, review notifications, APK updates, the build helpers, its CSP', () => {
+    const uid = '0a1b2c3d-0000-4000-8000-000000000001'
+    assert.equal(deepLinkHash(`forgedesk://review/${uid}`), `#review/${uid}`)
+    assert.equal(deepLinkHash('forgedesk://review'), '#review')
+    assert.equal(deepLinkHash(`forgedesk://app/#review/${uid}`), `#review/${uid}`, 'the alert link with Phone app address forgedesk://app')
+    assert.equal(deepLinkHash(`https://forge-desk.vercel.app/#review/${uid}`), null, 'only our scheme')
+    assert.equal(deepLinkHash('forgedesk://somewhere/else'), null)
+    assert.equal(deepLinkHash('not a url'), null)
+
+    const item = (n: number, merge: RemoteReviewItem['merge'] = null): RemoteReviewItem =>
+      ({ taskUid: `00000000-0000-4000-8000-00000000000${n}`, number: n, title: `Item ${n}`, merge }) as RemoteReviewItem
+    const first = reviewAlerts([item(1)], null)
+    assert.deepEqual(first.show, [], 'the first look on a phone records what is there and shows nothing')
+    const next = reviewAlerts([item(1), item(2)], first.seen)
+    assert.deepEqual(next.show.map((a) => [a.title, a.body]), [['Ready for review', '#2 Item 2']], 'only the new item')
+    assert.deepEqual(reviewAlerts([item(1), item(2)], next.seen).show, [], 'never twice')
+    const stopped = { status: 'stopped', label: 'Stopped: conflict', reason: 'conflict in a.ts', at: '2026-12-01T00:00:00Z' } as RemoteReviewItem['merge']
+    const stop = reviewAlerts([item(1), item(2, stopped)], next.seen)
+    assert.deepEqual(stop.show.map((a) => [a.title, a.body, a.taskUid]), [['Merge stopped', '#2 Item 2: conflict in a.ts', item(2).taskUid]])
+    const again = reviewAlerts([item(1), item(2, { ...stopped!, at: '2026-12-01T01:00:00Z' })], stop.seen)
+    assert.equal(again.show.length, 1, 'a later stop (Retry merge failed again) alerts again')
+    const gone = reviewAlerts([item(1)], again.seen)
+    assert.equal(reviewAlerts([item(1), item(2)], gone.seen).show.length, 1, 'an item back in Review after a send-back alerts again')
+    assert.ok(notificationId('review:x') > 0 && notificationId('review:x') <= 0x7fffffff && notificationId('review:x') === notificationId('review:x'))
+    assert.notEqual(notificationId('review:x'), notificationId('review:y'))
+
+    const rel = (v: string, extra: Partial<GithubRelease> = {}): GithubRelease => ({
+      tag_name: `${APK_TAG_PREFIX}${v}`,
+      html_url: `https://github.com/x/releases/${v}`,
+      assets: [{ name: `Forge-Desk-${v}.apk`, browser_download_url: `https://github.com/x/${v}.apk` }],
+      ...extra
+    })
+    const releases = [rel('0.41.0'), rel('0.43.0', { prerelease: true }), rel('0.42.0'), rel('0.44.0', { assets: [] }), { tag_name: 'v9.0.0', html_url: 'x', assets: [] }, rel('0.45.0', { draft: true })]
+    assert.deepEqual(latestApk(releases, '0.40.0'), { version: '0.42.0', url: 'https://github.com/x/0.42.0.apk', page: 'https://github.com/x/releases/0.42.0' })
+    assert.equal(latestApk(releases, '0.42.0'), null, 'nothing newer')
+    assert.equal(latestApk([], '0.40.0'), null)
+    assert.equal(latestApk([rel('0.41.0', { assets: [{ name: 'a.apk', browser_download_url: 'http://insecure/a.apk' }] })], '0.40.0'), null, 'https downloads only')
+    assert.deepEqual([versionCode('0.40.0'), versionCode('1.2.3'), versionCode('x')], [40_000, 1_002_003, null])
+    const gradle = readFileSync(resolve(import.meta.dirname, '../android/app/build.gradle'), 'utf8')
+    assert.match(gradle, /semver\[0\]\.toInteger\(\) \* 1000000 \+ semver\[1\]\.toInteger\(\) \* 1000 \+ semver\[2\]\.toInteger\(\)/, 'build.gradle computes the same versionCode')
+    assert.doesNotMatch(gradle, /storePassword\s+['"]/, 'no password in build.gradle')
+
+    // Build helpers: where the tools and the key are, without touching the real PC.
+    const has = (paths: string[]) => (p: string) => paths.includes(p)
+    const studio = join('C:/PF', 'Android', 'Android Studio', 'jbr')
+    assert.equal(findJdk({ ProgramFiles: 'C:/PF' }, has([join(studio, 'bin', 'java.exe'), join(studio, 'bin', 'keytool.exe')])), studio, 'the JDK inside Android Studio')
+    assert.equal(findJdk({ JAVA_HOME: 'C:/jdk', ProgramFiles: 'C:/PF' }, has([join('C:/jdk', 'bin', 'java.exe')])), null, 'a JDK needs keytool too')
+    assert.equal(findSdk({ LOCALAPPDATA: 'C:/L' }, has([join('C:/L', 'Android', 'Sdk', 'platforms')])), join('C:/L', 'Android', 'Sdk'))
+    assert.equal(findSdk({ ANDROID_HOME: 'D:/sdk' }, has([])), null)
+    assert.deepEqual(installSteps({ jdk: false, sdk: false }), [])
+    assert.match(installSteps({ jdk: true, sdk: true }).join('\n'), /Android Studio/)
+    assert.equal(keystorePath({ APPDATA: 'C:/AD' }), join('C:/AD', 'ForgeDesk', 'android-signing', 'forge-desk-release.p12'), 'outside the repo')
+    assert.equal(keystorePath({ FORGE_ANDROID_KEYSTORE: 'X:/k.p12', APPDATA: 'C:/AD' }), 'X:/k.p12')
+    const kt = keytoolArgs('k.p12', 'PW_VAR')
+    assert.deepEqual([kt[kt.indexOf('-storepass:env') + 1], kt[kt.indexOf('-keypass:env') + 1]], ['PW_VAR', 'PW_VAR'], 'the password only through the environment')
+    assert.equal(localProperties('C:\\Users\\m\\Sdk'), 'sdk.dir=C\\:\\\\Users\\\\m\\\\Sdk\n')
+    assert.deepEqual([apkFileName('0.41.0'), releaseTag('0.41.0')], ['Forge-Desk-0.41.0.apk', 'android-v0.41.0'])
+    const ignore = readFileSync(resolve(import.meta.dirname, '../.gitignore'), 'utf8')
+    for (const pat of ['*.jks', '*.keystore', '*.p12', 'android-signing/']) assert.ok(ignore.split(/\r?\n/).includes(pat), `.gitignore has ${pat}`)
+
+    // The APK's build (--mode android) may also ask GitHub for releases; the web build may not.
+    const directives = (csp: string) => Object.fromEntries(csp.split(';').map((d) => d.trim().split(/\s+/)).map(([k, ...v]) => [k, v]))
+    assert.deepEqual(directives(metaContentSecurityPolicy('https://abcdefgh.supabase.co', { android: true })!)['connect-src'], ["'self'", 'https://abcdefgh.supabase.co', 'https://api.github.com'])
+    assert.deepEqual(directives(metaContentSecurityPolicy('https://abcdefgh.supabase.co')!)['connect-src'], ["'self'", 'https://abcdefgh.supabase.co'])
+    const manifest = readFileSync(resolve(import.meta.dirname, '../android/app/src/main/AndroidManifest.xml'), 'utf8')
+    assert.match(manifest, /android:scheme="forgedesk"/)
+    assert.match(manifest, /android:allowBackup="false"/, 'the session is never in an Android cloud backup')
   })
 
   console.log(`mobile-smoke: ${passed} passed`)

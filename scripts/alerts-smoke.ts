@@ -26,6 +26,7 @@ import {
   validateServer,
   validateTopic,
   alertClickUrl,
+  validatePhoneAppUrl,
   type AlertSender
 } from '../src/shared/alerts/index.ts'
 
@@ -385,6 +386,11 @@ try {
     ]),
     'https://a.example/#review'
   )
+  // Forge #359: the Android app's own scheme opens the app instead of the web app.
+  assert.equal(validatePhoneAppUrl('forgedesk://app'), null)
+  assert.ok(validatePhoneAppUrl('forgedesk://app/?x=1'), 'no query on the app link')
+  assert.ok(validatePhoneAppUrl('ftp://a.example'), 'other schemes refused')
+  assert.equal(alertClickUrl('forgedesk://app', [{ kind: 'waiting', text: 'x', at: '', taskUid: uid2 }]), `forgedesk://app/#review/${uid2}`)
   alerts.saveSettings({ kinds: { ...alerts.settings().kinds, review: false }, phoneAppUrl: '' })
 
   // ---------- two processes (the app and the queue runner) on one DB: still one alert ----------
