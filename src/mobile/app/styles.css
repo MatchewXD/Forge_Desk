@@ -861,3 +861,37 @@ section h3.today {
 .dl.meta {
   color: var(--muted);
 }
+
+/* Time tab (Forge #360) */
+.totals {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+}
+.total {
+  font-size: 26px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.recent {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.recent button {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.picker {
+  max-height: 55vh;
+  overflow-y: auto;
+}
+.pick {
+  width: 100%;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 10px 12px;
+}

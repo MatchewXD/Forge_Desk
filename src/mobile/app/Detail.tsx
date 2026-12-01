@@ -12,7 +12,7 @@ import { dueLabel, itemNumber, percent } from './board.ts'
 import type { BoardActions } from './Board.tsx'
 
 /** Start the timer on an item; a running day-job timer is only replaced after asking (Forge #198). */
-async function startTimer(host: HostClient, id: number): Promise<RunningTimer | null> {
+export async function startTimer(host: HostClient, id: number): Promise<RunningTimer | null> {
   try {
     return await host.call<RunningTimer>('startTimer', id, false)
   } catch (err) {

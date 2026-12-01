@@ -13,6 +13,7 @@ import { SYNC_SCHEMA_VERSION } from '../../shared/sync/tables.ts'
 import type { DbLike } from '../../shared/db/db-like.ts'
 import { TaskRepository } from '../../shared/db/repository.ts'
 import { TimeRepository } from '../../shared/db/time.ts'
+import { toLocalDateString } from '../../shared/db/dates.ts'
 import {
   TIMER_LEVELS,
   type Completion,
@@ -80,6 +81,27 @@ export interface ReviewTaskLocal {
   notes: Note[]
 }
 
+/** The phone's Time tab (Forge #360): today's and this week's totals, the running timer, this week's entries. */
+export interface PhoneTimeView {
+  /** Local dates (YYYY-MM-DD); the week starts on Monday, like the PC's reports */
+  today: string
+  weekStart: string
+  /** Totals up to `at` (a running timer counts up to then) */
+  todaySeconds: number
+  weekSeconds: number
+  /** ISO instant the totals were computed at (the page adds the running timer's time since) */
+  at: string
+  running: RunningTimer | null
+  /** This week's entries, newest first */
+  entries: TimeEntryWithPath[]
+}
+
+/** What the Time tab may change on an entry (Forge #360): its start and end, nothing else. */
+export interface EntryTimes {
+  startedAt?: string
+  endedAt?: string
+}
+
 /** What the phone's detail screen may change (Forge #307); anything else in a patch is refused. */
 export interface ItemPatch {
   title?: string
@@ -108,6 +130,8 @@ export const HOST_METHODS = [
   'timer',
   'startTimer',
   'stopTimer',
+  'timeView',
+  'editEntry',
   'reviewTask'
 ] as const
 export type HostMethod = (typeof HOST_METHODS)[number]
@@ -308,6 +332,38 @@ export class DbHost {
   /** Stop the running timer; returns the finished entry (null if none ran). */
   stopTimer(): TimeEntryWithPath | null {
     return this.time.stopTimer(this.now())
+  }
+
+  // ---------- Time tab (Forge #360): the shared TimeRepository ----------
+
+  /** Today's and this week's totals (Monday through `today`), the running timer and this week's entries. */
+  timeView(today: string = toLocalDateString(this.now())): PhoneTimeView {
+    const now = this.now()
+    const week = this.time.getWeekTime(today, now)
+    return {
+      today,
+      weekStart: week.weekStart,
+      todaySeconds: week.todaySeconds,
+      weekSeconds: week.totalSeconds,
+      at: now.toISOString(),
+      running: this.time.getRunning(now),
+      entries: this.time.listEntries({ from: week.weekStart, to: today }, now)
+    }
+  }
+
+  /**
+   * Fix an entry's start and/or end (ISO instants). Only those two fields; the shared rules apply
+   * (start before end, not in the future, the running timer has no end to set).
+   */
+  editEntry(id: number, times: EntryTimes): TimeEntryWithPath {
+    const patch: EntryTimes = {}
+    for (const [k, v] of Object.entries(times ?? {})) {
+      if (v === undefined) continue
+      if (k !== 'startedAt' && k !== 'endedAt') throw new Error(`The phone can't change ${k}`)
+      patch[k] = v
+    }
+    if (patch.startedAt === undefined && patch.endedAt === undefined) throw new Error('Nothing to change')
+    return this.time.updateEntry(id, patch, this.now())
   }
 
   // ---------- Review tab (Forge #358) ----------

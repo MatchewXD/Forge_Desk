@@ -177,6 +177,10 @@ The phone app opens on **Review**: everything Claude Code handed back, the same 
 - **Server update (once):** the Review tab needs the `20261201000001_review_remote.sql` migration on Supabase; Claude Code applies it with `npm run supabase:push`.
 - **Alerts that open the item:** in Forge Desk **Settings › Notifications**, fill in **Phone app address** (your Vercel address, e.g. `https://forge-desk.vercel.app`). Tapping a phone alert about a task (a stopped merge, a blocked task, and, if you switch it on, "a task arrives in Review") then opens it on the phone's Review tab.
 
+### Time on the phone (Forge #360)
+
+The **Time** tab shows today's and this week's tracked time (Monday to today, ticking while a timer runs), the running timer with **Stop**, **Start timer on…** (search any open item) plus one-tap restarts of the items you timed last, and this week's entries by day. Tap an entry to fix its **start** and **end** (a running timer only has a start, e.g. to backdate it). It all works offline and syncs with the PC like the rest of the board; nothing new is needed on Supabase.
+
 ### Android app (Forge #359)
 
 The same phone app, wrapped as a real Android app with [Capacitor](https://capacitorjs.com): full screen with no Chrome bar, its own icon, native notifications, installed from an APK file (no Play Store). It is the same code as the Vercel web app (`src/mobile`); the web app keeps working.
