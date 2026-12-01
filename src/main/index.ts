@@ -121,6 +121,8 @@ import {
   AutoMergePipeline,
   MergeQueue,
   AutoMergeStore,
+  ReviewActions,
+  ReviewRemote,
   ReviewService,
   applyPendingRestore,
   requestRestore,
@@ -196,6 +198,10 @@ let alerts: AlertService
 let youtubePlaylist: YoutubePlaylistService
 /** The merge queue (Forge #325): Review-page merges run in the background, one at a time per repo. */
 let mergeQueue: MergeQueue
+/** The Review buttons as one code path (Forge #358): the Review page and the phone's commands. */
+let reviewActions: ReviewActions
+/** The phone's Review tab (Forge #358): publishes Review items, runs the phone's Merge / Send back. */
+let reviewRemote: ReviewRemote
 /** Settings › Sync (Forge #303): the phone-sync connection; refresh token in Credential Manager only. */
 let sync: SyncService
 let updates: UpdateService
@@ -532,6 +538,17 @@ function scheduleSync(): void {
   }
   setTimeout(() => void tick(), 10_000)
   setInterval(() => void tick(), 5_000)
+}
+
+// ---- The phone's Review tab (Forge #358): every 10 s take the phone's commands, report merges, publish ----
+function scheduleReviewRemote(): void {
+  const tick = async (): Promise<void> => {
+    const r = await reviewRemote.tick()
+    // A phone command wrote to the board from this connection (no data_version bump): refresh the window.
+    if (r.claimed > 0) mainWindow?.webContents.send(CHANNELS.dbChanged)
+  }
+  setTimeout(() => void tick().catch(() => undefined), 15_000)
+  setInterval(() => void tick().catch(() => undefined), 10_000)
 }
 
 // ---- Phone alerts (Forge #315): scan the board and send what's new every 30 s ----
@@ -1033,12 +1050,8 @@ function registerIpc(dbPath: string): void {
   // Forge #325: Merge only queues it and returns; the queue runs merges in the background.
   // Forge #339: a merge that stops at once (a conflict) has already finished by the time the pump
   // returns; answer with the entry's current state, not the "queued" one from before the pump.
-  handle(CHANNELS.reviewMerge, async (id: number, tip: string) => {
-    const entry = mergeQueue.enqueue(id, tip)
-    pumpMergeQueue()
-    await new Promise((r) => setImmediate(r))
-    return mergeQueue.get(entry.id) ?? entry
-  })
+  // Forge #358: the same ReviewActions run the phone's Merge / Send back commands (ReviewRemote).
+  handle(CHANNELS.reviewMerge, (id: number, tip: string) => reviewActions.merge(id, tip))
   handle(CHANNELS.mergeQueueGet, () => mergeQueue.view())
   handle(CHANNELS.mergeQueueCancel, (entryId: number) => mergeQueue.cancel(entryId))
   handle(CHANNELS.mergeQueueDismiss, (entryId: number) => mergeQueue.dismiss(entryId))
@@ -1104,7 +1117,7 @@ function registerIpc(dbPath: string): void {
   handle(CHANNELS.reviewRequestConflictFix, (id: number, conflicts: string[]) =>
     changed(review.requestConflictFix(id, conflicts))
   )
-  handle(CHANNELS.reviewSendBack, (id: number, note: string) => changed(review.sendBack(id, note)))
+  handle(CHANNELS.reviewSendBack, (id: number, note: string) => changed(reviewActions.sendBack(id, note)))
   handle(CHANNELS.reviewMarkDone, (id: number) => changed(review.markDone(id)))
   // The link only travels renderer -> main; it is never sent back or logged.
   handle(CHANNELS.setWatchPatreon, (channelId: string, url: string) => watch.setPatreonFeed(channelId, url))
@@ -1549,6 +1562,8 @@ app.whenReady().then(() => {
     dir: dirname(dbPath === ':memory:' ? defaultThumbBase() : dbPath),
     store: new WindowsCredentialStore(SYNC_REFRESH_TOKEN_TARGET, 'Forge Desk sync sign-in (Supabase refresh token)')
   })
+  reviewActions = new ReviewActions({ review, queue: mergeQueue, pump: pumpMergeQueue })
+  reviewRemote = new ReviewRemote({ db, tasks: repo, review, queue: mergeQueue, actions: reviewActions, connect: () => sync.remote() })
   // Only the installed app offers a rebuild; a dev run is the checkout itself.
   updates = new UpdateService({
     installedVersion: app.getVersion(),
@@ -1654,6 +1669,7 @@ app.whenReady().then(() => {
     schedulePhoneAlerts()
     scheduleMergeQueue()
     scheduleSync()
+    scheduleReviewRemote()
   }
 
   app.on('activate', () => {

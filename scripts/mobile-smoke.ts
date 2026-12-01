@@ -18,7 +18,9 @@ import { migrate } from '../src/shared/db/schema.ts'
 import { RpcSyncTransport, SyncEngine, outboxCount, setSyncEnabled } from '../src/shared/sync/index.ts'
 import { installSyncTriggers } from '../src/shared/sync/triggers.ts'
 import { wrapWasmDb, WASM_PRAGMAS, type WasmDb } from '../src/mobile/db/wasm-db.ts'
-import { DbHost, HOST_METHODS, PHONE_USER_KEY, hostMethods, type ItemDetail, type PhoneStatus, type PhoneSyncResult } from '../src/mobile/db/host.ts'
+import { DbHost, HOST_METHODS, PHONE_USER_KEY, hostMethods, type ItemDetail, type PhoneStatus, type PhoneSyncResult, type ReviewTaskLocal } from '../src/mobile/db/host.ts'
+import { ago, changeLabel, filesSummary, loadReview, pcStatus, recentResults, reviewLink, sendCommand, shownCommand, workspaceId, type ReviewServer } from '../src/mobile/app/review.ts'
+import { commandView, diffLines, latestReviewerVerdict, newCommandId, phoneDiffs, reviewButtons, splitDiff } from '../src/shared/review/remote-model.ts'
 import type { Note, RunningTimer, Task, TaskNode, TimeEntryWithPath, TodayView } from '../src/shared/db/model.ts'
 import { TimeRepository } from '../src/shared/db/time.ts'
 import { DAY_JOB_SETTINGS_KEY } from '../src/shared/db/day-job.ts'
@@ -288,7 +290,7 @@ try {
   await test('board: Today, the tree and quick add through the worker bridge (the shared rules, offline)', async () => {
     assert.deepEqual(
       [...HOST_METHODS].sort(),
-      ['addNote', 'complete', 'detail', 'open', 'quickAdd', 'reopen', 'signedIn', 'startTimer', 'status', 'stopTimer', 'sync', 'timer', 'today', 'tree', 'update', 'wipe']
+      ['addNote', 'complete', 'detail', 'open', 'quickAdd', 'reopen', 'reviewTask', 'signedIn', 'startTimer', 'status', 'stopTimer', 'sync', 'timer', 'today', 'tree', 'update', 'wipe']
     )
     clients.get(MATT)!.offline = true
     const before = (await page.call<PhoneStatus>('status')).pending
@@ -553,6 +555,105 @@ try {
     assert.equal(elapsedSeconds('2026-11-28T10:00:00.000Z', Date.parse('2026-11-28T09:00:00.000Z')), 0, 'a clock behind never shows negative')
     assert.deepEqual([noteAuthor({ author: 'me' }), noteAuthor({ author: 'claude-code' }), noteAuthor({ author: 'claude' })], ['You', 'Claude Code', 'Claude'])
     assert.equal(isDayJobRefusal('Something else'), false)
+  })
+
+  await test('review tab: the PC’s snapshot read, Merge / Send back sent once per tap, the result seen live; local description + notes', async () => {
+    clients.get(MATT)!.offline = false
+    const phoneServer = clients.get(MATT)! as ReviewServer
+    const pcClient = server.client(MATT)
+    const shell = pcDb.prepare("SELECT id, uid FROM tasks WHERE title = 'Mobile shell'").get() as { id: number; uid: string }
+    pcTasks.updateTask(shell.id, { description: 'Build the shell' })
+    pcTasks.addNote(shell.id, '## Done: Mobile shell\n**Branch:** `claude/task-1-shell`')
+    await pcSync()
+    await phoneSync()
+    const ws = await workspaceId(phoneServer)
+    // Before the PC ever connected.
+    assert.deepEqual((await loadReview(phoneServer)).items, [])
+    assert.equal(pcStatus(null, Date.now()).online, false)
+    const item = {
+      taskUid: shell.uid, number: shell.id, title: 'Mobile shell', project: 'Forge Desk', path: ['Phone app'], branch: 'claude/task-1-shell', baseBranch: 'main', tip: 'abc1234',
+      ahead: 1, behind: 0, files: [{ status: 'M', path: 'a.ts', added: 2, removed: 1 }], diffs: [{ path: 'a.ts', text: '@@ -1 +1,2 @@\n-old\n+new\n+more', trimmed: false }],
+      diffTrimmed: false, verdict: { verdict: 'PASS', summary: 'Fine', text: 'ok', at: '2026-11-30T00:00:00Z' }, mergeState: { kind: 'ready', text: 'Ready to merge' }, merge: null,
+      attention: [], error: null, sortAt: '2026-11-30T00:00:00Z'
+    }
+    assert.equal((await pcClient.rpc('review_publish', { ws, items: [item] })).error, null)
+    let st = await loadReview(phoneServer)
+    assert.deepEqual(st.items.map((i) => [i.number, i.title, i.files[0].added]), [[shell.id, 'Mobile shell', 2]])
+    assert.equal(pcStatus(st.pcSeenAt, Date.now()).online, true)
+    assert.match(pcStatus(st.pcSeenAt, Date.now() + 5 * 60_000).label, /PC offline\? Last seen 5 min ago\. Forge Desk must be running/)
+    assert.deepEqual(reviewButtons(st.items[0], null), { merge: true, retry: false, sendBack: true })
+    // Merge: one id per tap; sending it again (a retry after a dropped connection) is the same command.
+    const id = newCommandId()
+    assert.match(id, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/)
+    const c1 = await sendCommand(phoneServer, ws, { id, kind: 'merge', taskUid: shell.uid })
+    const c2 = await sendCommand(phoneServer, ws, { id, kind: 'merge', taskUid: shell.uid })
+    const c3 = await sendCommand(phoneServer, ws, { kind: 'merge', taskUid: shell.uid })
+    assert.deepEqual([c1.id, c2.id, c3.id], [id, id, id], 'a double tap is one merge')
+    await assert.rejects(sendCommand(phoneServer, ws, { kind: 'send_back', taskUid: shell.uid, note: ' ' }), /Say what needs changing/)
+    st = await loadReview(phoneServer)
+    const mine = shownCommand(st.commands, shell.uid, Date.now())!
+    assert.equal(mine.id, id)
+    assert.deepEqual(reviewButtons(st.items[0], mine), { merge: false, retry: false, sendBack: false }, 'no second merge while one is on its way')
+    const t0 = Date.parse(mine.created_at)
+    assert.deepEqual(commandView(mine, t0 + 5_000), { label: 'Queued: waiting for the PC', tone: 'wait', final: false, offline: false })
+    const late = commandView(mine, t0 + 61_000)
+    assert.equal(late.offline, true)
+    assert.match(late.label, /PC offline\? Forge Desk must be running/)
+    // The PC takes it, merges, reports back: Queued → Merging on PC → Merged.
+    assert.equal(((await pcClient.rpc('review_poll', { ws })).data as unknown[]).length, 1)
+    await pcClient.rpc('review_command_update', { ws, cmd_id: id, cmd_status: 'running', cmd_result: 'Merging… (running npm test)' })
+    assert.equal(commandView(shownCommand((await loadReview(phoneServer)).commands, shell.uid, Date.now())!, Date.now()).label, 'Merging on PC: (running npm test)')
+    await pcClient.rpc('review_command_update', { ws, cmd_id: id, cmd_status: 'done', cmd_result: 'Merged as abc1234, version 0.40.0' })
+    await pcClient.rpc('review_publish', { ws, items: [] })
+    st = await loadReview(phoneServer)
+    const done = commandView(shownCommand(st.commands, shell.uid, Date.now())!, Date.now())
+    assert.deepEqual([done.label, done.tone, done.final], ['Merged as abc1234, version 0.40.0', 'ok', true])
+    assert.deepEqual(recentResults(st, Date.now()).map((c) => c.id), [id], 'the merged item shows under "Recently done"')
+    // A failed one shows the reason.
+    assert.equal(commandView({ kind: 'merge', status: 'failed', result: 'Stopped: conflict in CLAUDE.md', created_at: new Date().toISOString() }, Date.now()).label, 'Failed: Stopped: conflict in CLAUDE.md')
+    // Retry merge only for a stopped merge.
+    const stopped = { ...item, merge: { status: 'stopped' as const, label: 'Stopped: conflict in a.ts', reason: 'conflict in a.ts', at: '' } }
+    assert.deepEqual(reviewButtons(stopped, null), { merge: false, retry: true, sendBack: true })
+    // The description and the notes come from the phone's own synced copy, newest first.
+    const local = await page.call<ReviewTaskLocal | null>('reviewTask', shell.uid)
+    assert.equal(local!.id, shell.id)
+    assert.equal(local!.description, 'Build the shell')
+    assert.match(local!.notes[0].text, /^## Done: Mobile shell/)
+    assert.equal(local!.notes.at(-1)!.text, 'Written on the PC')
+    assert.equal(await page.call('reviewTask', '00000000-0000-4000-8000-00000000dead'), null)
+  })
+
+  await test('review helpers: diff splitting, +/- counts, trimming, diff lines, labels, links', () => {
+    const diff = [
+      'diff --git a/src/a.ts b/src/a.ts', 'index 1..2 100644', '--- a/src/a.ts', '+++ b/src/a.ts', '@@ -1,2 +1,2 @@', ' keep', '-old', '+new',
+      'diff --git a/img.png b/img.png', 'new file mode 100644', 'Binary files /dev/null and b/img.png differ',
+      'diff --git a/old.ts b/new.ts', 'similarity index 90%', 'rename from old.ts', 'rename to new.ts', '@@ -1 +1 @@', '-x', '+y', ''
+    ].join('\n')
+    assert.deepEqual(splitDiff(diff).map((f) => f.path), ['src/a.ts', 'img.png', 'new.ts'])
+    const p = phoneDiffs(diff)
+    assert.deepEqual(p.counts.get('src/a.ts'), { added: 1, removed: 1 })
+    assert.deepEqual(p.counts.get('img.png'), { added: null, removed: null })
+    assert.match(p.diffs[0].text, /^@@ -1,2 \+1,2 @@\n keep\n-old\n\+new/)
+    assert.equal(p.diffs[1].text, 'Binary file')
+    assert.equal(p.trimmed, false)
+    const big = `diff --git a/b.ts b/b.ts\n@@ -0,0 +1,500 @@\n${Array.from({ length: 500 }, (_, i) => `+line ${i}`).join('\n')}\n`
+    const cut = phoneDiffs(big, 300)
+    assert.deepEqual([cut.trimmed, cut.diffs[0].trimmed], [true, true])
+    assert.ok(cut.diffs[0].text.length <= 300 && !cut.diffs[0].text.endsWith('\n'))
+    assert.equal(cut.counts.get('b.ts')!.added, 500, 'counts come from the whole diff')
+    assert.deepEqual(phoneDiffs(big + big.replace(/b\.ts/g, 'c.ts'), 10_000, 8_000).diffs.map((d) => [d.path, d.trimmed]), [['b.ts', false], ['c.ts', true]])
+    assert.deepEqual(diffLines('@@ -1 +1 @@\n ctx\n-a\n+b\n\\ No newline at end of file').map((l) => l.kind), ['hunk', 'ctx', 'del', 'add', 'meta'])
+    assert.deepEqual([changeLabel({ added: 3, removed: 0 }), changeLabel({ added: null, removed: null })], ['+3 −0', 'binary'])
+    assert.equal(filesSummary([{ status: 'M', path: 'a', added: 3, removed: 1 }, { status: 'A', path: 'b', added: null, removed: null }]), '2 files · +3 −1')
+    assert.deepEqual([reviewLink('#review/0A1B2C3D-0000-4000-8000-000000000001'), reviewLink('#review'), reviewLink('#today'), reviewLink('')], ['0a1b2c3d-0000-4000-8000-000000000001', '', null, null])
+    assert.deepEqual([ago(30_000), ago(5 * 60_000), ago(3 * 3600_000), ago(3 * 86400_000)], ['just now', '5 min ago', '3 h ago', '3 d ago'])
+    const v = latestReviewerVerdict([
+      { text: '## Reviewer: CONCERN\nSafe to merge? **Not without a look** · Risky delete\n\nThe delete has no WHERE.', createdAt: 'a' },
+      { text: 'Just a note', createdAt: 'b' }
+    ])
+    assert.deepEqual([v?.verdict, v?.summary, v?.text], ['CONCERN', 'Risky delete', 'The delete has no WHERE.'])
+    assert.equal(latestReviewerVerdict([{ text: 'nothing', createdAt: 'x' }]), null)
+    assert.equal(commandView({ kind: 'send_back', status: 'expired', result: null, created_at: new Date().toISOString() }, Date.now()).tone, 'bad')
   })
   port1.close()
   port2.close()

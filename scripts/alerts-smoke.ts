@@ -25,6 +25,7 @@ import {
   suggestTopicName,
   validateServer,
   validateTopic,
+  alertClickUrl,
   type AlertSender
 } from '../src/shared/alerts/index.ts'
 
@@ -38,14 +39,14 @@ const advance = (seconds: number): void => {
   clock = new Date(clock.getTime() + seconds * 1000)
 }
 
-const sent: { url: string; body: string; title: string }[] = []
+const sent: { url: string; body: string; title: string; click?: string }[] = []
 let failNext = 0
 const sender: AlertSender = async (req) => {
   if (failNext > 0) {
     failNext--
     throw new Error(`connect ECONNREFUSED ${req.url}`)
   }
-  sent.push({ url: req.url, body: req.body, title: req.title })
+  sent.push({ url: req.url, body: req.body, title: req.title, ...(req.click ? { click: req.click } : {}) })
   return { status: 200 }
 }
 const take = (): string[] => sent.splice(0).map((s) => s.body)
@@ -354,6 +355,37 @@ try {
   assert.equal((await alerts.overview()).pending, 0)
   assert.ok((await alerts.overview()).lastError)
   assert.equal(sent.length, 0)
+
+  // ---------- Forge #358: "ready for review" (off by default) + a link to the phone's Review tab ----------
+  advance(120)
+  const rv1 = task('Phone review one')
+  repo.updateTask(rv1.id, { status: 'review' })
+  await alerts.tick()
+  assert.equal(sent.length, 0, 'review alerts are off by default')
+  alerts.saveSettings({ kinds: { ...alerts.settings().kinds, review: true } })
+  assert.throws(() => alerts.saveSettings({ phoneAppUrl: 'http://example.com' }), /https/)
+  assert.throws(() => alerts.saveSettings({ phoneAppUrl: 'https://example.com/?t=1' }), /plain address/)
+  assert.equal(alerts.saveSettings({ phoneAppUrl: ' https://forge-desk.example.app/ ' }).phoneAppUrl, 'https://forge-desk.example.app')
+  advance(120)
+  const rv2 = task('Phone review two')
+  repo.updateTask(rv2.id, { status: 'review' })
+  await alerts.tick()
+  const uid2 = (db.prepare('SELECT uid FROM tasks WHERE id = ?').get(rv2.id) as { uid: string }).uid
+  assert.deepEqual(
+    sent.splice(0).map((x) => [x.body, x.click]),
+    [[`#${rv2.id} Phone review two is ready for review`, `https://forge-desk.example.app/#review/${uid2}`]],
+    'one alert for the new one (the earlier one is not replayed), opening it on the phone; the body has no link'
+  )
+  assert.equal(alertClickUrl('', [{ kind: 'review', text: 'x', at: '', taskUid: uid2 }]), null)
+  assert.equal(alertClickUrl('https://a.example', [{ kind: 'queue', text: 'x', at: '' }]), null, 'no task, no link')
+  assert.equal(
+    alertClickUrl('https://a.example', [
+      { kind: 'review', text: 'x', at: '', taskUid: uid2 },
+      { kind: 'blocked', text: 'y', at: '', taskUid: '00000000-0000-4000-8000-000000000001' }
+    ]),
+    'https://a.example/#review'
+  )
+  alerts.saveSettings({ kinds: { ...alerts.settings().kinds, review: false }, phoneAppUrl: '' })
 
   // ---------- two processes (the app and the queue runner) on one DB: still one alert ----------
   advance(120)

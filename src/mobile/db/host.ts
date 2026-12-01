@@ -71,6 +71,15 @@ export interface ItemDetail {
   timing: boolean
 }
 
+/** The phone's Review tab (Forge #358): an item's local copy (description, notes newest first). */
+export interface ReviewTaskLocal {
+  id: number
+  title: string
+  status: Status
+  description: string
+  notes: Note[]
+}
+
 /** What the phone's detail screen may change (Forge #307); anything else in a patch is refused. */
 export interface ItemPatch {
   title?: string
@@ -98,7 +107,8 @@ export const HOST_METHODS = [
   'addNote',
   'timer',
   'startTimer',
-  'stopTimer'
+  'stopTimer',
+  'reviewTask'
 ] as const
 export type HostMethod = (typeof HOST_METHODS)[number]
 
@@ -298,6 +308,17 @@ export class DbHost {
   /** Stop the running timer; returns the finished entry (null if none ran). */
   stopTimer(): TimeEntryWithPath | null {
     return this.time.stopTimer(this.now())
+  }
+
+  // ---------- Review tab (Forge #358) ----------
+
+  /** An item in Review by its uid, as synced here: description and notes (newest first); null = not pulled yet. */
+  reviewTask(uid: string): ReviewTaskLocal | null {
+    const row = this.handle.prepare('SELECT id FROM tasks WHERE uid = ?').get(uid) as { id: number | bigint } | undefined
+    if (!row) return null
+    const t = this.tasks.getTask(Number(row.id))
+    if (!t) return null
+    return { id: t.id, title: t.title, status: t.status, description: t.description, notes: [...this.tasks.listNotes(t.id)].reverse() }
   }
 
   /** Sign out = forget everything on this phone (plan section 6); a fresh pull brings it back. */

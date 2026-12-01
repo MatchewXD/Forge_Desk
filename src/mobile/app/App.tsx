@@ -11,8 +11,13 @@ import { Session } from './session.ts'
 import { initialSyncLoop, syncChip, syncDue, syncLoopReduce } from './sync-loop.ts'
 import { QuickAdd, TodayScreen, TreeScreen, type BoardActions } from './Board.tsx'
 import { ItemDetailScreen, TimerBar } from './Detail.tsx'
+import { ReviewScreen } from './Review.tsx'
+import { reviewLink, type ReviewServer } from './review.ts'
 
-type Tab = 'today' | 'tasks' | 'phone'
+// Forge #358: Review comes first (the must-have on the phone) and is where a new install opens.
+type Tab = 'review' | 'today' | 'tasks' | 'phone'
+const TABS: readonly Tab[] = ['review', 'today', 'tasks', 'phone']
+const TAB_LABEL: Record<Tab, string> = { review: 'Review', today: 'Today', tasks: 'Tasks', phone: 'Phone' }
 const TAB_KEY = 'forge:mobile:tab'
 
 type Phase =
@@ -45,14 +50,35 @@ export function App({ worker, onUpdateReady }: { worker: Worker; onUpdateReady: 
   const [phase, setPhase] = useState<Phase>({ kind: 'loading' })
   const [status, setStatus] = useState<PhoneStatus | null>(null)
   const [updateReady, setUpdateReady] = useState(false)
+  // A phone alert's link (`#review/<uid>`) opens that item on the Review tab.
+  const [reviewUid, setReviewUid] = useState<string | null>(() => reviewLink(location.hash))
   const [tab, setTab] = useState<Tab>(() => {
+    if (reviewLink(location.hash) !== null) return 'review'
     try {
       const t = localStorage.getItem(TAB_KEY)
-      return t === 'tasks' || t === 'phone' ? t : 'today'
+      return (TABS as readonly string[]).includes(t ?? '') ? (t as Tab) : 'review'
     } catch {
-      return 'today'
+      return 'review'
     }
   })
+  useEffect(() => {
+    const onHash = () => {
+      const uid = reviewLink(location.hash)
+      if (uid === null) return
+      setTab('review')
+      setReviewUid(uid || null)
+    }
+    window.addEventListener('hashchange', onHash)
+    return () => window.removeEventListener('hashchange', onHash)
+  }, [])
+  const openReview = (uid: string | null) => {
+    setReviewUid(uid)
+    try {
+      history.replaceState(null, '', uid ? `#review/${uid}` : location.pathname + location.search)
+    } catch {
+      /* ignore */
+    }
+  }
   const chooseTab = (t: Tab) => {
     setTab(t)
     try {
@@ -173,6 +199,16 @@ export function App({ worker, onUpdateReady }: { worker: Worker; onUpdateReady: 
             }
           />
         )}
+        {phase.kind === 'home' && status && tab === 'review' && session && (
+          <ReviewScreen
+            server={session.client as unknown as ReviewServer}
+            host={host}
+            version={version}
+            toast={(t) => showToast(t)}
+            openUid={reviewUid}
+            onOpenUid={openReview}
+          />
+        )}
         {phase.kind === 'home' && status && tab === 'today' && <TodayScreen {...board} />}
         {phase.kind === 'home' && status && tab === 'tasks' && <TreeScreen {...board} onAddUnder={(parentId) => setAdding({ parentId })} />}
         {phase.kind === 'home' && status && tab === 'phone' && <Home email={phase.email} status={status} onSignOut={signOut} />}
@@ -199,15 +235,15 @@ export function App({ worker, onUpdateReady }: { worker: Worker; onUpdateReady: 
               )}
             </div>
           )}
-          {!adding && openId === null && (
+          {!adding && openId === null && tab !== 'review' && (
             <button className="fab" onClick={() => setAdding({ parentId: null })} aria-label="Quick add">
               +
             </button>
           )}
           <nav className="tabs">
-            {(['today', 'tasks', 'phone'] as const).map((t) => (
+            {TABS.map((t) => (
               <button key={t} className={tab === t ? 'on' : ''} onClick={() => chooseTab(t)} aria-current={tab === t ? 'page' : undefined}>
-                {t === 'today' ? 'Today' : t === 'tasks' ? 'Tasks' : 'Phone'}
+                {TAB_LABEL[t]}
               </button>
             ))}
           </nav>

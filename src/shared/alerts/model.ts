@@ -6,12 +6,13 @@
 // password); everything else here is in app_settings.
 
 /** Kinds of alert, each with its own on/off switch. */
-export type AlertKind = 'waiting' | 'blocked' | 'queue' | 'summary'
+export type AlertKind = 'waiting' | 'review' | 'blocked' | 'queue' | 'summary'
 
-export const ALERT_KINDS: readonly AlertKind[] = ['waiting', 'blocked', 'queue', 'summary']
+export const ALERT_KINDS: readonly AlertKind[] = ['waiting', 'review', 'blocked', 'queue', 'summary']
 
 export const ALERT_KIND_LABEL: Record<AlertKind, string> = {
-  waiting: 'Auto-merge stopped and a task waits for you',
+  waiting: 'Auto-merge stopped and a task waits for you (also a merge from the Review page or the phone that stopped)',
+  review: 'A task arrives in Review (every hand-back; auto-merge usually takes these, so off by default)',
   blocked: 'A task is set to blocked',
   queue: 'The work queue stops, dies (no heartbeat for 20 min while tasks wait) or hits its blocked streak',
   summary: 'Evening summary (merged today / waiting)'
@@ -31,17 +32,23 @@ export interface AlertSettings {
   timeZone: string
   /** "HH:MM": when the evening summary goes out */
   summaryTime: string
+  /**
+   * The phone app's address (Forge #358, e.g. https://forge-desk.vercel.app). When set, tapping an
+   * alert about a task opens it on the phone's Review tab (ntfy's Click header). '' = no link.
+   */
+  phoneAppUrl: string
 }
 
 export const DEFAULT_ALERT_SETTINGS: AlertSettings = {
   enabled: true,
   configured: false,
-  kinds: { waiting: true, blocked: true, queue: true, summary: false },
+  kinds: { waiting: true, review: false, blocked: true, queue: true, summary: false },
   quietHours: true,
   quietStart: '23:00',
   quietEnd: '07:00',
   timeZone: 'America/Los_Angeles',
-  summaryTime: '18:00'
+  summaryTime: '18:00',
+  phoneAppUrl: ''
 }
 
 export const DEFAULT_NTFY_SERVER = 'https://ntfy.sh'
@@ -66,6 +73,8 @@ export interface AlertEvent {
   text: string
   at: string
   attempts?: number
+  /** The task it is about (its sync uid), for the link that opens it on the phone (Forge #358) */
+  taskUid?: string | null
 }
 
 /** What the Settings page shows. Never contains the topic itself. */
@@ -206,7 +215,36 @@ export function blockedReason(note: string | null | undefined): string {
   return cut(t || 'no reason given', 90)
 }
 
-const KIND_ORDER: Record<AlertKind, number> = { waiting: 0, blocked: 1, queue: 2, summary: 3 }
+const KIND_ORDER: Record<AlertKind, number> = { waiting: 0, review: 1, blocked: 2, queue: 3, summary: 4 }
+
+/** The phone app's address: '' (none) or an https URL without query / hash (http only for localhost). */
+export function validatePhoneAppUrl(url: string): string | null {
+  const t = url.trim()
+  if (!t) return null
+  let u: URL
+  try {
+    u = new URL(t)
+  } catch {
+    return 'The phone app address must be a URL like https://forge-desk.vercel.app'
+  }
+  const local = u.hostname === 'localhost' || u.hostname === '127.0.0.1'
+  if (u.protocol !== 'https:' && !(u.protocol === 'http:' && local)) return 'The phone app address must start with https://'
+  if (u.search || u.hash || u.username || u.password) return 'The phone app address must be a plain address like https://forge-desk.vercel.app'
+  return null
+}
+
+/**
+ * Where tapping an alert goes (ntfy's Click header, Forge #358): the phone app's Review tab, opened on
+ * the task when the message is about exactly one task. Null without a phone app address or a task.
+ */
+export function alertClickUrl(phoneAppUrl: string, events: readonly AlertEvent[]): string | null {
+  const base = phoneAppUrl.trim()
+  if (!base || validatePhoneAppUrl(base)) return null
+  const uids = [...new Set(events.map((e) => e.taskUid).filter((u): u is string => !!u))]
+  if (!uids.length) return null
+  const root = base.endsWith('/') ? base : `${base}/`
+  return uids.length === 1 ? `${root}#review/${uids[0]}` : `${root}#review`
+}
 
 /**
  * One message for every pending event (grouped), plain text, at most ALERT_MAX_CHARS, starting with

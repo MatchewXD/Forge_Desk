@@ -712,3 +712,152 @@ section h3.today {
 .app:has(.timer-bar) .toast {
   bottom: calc(132px + env(safe-area-inset-bottom));
 }
+
+/* Review tab (Forge #358) */
+.banner.warn {
+  background: rgba(231, 179, 67, 0.12);
+  color: var(--warning);
+  border-radius: var(--radius);
+  margin: 0;
+}
+.review-title {
+  margin: 0 0 4px;
+  font-size: 20px;
+  overflow-wrap: anywhere;
+}
+.tag.pass {
+  color: var(--success);
+}
+.tag.concern {
+  color: var(--warning);
+}
+.good {
+  color: var(--success);
+}
+.warn-text {
+  color: var(--warning);
+}
+.bad {
+  color: var(--danger);
+}
+.cmd {
+  font-size: 13px;
+  margin-top: 4px;
+  overflow-wrap: anywhere;
+}
+.cmd.big {
+  font-size: 15px;
+  padding: 10px 12px;
+  border-radius: var(--radius);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  margin: 0;
+}
+.cmd.wait {
+  color: var(--info);
+}
+.cmd.run {
+  color: var(--accent);
+}
+.cmd.ok {
+  color: var(--success);
+}
+.cmd.bad {
+  color: var(--danger);
+}
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.actions button {
+  flex: 1;
+  min-width: 120px;
+}
+.verdict-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  border: none;
+  background: none;
+  padding: 0;
+  text-align: left;
+  min-height: 32px;
+}
+.attention {
+  margin: 0;
+  padding-left: 20px;
+  color: var(--warning);
+}
+.files {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.file-row {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  text-align: left;
+  background: var(--surface);
+  padding: 8px 10px;
+}
+.file-status {
+  color: var(--muted);
+  font-family: ui-monospace, monospace;
+  width: 1ch;
+  flex: none;
+}
+.file-path {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-size: 14px;
+}
+.file-count {
+  font-size: 12px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.diff {
+  border: 1px solid var(--border);
+  border-top: none;
+  border-radius: 0 0 8px 8px;
+  overflow-x: auto;
+  background: #0b0d11;
+}
+.diff pre {
+  margin: 0;
+  padding: 8px 0;
+  font-family: ui-monospace, 'Cascadia Mono', Menlo, monospace;
+  font-size: 12px;
+  line-height: 1.45;
+  min-width: max-content;
+}
+.diff .muted {
+  padding: 0 10px;
+}
+.dl {
+  display: block;
+  padding: 0 10px;
+  white-space: pre;
+}
+.dl.add {
+  background: rgba(63, 191, 127, 0.14);
+  color: #b9f0d2;
+}
+.dl.del {
+  background: rgba(239, 93, 93, 0.14);
+  color: #f6c3c3;
+}
+.dl.hunk {
+  color: var(--info);
+}
+.dl.meta {
+  color: var(--muted);
+}
